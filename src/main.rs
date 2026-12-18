@@ -330,6 +330,23 @@ enum Command {
         #[arg(long)]
         headless: bool,
     },
+    /// Open a real Chrome window to log in to a publisher site and save its
+    /// session cookies to the vault (requires `--features browser` build).
+    #[command(alias = "browser-login")]
+    PublisherLogin {
+        #[arg(value_name = "URL")]
+        url: String,
+        #[arg(long)]
+        publisher: Option<String>,
+        #[arg(long, default_value_t = 300)]
+        timeout_secs: u64,
+        #[arg(long)]
+        browser_executable: Option<PathBuf>,
+        #[arg(long)]
+        profile_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Check school WebVPN/campus institutional session state.
     WebvpnProbe {
         #[arg(long)]
@@ -1493,6 +1510,115 @@ async fn run() -> Result<()> {
                 ))
             }
         }
+        Command::PublisherLogin {
+            url: login_url,
+            publisher,
+            timeout_secs,
+            browser_executable,
+            profile_dir,
+            json,
+        } => {
+            #[cfg(feature = "browser")]
+            {
+                let config = Config::from_env()?;
+                let parsed = url::Url::parse(&login_url).map_err(|e| {
+                    FetchError::InvalidInput(format!(
+                        "invalid publisher login URL `{login_url}`: {e}"
+                    ))
+                })?;
+                let host = parsed
+                    .host_str()
+                    .ok_or_else(|| {
+                        FetchError::InvalidInput(format!(
+                            "publisher login URL has no host: {login_url}"
+                        ))
+                    })?
+                    .to_ascii_lowercase();
+                let publisher_label = publisher.unwrap_or_else(|| host.clone());
+                let mut domains = vec![host.clone()];
+                let parts: Vec<&str> = host.split('.').collect();
+                if parts.len() >= 2 {
+                    let parent =
+                        format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+                    if !domains.contains(&parent) {
+                        domains.push(parent);
+                    }
+                }
+                let profile_dir =
+                    profile_dir.unwrap_or_else(|| config.browser_profile_dir());
+                let cookies = paperforge_fetch::browser::interactive_publisher_login(
+                    &profile_dir,
+                    browser_executable.as_deref(),
+                    &login_url,
+                    std::time::Duration::from_secs(timeout_secs),
+                )
+                .await?;
+                if cookies.is_empty() {
+                    return Err(FetchError::Auth(
+                        "no valid publisher cookies captured after login".into(),
+                    ));
+                }
+                let cookie_count = cookies.len();
+                let vault_path = config.session_vault_path();
+                let vault =
+                    paperforge_fetch::session_vault::SessionVault::open(vault_path)?;
+                let summary = vault.upsert_publisher_cookies(
+                    &publisher_label,
+                    &publisher_label,
+                    domains,
+                    cookies,
+                    "browser_publisher_login",
+                    Some(true),
+                    Some("persisted after interactive publisher browser login"),
+                )?;
+                let daemon_addr = std::env::var("PAPERFORGE_FETCH_DAEMON_ADDR")
+                    .unwrap_or_else(|_| "127.0.0.1:18737".to_string());
+                if let Ok(Ok(mut connection)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    DaemonConnection::connect(&daemon_addr),
+                )
+                .await
+                {
+                    let _ = connection
+                        .send(&DaemonRequest::ReloadAuth {
+                            id: serde_json::json!("publisher-login"),
+                        })
+                        .await;
+                }
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&serde_json::json!({
+                            "ok": true,
+                            "publisher": publisher_label,
+                            "cookies_saved": cookie_count,
+                            "vault_path": summary.vault_path.clone(),
+                            "summary": summary,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "publisher login saved {cookie_count} cookie(s) for {publisher_label} to {}",
+                        summary.vault_path
+                    );
+                }
+                Ok(())
+            }
+            #[cfg(not(feature = "browser"))]
+            {
+                let _ = (
+                    login_url,
+                    publisher,
+                    timeout_secs,
+                    browser_executable,
+                    profile_dir,
+                    json,
+                );
+                Err(FetchError::Config(
+                    "publisher-login requires building with --features browser".into(),
+                ))
+            }
+        }
         Command::State { daemon_addr, json } => {
             let mut connection = DaemonConnection::connect(&daemon_addr).await?;
             let response = connection
@@ -1556,7 +1682,7 @@ async fn run() -> Result<()> {
 }
 
 fn build_provider_context(config: &Config) -> Result<ProviderContext> {
-    let client = paperforge_fetch::http::build_client()?;
+    let client = paperforge_fetch::http::build_client_with_config(config)?;
     let limiter = Arc::new(RateLimiters::new(
         config.max_global_concurrency,
         config.max_host_concurrency,
@@ -1784,6 +1910,22 @@ fn print_results(results: Vec<PaperResult>, jsonl: bool) -> Result<()> {
                     );
                 }
             }
+            if let Some(guide) = &result.manual_download {
+                println!(
+                    "  [HOW TO GET] {} — {}",
+                    guide.reason_kind, guide.summary
+                );
+                println!("  open: {}", guide.open_url);
+                for alt in &guide.alternate_urls {
+                    println!("  try:  {alt}");
+                }
+                for step in &guide.steps {
+                    println!("  - {step}");
+                }
+                if let Some(cmd) = &guide.one_click_command {
+                    println!("  one-click: {cmd}");
+                }
+            }
         }
     }
     Ok(())
@@ -1850,7 +1992,7 @@ async fn doctor(json: bool) -> Result<()> {
     let config = Config::from_env()?;
     let ledger_ok = Ledger::open(&config.ledger_path()).is_ok();
     let output_dir_ok = std::fs::create_dir_all(&config.output_dir).is_ok();
-    let client = paperforge_fetch::http::build_client()?;
+    let client = paperforge_fetch::http::build_client_with_config(&config)?;
     let institution = InstitutionClient::new(&config)?;
     let webvpn_probe = if config.institution_enabled
         || config.institution_mode != "direct"

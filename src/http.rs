@@ -1,10 +1,13 @@
 //! Shared HTTP client construction and URL redaction helpers.
 
+use crate::config::Config;
 use crate::error::{FetchError, Result};
+use sha2::Digest;
 use reqwest::redirect::Policy;
+use std::sync::Arc;
 use std::time::Duration;
 
-pub fn build_client() -> Result<reqwest::Client> {
+fn base_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(format!("paperforge-fetch/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
@@ -15,7 +18,52 @@ pub fn build_client() -> Result<reqwest::Client> {
         .tcp_keepalive(Duration::from_secs(30))
         .http2_adaptive_window(true)
         .redirect(Policy::limited(10))
+}
+
+fn apply_network_options(mut builder: reqwest::ClientBuilder, config: &Config) -> Result<reqwest::ClientBuilder> {
+    if let Some(proxy_url) = config.network_proxy.as_deref() {
+        let proxy = reqwest::Proxy::all(proxy_url)
+            .map_err(|e| FetchError::Config(format!("invalid network_proxy: {e}")))?;
+        builder = builder.proxy(proxy);
+    }
+    if config.accept_invalid_certs {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    Ok(builder)
+}
+
+pub fn build_client() -> Result<reqwest::Client> {
+    base_builder()
         .cookie_store(true)
+        .build()
+        .map_err(FetchError::Http)
+}
+
+/// Build a client honoring the optional user-configured campus/egress proxy.
+/// No proxy rotation is performed; leave `PAPERFORGE_FETCH_NETWORK_PROXY` unset
+/// when direct campus-IP entitlement is desired.
+pub fn build_client_with_config(config: &Config) -> Result<reqwest::Client> {
+    apply_network_options(base_builder(), config)?
+        .cookie_store(true)
+        .build()
+        .map_err(FetchError::Http)
+}
+
+/// Build the shared downloader client backed by an external cookie jar so
+/// persistent browser/vault sessions and redirect cookies stay in sync.
+pub fn build_client_with_jar(jar: Arc<reqwest::cookie::Jar>) -> Result<reqwest::Client> {
+    base_builder()
+        .cookie_provider(jar)
+        .build()
+        .map_err(FetchError::Http)
+}
+
+pub fn build_client_with_jar_config(
+    jar: Arc<reqwest::cookie::Jar>,
+    config: &Config,
+) -> Result<reqwest::Client> {
+    apply_network_options(base_builder(), config)?
+        .cookie_provider(jar)
         .build()
         .map_err(FetchError::Http)
 }
@@ -23,15 +71,14 @@ pub fn build_client() -> Result<reqwest::Client> {
 /// Client that never forwards credentials across redirects; the caller follows
 /// a redirect with a fresh unauthenticated client.
 pub fn build_no_redirect_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .user_agent(format!("paperforge-fetch/{}", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(16)
-        .pool_idle_timeout(Duration::from_secs(90))
-        .tcp_nodelay(true)
-        .tcp_keepalive(Duration::from_secs(30))
-        .http2_adaptive_window(true)
+    base_builder()
+        .redirect(Policy::none())
+        .build()
+        .map_err(FetchError::Http)
+}
+
+pub fn build_no_redirect_client_with_config(config: &Config) -> Result<reqwest::Client> {
+    apply_network_options(base_builder(), config)?
         .redirect(Policy::none())
         .build()
         .map_err(FetchError::Http)
@@ -66,6 +113,68 @@ pub fn is_pmc_pow_page(bytes: &[u8]) -> bool {
         && (head.contains("pow_challenge")
             || head.contains("cloudpmc-viewer-pow")
             || head.contains("pow_cookie_name"))
+}
+
+fn quoted_assignment(text: &str, key: &str) -> Option<String> {
+    let idx = text.find(key)?;
+    let rest = &text[idx + key.len()..];
+    let eq = rest.find('=')?;
+    let after = &rest[eq + 1..];
+    let start = after.find('"')?;
+    let value = &after[start + 1..];
+    let end = value.find('"')?;
+    Some(value[..end].to_string())
+}
+
+/// Solve PMC's downloadable-PDF proof-of-work interstitial the same way the
+/// browser script does: find `nonce` such that `SHA256(challenge + nonce)`
+/// starts with `difficulty` zero hex digits, then return the cookie
+/// `name=challenge,nonce`. This is a client-side rate limiter, not a CAPTCHA.
+pub fn solve_pmc_pow_cookie(html: &[u8]) -> Option<(String, String)> {
+    let text = String::from_utf8_lossy(&html[..html.len().min(16 * 1024)]);
+    if !is_pmc_pow_page(html) {
+        return None;
+    }
+    let challenge = quoted_assignment(&text, "POW_CHALLENGE")?;
+    let difficulty = quoted_assignment(&text, "POW_DIFFICULTY")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(4);
+    if challenge.is_empty() || challenge.len() > 512 || difficulty > 6 {
+        return None;
+    }
+    let cookie_name = quoted_assignment(&text, "POW_COOKIE_NAME")
+        .unwrap_or_else(|| "cloudpmc-viewer-pow".to_string());
+    let cookie_path = quoted_assignment(&text, "POW_COOKIE_PATH").unwrap_or_else(|| "/".to_string());
+    let valid_name = !cookie_name.is_empty()
+        && cookie_name.len() <= 64
+        && cookie_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    let valid_path = cookie_path.starts_with('/')
+        && cookie_path.len() <= 128
+        && !cookie_path.bytes().any(|b| b.is_ascii_control() || b == b';');
+    if !valid_name || !valid_path {
+        return None;
+    }
+    let prefix = "0".repeat(difficulty);
+    let max_nonce: u64 = 5_000_000;
+    let mut found = None;
+    for nonce in 0..max_nonce {
+        let candidate = format!("{challenge}{nonce}");
+        let digest = sha2::Sha256::digest(candidate.as_bytes());
+        let hex = hex::encode(digest);
+        if hex.starts_with(&prefix) {
+            found = Some(nonce);
+            break;
+        }
+    }
+    let nonce = found?;
+    Some((
+        cookie_name,
+        format!(
+            "{challenge},{nonce}; Path={cookie_path}; Secure"
+        ),
+    ))
 }
 
 /// Human-readable reqwest error with the request URL removed and source
@@ -628,6 +737,34 @@ mod tests {
         assert!(!is_pmc_pow_page(
             b"<html><title>Just a moment...</title></html>"
         ));
+    }
+
+    #[test]
+    fn solves_pmc_pow_cookie_like_browser_script() {
+        let html = br#"<html><title>Preparing to download ...</title>
+<script>
+const POW_CHALLENGE = "test-challenge";
+const POW_DIFFICULTY = "2";
+const POW_COOKIE_NAME = "cloudpmc-viewer-pow";
+const POW_COOKIE_EXPIRATION = "0.208333";
+const POW_COOKIE_PATH = "/";
+</script></html>"#;
+        let (name, cookie) = solve_pmc_pow_cookie(html).expect("solvable");
+        assert_eq!(name, "cloudpmc-viewer-pow");
+        assert!(cookie.ends_with("; Path=/; Secure"));
+        let value = cookie.split(';').next().unwrap();
+        let (challenge, nonce) = value.split_once(',').unwrap();
+        assert_eq!(challenge, "test-challenge");
+        let digest = hex::encode(sha2::Sha256::digest(
+            format!("{challenge}{nonce}").as_bytes(),
+        ));
+        assert!(digest.starts_with("00"), "digest was {digest}");
+    }
+
+    #[test]
+    fn refuses_excessive_pmc_pow_difficulty() {
+        let html = b"<title>Preparing to download ...</title><script>const POW_CHALLENGE = \"x\"; const POW_DIFFICULTY = \"9\"; const POW_COOKIE_NAME = \"cloudpmc-viewer-pow\";</script>";
+        assert!(solve_pmc_pow_cookie(html).is_none());
     }
 
     #[test]

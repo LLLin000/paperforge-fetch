@@ -570,14 +570,17 @@ impl Default for ManualCoordinator {
 enum BrowserCommand {
     Resolve {
         doi: String,
+        deadline: Option<tokio::time::Instant>,
         reply: oneshot::Sender<Result<BrowserResolution>>,
     },
     FetchDocument {
         url: String,
+        deadline: Option<tokio::time::Instant>,
         reply: oneshot::Sender<Result<(BrowserDocument, u32)>>,
     },
     PrintHtmlToPdf {
         html: String,
+        deadline: Option<tokio::time::Instant>,
         reply: oneshot::Sender<Result<Vec<u8>>>,
     },
     RunManualUnlock {
@@ -714,18 +717,68 @@ impl BrowserManager {
             .contains(&key)
     }
 
+    async fn send_command(
+        &self,
+        cmd: BrowserCommand,
+        deadline: Option<tokio::time::Instant>,
+        what: &str,
+    ) -> Result<()> {
+        match deadline {
+            Some(d) => tokio::time::timeout_at(d, self.tx.send(cmd))
+                .await
+                .map_err(|_| FetchError::Browser(format!("browser {what} timed out")))?
+                .map_err(|_| FetchError::Browser("browser manager stopped".into())),
+            None => self
+                .tx
+                .send(cmd)
+                .await
+                .map_err(|_| FetchError::Browser("browser manager stopped".into())),
+        }
+    }
+
     pub async fn resolve(&self, doi: &str) -> Result<BrowserResolution> {
+        self.resolve_inner(doi, None).await
+    }
+
+    /// Like [`Self::resolve`] but bounded by an absolute deadline covering
+    /// BOTH queue wait in the actor and backend execution. On expiry the
+    /// reply receiver is dropped, which makes the actor cancel the queued
+    /// or in-flight work instead of blocking later commands.
+    pub async fn resolve_until(
+        &self,
+        doi: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<BrowserResolution> {
+        self.resolve_inner(doi, Some(deadline)).await
+    }
+
+    async fn resolve_inner(
+        &self,
+        doi: &str,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<BrowserResolution> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(BrowserCommand::Resolve {
+        self.send_command(
+            BrowserCommand::Resolve {
                 doi: doi.to_string(),
+                deadline,
                 reply: reply_tx,
-            })
-            .await
-            .map_err(|_| FetchError::Browser("browser manager stopped".into()))?;
-        let res = reply_rx
-            .await
-            .map_err(|_| FetchError::Browser("browser manager dropped request".into()))??;
+            },
+            deadline,
+            "resolve",
+        )
+        .await?;
+        let res = match deadline {
+            Some(d) => tokio::time::timeout_at(d, reply_rx)
+                .await
+                .map_err(|_| {
+                    FetchError::Browser(format!("browser resolve timed out for {doi}"))
+                })?
+                .map_err(|_| FetchError::Browser("browser manager dropped request".into()))??,
+            None => reply_rx
+                .await
+                .map_err(|_| FetchError::Browser("browser manager dropped request".into()))??,
+        };
         if res.status == BrowserStatus::NotEntitled {
             self.mark_not_entitled(doi);
         }
@@ -751,17 +804,47 @@ impl BrowserManager {
     }
 
     pub async fn fetch_document_with_opens(&self, url: &str) -> Result<(BrowserDocument, u32)> {
+        self.fetch_document_with_opens_inner(url, None).await
+    }
+
+    /// Like [`Self::fetch_document_with_opens`] but bounded by an absolute
+    /// deadline covering BOTH queue wait and backend execution; see
+    /// [`Self::resolve_until`].
+    pub async fn fetch_document_with_opens_until(
+        &self,
+        url: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<(BrowserDocument, u32)> {
+        self.fetch_document_with_opens_inner(url, Some(deadline)).await
+    }
+
+    async fn fetch_document_with_opens_inner(
+        &self,
+        url: &str,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(BrowserDocument, u32)> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(BrowserCommand::FetchDocument {
+        self.send_command(
+            BrowserCommand::FetchDocument {
                 url: url.to_string(),
+                deadline,
                 reply: reply_tx,
-            })
-            .await
-            .map_err(|_| FetchError::Browser("browser manager stopped".into()))?;
-        reply_rx
-            .await
-            .map_err(|_| FetchError::Browser("browser manager dropped request".into()))?
+            },
+            deadline,
+            "fetch_document",
+        )
+        .await?;
+        match deadline {
+            Some(d) => tokio::time::timeout_at(d, reply_rx)
+                .await
+                .map_err(|_| {
+                    FetchError::Browser(format!("browser fetch_document timed out for {url}"))
+                })?
+                .map_err(|_| FetchError::Browser("browser manager dropped request".into()))?,
+            None => reply_rx
+                .await
+                .map_err(|_| FetchError::Browser("browser manager dropped request".into()))?,
+        }
     }
 
     /// Render verified HTML markup into a print-quality searchable PDF using the
@@ -770,13 +853,16 @@ impl BrowserManager {
     /// so `@format-paperforge` can cleanly fall back to pure-Rust `lopdf` synthesis.
     pub async fn print_html_to_pdf(&self, html: &str) -> Result<Vec<u8>> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(BrowserCommand::PrintHtmlToPdf {
+        self.send_command(
+            BrowserCommand::PrintHtmlToPdf {
                 html: html.to_string(),
+                deadline: None,
                 reply: reply_tx,
-            })
-            .await
-            .map_err(|_| FetchError::Browser("browser manager stopped".into()))?;
+            },
+            None,
+            "print_html_to_pdf",
+        )
+        .await?;
         reply_rx
             .await
             .map_err(|_| FetchError::Browser("browser manager dropped request".into()))?
@@ -1307,6 +1393,52 @@ struct ActiveSession {
     visible: bool,
 }
 
+enum AwaitOutcome<T> {
+    Done(T),
+    /// Reply receiver dropped (caller gave up); in-flight future was dropped.
+    CallerGone,
+    /// Operation deadline (min of caller deadline and configured cap) hit.
+    TimedOut,
+}
+
+/// Absolute bound for one actor phase: `now + cap`, clamped to the caller's
+/// deadline when present.
+fn op_deadline(cap: Duration, deadline: Option<tokio::time::Instant>) -> tokio::time::Instant {
+    let cap_deadline = tokio::time::Instant::now() + cap;
+    match deadline {
+        Some(d) => cap_deadline.min(d),
+        None => cap_deadline,
+    }
+}
+
+/// Backend timeout parameter: configured cap clamped to remaining caller time.
+fn bounded_timeout(cap: Duration, deadline: Option<tokio::time::Instant>) -> Duration {
+    match deadline {
+        Some(d) => cap.min(d.saturating_duration_since(tokio::time::Instant::now())),
+        None => cap,
+    }
+}
+
+fn deadline_passed(deadline: Option<tokio::time::Instant>) -> bool {
+    deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
+}
+
+async fn await_cancellable<Fut>(
+    fut: Fut,
+    closed: impl Future<Output = ()> + Send,
+    deadline: tokio::time::Instant,
+) -> AwaitOutcome<Fut::Output>
+where
+    Fut: Future + Send,
+{
+    tokio::select! {
+        biased;
+        _ = closed => AwaitOutcome::CallerGone,
+        _ = tokio::time::sleep_until(deadline) => AwaitOutcome::TimedOut,
+        out = fut => AwaitOutcome::Done(out),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn browser_actor(
     mut rx: mpsc::Receiver<BrowserCommand>,
@@ -1331,7 +1463,16 @@ async fn browser_actor(
             command = rx.recv() => {
                 let Some(command) = command else { break; };
                 match command {
-                    BrowserCommand::Resolve { doi, reply } => {
+                    BrowserCommand::Resolve { doi, deadline, mut reply } => {
+                        if reply.is_closed() || deadline_passed(deadline) {
+                            events.browser_status(
+                                "error",
+                                Some(&doi),
+                                None,
+                                Some("browser resolve cancelled before start; caller dropped or deadline exceeded"),
+                            );
+                            continue;
+                        }
                         let key = doi.trim().to_ascii_lowercase();
                         let now = Instant::now();
                         blocked_dois.retain(|_, (_, _, at)| now.duration_since(*at) < BLOCKED_DOI_TTL);
@@ -1351,33 +1492,93 @@ async fn browser_actor(
                             continue;
                         }
 
-                        match ensure_session(
-                            &mut session,
-                            &mut load_backoff_until,
-                            &mut launch_generation,
-                            &tx,
-                            &config,
-                            &events,
-                            &stats,
-                            &backend,
-                            config.browser_headless,
-                            Some(&doi),
-                            None,
+                        match await_cancellable(
+                            ensure_session(
+                                &mut session,
+                                &mut load_backoff_until,
+                                &mut launch_generation,
+                                &tx,
+                                &config,
+                                &events,
+                                &stats,
+                                &backend,
+                                config.browser_headless,
+                                Some(&doi),
+                                None,
+                            ),
+                            reply.closed(),
+                            op_deadline(config.browser_timeout, deadline),
                         )
                         .await
                         {
-                            Ok(_opens) => {}
-                            Err(err) => {
+                            AwaitOutcome::Done(Ok(_opens)) => {}
+                            AwaitOutcome::Done(Err(err)) => {
                                 let _ = reply.send(Err(err));
+                                continue;
+                            }
+                            AwaitOutcome::CallerGone => {
+                                events.browser_status(
+                                    "error",
+                                    Some(&doi),
+                                    None,
+                                    Some("browser resolve cancelled; caller dropped"),
+                                );
+                                continue;
+                            }
+                            AwaitOutcome::TimedOut => {
+                                events.browser_status(
+                                    "error",
+                                    Some(&doi),
+                                    None,
+                                    Some("browser resolve timed out"),
+                                );
+                                if !reply.is_closed() {
+                                    let _ = reply.send(Err(FetchError::Browser(format!(
+                                        "browser resolve timed out for {doi}"
+                                    ))));
+                                }
                                 continue;
                             }
                         }
 
                         let Some(current) = session.as_ref() else { continue; };
                         events.browser_status("busy", Some(&doi), None, None);
-                        let result = backend
-                            .resolve(current.handle.as_ref(), &doi, config.browser_timeout)
-                            .await;
+                        let result = match await_cancellable(
+                            backend.resolve(
+                                current.handle.as_ref(),
+                                &doi,
+                                bounded_timeout(config.browser_timeout, deadline),
+                            ),
+                            reply.closed(),
+                            op_deadline(config.browser_timeout, deadline),
+                        )
+                        .await
+                        {
+                            AwaitOutcome::Done(r) => r,
+                            AwaitOutcome::CallerGone => {
+                                events.browser_status(
+                                    "error",
+                                    Some(&doi),
+                                    None,
+                                    Some("browser resolve cancelled; caller dropped"),
+                                );
+                                continue;
+                            }
+                            AwaitOutcome::TimedOut => {
+                                events.browser_status(
+                                    "error",
+                                    Some(&doi),
+                                    None,
+                                    Some("browser resolve timed out"),
+                                );
+                                if !reply.is_closed() {
+                                    let _ = reply.send(Err(FetchError::Browser(format!(
+                                        "browser resolve timed out for {doi}"
+                                    ))));
+                                }
+                                continue;
+                            }
+                        };
                         match result {
                             Ok(resolution) => {
                                 let state = match resolution.status {
@@ -1463,25 +1664,61 @@ async fn browser_actor(
                             }
                         }
                     }
-                    BrowserCommand::FetchDocument { url, reply } => {
-                        let opens = match ensure_session(
-                            &mut session,
-                            &mut load_backoff_until,
-                            &mut launch_generation,
-                            &tx,
-                            &config,
-                            &events,
-                            &stats,
-                            &backend,
-                            config.browser_headless,
-                            None,
-                            Some(&url),
+                    BrowserCommand::FetchDocument { url, deadline, mut reply } => {
+                        if reply.is_closed() || deadline_passed(deadline) {
+                            events.browser_status(
+                                "error",
+                                None,
+                                Some(&url),
+                                Some("browser fetch cancelled before start; caller dropped or deadline exceeded"),
+                            );
+                            continue;
+                        }
+                        let opens = match await_cancellable(
+                            ensure_session(
+                                &mut session,
+                                &mut load_backoff_until,
+                                &mut launch_generation,
+                                &tx,
+                                &config,
+                                &events,
+                                &stats,
+                                &backend,
+                                config.browser_headless,
+                                None,
+                                Some(&url),
+                            ),
+                            reply.closed(),
+                            op_deadline(config.browser_timeout, deadline),
                         )
                         .await
                         {
-                            Ok(opens) => opens,
-                            Err(err) => {
+                            AwaitOutcome::Done(Ok(opens)) => opens,
+                            AwaitOutcome::Done(Err(err)) => {
                                 let _ = reply.send(Err(err));
+                                continue;
+                            }
+                            AwaitOutcome::CallerGone => {
+                                events.browser_status(
+                                    "error",
+                                    None,
+                                    Some(&url),
+                                    Some("browser fetch cancelled; caller dropped"),
+                                );
+                                continue;
+                            }
+                            AwaitOutcome::TimedOut => {
+                                events.browser_status(
+                                    "error",
+                                    None,
+                                    Some(&url),
+                                    Some("browser fetch timed out"),
+                                );
+                                if !reply.is_closed() {
+                                    let _ = reply.send(Err(FetchError::Browser(format!(
+                                        "browser fetch_document timed out for {url}"
+                                    ))));
+                                }
                                 continue;
                             }
                         };
@@ -1492,9 +1729,43 @@ async fn browser_actor(
                             Some(&url),
                             Some("fetching document inside authenticated browser session"),
                         );
-                        match backend
-                            .fetch_document(current.handle.as_ref(), &url, config.browser_timeout)
-                            .await
+                        let fetch_result = match await_cancellable(
+                            backend.fetch_document(
+                                current.handle.as_ref(),
+                                &url,
+                                bounded_timeout(config.browser_timeout, deadline),
+                            ),
+                            reply.closed(),
+                            op_deadline(config.browser_timeout, deadline),
+                        )
+                        .await
+                        {
+                            AwaitOutcome::Done(r) => r,
+                            AwaitOutcome::CallerGone => {
+                                events.browser_status(
+                                    "error",
+                                    None,
+                                    Some(&url),
+                                    Some("browser fetch cancelled; caller dropped"),
+                                );
+                                continue;
+                            }
+                            AwaitOutcome::TimedOut => {
+                                events.browser_status(
+                                    "error",
+                                    None,
+                                    Some(&url),
+                                    Some("browser fetch timed out"),
+                                );
+                                if !reply.is_closed() {
+                                    let _ = reply.send(Err(FetchError::Browser(format!(
+                                        "browser fetch_document timed out for {url}"
+                                    ))));
+                                }
+                                continue;
+                            }
+                        };
+                        match fetch_result
                         {
                             Ok(doc) => {
                                 events.browser_status(
@@ -1512,80 +1783,199 @@ async fn browser_actor(
                             }
                         }
                     }
-                    BrowserCommand::PrintHtmlToPdf { html, reply } => {
-                        match ensure_session(
-                            &mut session,
-                            &mut load_backoff_until,
-                            &mut launch_generation,
-                            &tx,
-                            &config,
-                            &events,
-                            &stats,
-                            &backend,
-                            true, // headless for printToPDF rendering
-                            None,
-                            None,
+                    BrowserCommand::PrintHtmlToPdf { html, deadline, mut reply } => {
+                        if reply.is_closed() || deadline_passed(deadline) {
+                            events.browser_status(
+                                "error",
+                                None,
+                                None,
+                                Some("browser print cancelled before start; caller dropped or deadline exceeded"),
+                            );
+                            continue;
+                        }
+                        match await_cancellable(
+                            ensure_session(
+                                &mut session,
+                                &mut load_backoff_until,
+                                &mut launch_generation,
+                                &tx,
+                                &config,
+                                &events,
+                                &stats,
+                                &backend,
+                                true, // headless for printToPDF rendering
+                                None,
+                                None,
+                            ),
+                            reply.closed(),
+                            op_deadline(config.browser_timeout, deadline),
                         )
                         .await
                         {
-                            Ok(_opens) => {}
-                            Err(err) => {
+                            AwaitOutcome::Done(Ok(_opens)) => {}
+                            AwaitOutcome::Done(Err(err)) => {
                                 let _ = reply.send(Err(err));
+                                continue;
+                            }
+                            AwaitOutcome::CallerGone => {
+                                events.browser_status(
+                                    "error",
+                                    None,
+                                    None,
+                                    Some("browser print cancelled; caller dropped"),
+                                );
+                                continue;
+                            }
+                            AwaitOutcome::TimedOut => {
+                                events.browser_status(
+                                    "error",
+                                    None,
+                                    None,
+                                    Some("browser print timed out"),
+                                );
+                                if !reply.is_closed() {
+                                    let _ = reply.send(Err(FetchError::Browser(
+                                        "browser print_html_to_pdf timed out".into(),
+                                    )));
+                                }
                                 continue;
                             }
                         }
                         let Some(current) = session.as_ref() else { continue; };
-                        let res = backend
-                            .print_html_to_pdf(current.handle.as_ref(), &html, config.browser_timeout)
-                            .await;
+                        let res = match await_cancellable(
+                            backend.print_html_to_pdf(
+                                current.handle.as_ref(),
+                                &html,
+                                bounded_timeout(config.browser_timeout, deadline),
+                            ),
+                            reply.closed(),
+                            op_deadline(config.browser_timeout, deadline),
+                        )
+                        .await
+                        {
+                            AwaitOutcome::Done(r) => r,
+                            AwaitOutcome::CallerGone => {
+                                events.browser_status(
+                                    "error",
+                                    None,
+                                    None,
+                                    Some("browser print cancelled; caller dropped"),
+                                );
+                                continue;
+                            }
+                            AwaitOutcome::TimedOut => {
+                                events.browser_status(
+                                    "error",
+                                    None,
+                                    None,
+                                    Some("browser print timed out"),
+                                );
+                                if !reply.is_closed() {
+                                    let _ = reply.send(Err(FetchError::Browser(
+                                        "browser print_html_to_pdf timed out".into(),
+                                    )));
+                                }
+                                continue;
+                            }
+                        };
                         let _ = reply.send(res);
                     }
                     BrowserCommand::RunManualUnlock {
                         task,
                         cancel,
-                        reply,
+                        mut reply,
                     } => {
+                        if reply.is_closed() {
+                            cancel.cancel();
+                            events.browser_status(
+                                "stopped",
+                                task.doi.as_deref(),
+                                Some(&task.url),
+                                Some("manual unlock cancelled before start; caller dropped"),
+                            );
+                            continue;
+                        }
                         // Manual unlock REQUIRES a visible browser (`headless = false`).
                         // If a headless session is currently open, close it cleanly first so
                         // we still maintain AT MOST ONE browser process on the machine!
                         if let Some(existing) = session.as_ref() {
                             if !existing.visible || existing.handle.is_exited() {
                                 if let Some(old) = session.take() {
-                                    backend.close_session(old.handle).await;
+                                    let _ = tokio::time::timeout(
+                                        config.browser_timeout,
+                                        backend.close_session(old.handle),
+                                    )
+                                    .await;
                                     stats.active_sessions.store(0, Ordering::SeqCst);
                                     emit_metrics(&events, &stats);
                                 }
                             }
                         }
-                        let opens = match ensure_session(
-                            &mut session,
-                            &mut load_backoff_until,
-                            &mut launch_generation,
-                            &tx,
-                            &config,
-                            &events,
-                            &stats,
-                            &backend,
-                            false, // visible window for one-shot manual unlock!
-                            task.doi.as_deref(),
-                            Some(&task.url),
+                        let opens = match await_cancellable(
+                            ensure_session(
+                                &mut session,
+                                &mut load_backoff_until,
+                                &mut launch_generation,
+                                &tx,
+                                &config,
+                                &events,
+                                &stats,
+                                &backend,
+                                false, // visible window for one-shot manual unlock!
+                                task.doi.as_deref(),
+                                Some(&task.url),
+                            ),
+                            reply.closed(),
+                            op_deadline(task.timeout, None),
                         )
                         .await
                         {
-                            Ok(opens) => opens,
-                            Err(err) => {
+                            AwaitOutcome::Done(Ok(opens)) => opens,
+                            AwaitOutcome::Done(Err(err)) => {
                                 let _ = reply.send((
                                     InteractiveUnlockResult::Failed(err.to_string()),
                                     0,
                                 ));
                                 continue;
                             }
+                            AwaitOutcome::CallerGone => {
+                                cancel.cancel();
+                                events.browser_status(
+                                    "stopped",
+                                    task.doi.as_deref(),
+                                    Some(&task.url),
+                                    Some("manual unlock cancelled; caller dropped"),
+                                );
+                                continue;
+                            }
+                            AwaitOutcome::TimedOut => {
+                                events.browser_status(
+                                    "error",
+                                    task.doi.as_deref(),
+                                    Some(&task.url),
+                                    Some("manual unlock timed out"),
+                                );
+                                if !reply.is_closed() {
+                                    let _ = reply.send((
+                                        InteractiveUnlockResult::TimedOut(format!(
+                                            "manual unlock timed out after {}ms",
+                                            task.timeout.as_millis()
+                                        )),
+                                        0,
+                                    ));
+                                }
+                                continue;
+                            }
                         };
                         let Some(current) = session.as_ref() else {
-                            let _ = reply.send((
-                                InteractiveUnlockResult::Failed("no active browser session".into()),
-                                opens,
-                            ));
+                            if !reply.is_closed() {
+                                let _ = reply.send((
+                                    InteractiveUnlockResult::Failed(
+                                        "no active browser session".into(),
+                                    ),
+                                    opens,
+                                ));
+                            }
                             continue;
                         };
                         events.browser_status(
@@ -1596,16 +1986,37 @@ async fn browser_actor(
                         );
                         emit_metrics(&events, &stats);
 
-                        let outcome = backend
-                            .interactive_manual_unlock(
+                        let backend_cancel = cancel.clone();
+                        let mut caller_gone = false;
+                        let outcome = match await_cancellable(
+                            backend.interactive_manual_unlock(
                                 current.handle.as_ref(),
                                 &task.url,
                                 &task.scope_domains,
                                 task.kind,
                                 task.timeout,
-                                cancel,
-                            )
-                            .await;
+                                backend_cancel,
+                            ),
+                            reply.closed(),
+                            op_deadline(task.timeout, None),
+                        )
+                        .await
+                        {
+                            AwaitOutcome::Done(o) => o,
+                            AwaitOutcome::CallerGone => {
+                                caller_gone = true;
+                                cancel.cancel();
+                                InteractiveUnlockResult::Cancelled(
+                                    "caller dropped manual unlock".into(),
+                                )
+                            }
+                            AwaitOutcome::TimedOut => InteractiveUnlockResult::TimedOut(
+                                format!(
+                                    "manual unlock timed out after {}ms",
+                                    task.timeout.as_millis()
+                                ),
+                            ),
+                        };
 
                         // On timeout or cancellation, close the visible interactive browser
                         // cleanly if the user's normal mode is headless so no stray window lingers.
@@ -1616,7 +2027,11 @@ async fn browser_actor(
                         ) && config.browser_headless
                         {
                             if let Some(old) = session.take() {
-                                backend.close_session(old.handle).await;
+                                let _ = tokio::time::timeout(
+                                    config.browser_timeout,
+                                    backend.close_session(old.handle),
+                                )
+                                .await;
                                 stats.active_sessions.store(0, Ordering::SeqCst);
                             }
                             events.browser_status(
@@ -1634,7 +2049,9 @@ async fn browser_actor(
                             );
                         }
                         emit_metrics(&events, &stats);
-                        let _ = reply.send((outcome, opens));
+                        if !caller_gone {
+                            let _ = reply.send((outcome, opens));
+                        }
                     }
                     BrowserCommand::ResetAuth => {
                         blocked_dois.clear();
@@ -1858,10 +2275,15 @@ pub struct MockBrowserBackend {
     pub active: AtomicU32,
     pub manual_calls: AtomicU64,
     pub fetch_calls: AtomicU64,
+    pub resolve_calls: AtomicU64,
     resolve_map: Mutex<HashMap<String, BrowserResolution>>,
     default_resolve: Mutex<BrowserResolution>,
     fetch_doc: Mutex<Option<BrowserDocument>>,
     manual_behavior: Mutex<MockManualBehavior>,
+    /// One-shot delays (taken by the next resolve/fetch call) so tests can
+    /// prove the actor cancels in-flight work on dropped/timed-out replies.
+    resolve_delay: Mutex<Option<Duration>>,
+    fetch_delay: Mutex<Option<Duration>>,
 }
 
 impl MockBrowserBackend {
@@ -1873,6 +2295,9 @@ impl MockBrowserBackend {
             active: AtomicU32::new(0),
             manual_calls: AtomicU64::new(0),
             fetch_calls: AtomicU64::new(0),
+            resolve_calls: AtomicU64::new(0),
+            resolve_delay: Mutex::new(None),
+            fetch_delay: Mutex::new(None),
             resolve_map: Mutex::new(HashMap::new()),
             default_resolve: Mutex::new(BrowserResolution {
                 status: BrowserStatus::NeedsLogin,
@@ -1903,6 +2328,14 @@ impl MockBrowserBackend {
             .manual_behavior
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = behavior;
+    }
+
+    pub fn set_resolve_delay(&self, delay: Duration) {
+        *self.resolve_delay.lock().unwrap_or_else(|e| e.into_inner()) = Some(delay);
+    }
+
+    pub fn set_fetch_delay(&self, delay: Duration) {
+        *self.fetch_delay.lock().unwrap_or_else(|e| e.into_inner()) = Some(delay);
     }
 }
 
@@ -1946,7 +2379,18 @@ impl BrowserBackend for MockBrowserBackend {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone()
             });
-        Box::pin(async move { Ok(res) })
+        self.resolve_calls.fetch_add(1, Ordering::SeqCst);
+        let delay = self
+            .resolve_delay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        Box::pin(async move {
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            Ok(res)
+        })
     }
 
     fn fetch_document<'a>(
@@ -1962,7 +2406,15 @@ impl BrowserBackend for MockBrowserBackend {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let url = url.to_string();
+        let delay = self
+            .fetch_delay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         Box::pin(async move {
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
             match doc {
                 Some(mut d) => {
                     if d.final_url.is_empty() {
@@ -2342,5 +2794,139 @@ mod tests {
             backend.launches.load(Ordering::SeqCst),
             backend.closes.load(Ordering::SeqCst)
         );
+    }
+
+    fn test_mgr() -> (
+        tempfile::TempDir,
+        BrowserManager,
+        Arc<MockBrowserBackend>,
+    ) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.data_dir = dir.path().to_path_buf();
+        config.browser_headless = true;
+        config.browser_idle_timeout = Duration::from_secs(60);
+        let backend = Arc::new(MockBrowserBackend::new(MockManualBehavior::NeverComplete));
+        let mgr = BrowserManager::with_backend(
+            &config,
+            Arc::new(EventBus::new()),
+            Arc::new(SessionVault::open(config.session_vault_path()).unwrap()),
+            backend.clone(),
+        );
+        (dir, mgr, backend)
+    }
+
+    async fn wait_until(mut cond: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("condition not met within deadline");
+    }
+
+    #[tokio::test]
+    async fn dropped_fetch_frees_actor_for_next_command() {
+        let (_dir, mgr, backend) = test_mgr();
+        let url = "https://example.org/paper.pdf";
+        backend.set_fetch_document(sample_pdf_doc(url));
+        backend.set_fetch_delay(Duration::from_secs(10));
+
+        let mgr2 = mgr.clone();
+        let handle = tokio::spawn(async move { mgr2.fetch_document_with_opens(url).await });
+        wait_until(|| backend.fetch_calls.load(Ordering::SeqCst) >= 1).await;
+        handle.abort();
+
+        let (doc, _) = tokio::time::timeout(
+            Duration::from_secs(2),
+            mgr.fetch_document_with_opens(url),
+        )
+        .await
+        .expect("actor must be freed by dropped fetch")
+        .unwrap();
+        assert!(doc.bytes.starts_with(b"%PDF-"));
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn resolve_until_times_out_including_queue_wait_and_frees_actor() {
+        let (_dir, mgr, backend) = test_mgr();
+        backend.set_resolve_delay(Duration::from_secs(10));
+
+        let mgr2 = mgr.clone();
+        let slow = tokio::spawn(async move { mgr2.resolve("10.1/slow").await });
+        wait_until(|| backend.resolve_calls.load(Ordering::SeqCst) >= 1).await;
+
+        // Queued behind the slow resolve: must time out on queue wait alone.
+        let start = Instant::now();
+        let err = mgr
+            .resolve_until(
+                "10.1/queued",
+                tokio::time::Instant::now() + Duration::from_millis(100),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout error, got {err}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "queue-wait timeout took too long: {:?}",
+            start.elapsed()
+        );
+
+        slow.abort();
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            mgr.resolve_until(
+                "10.1/fast",
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            ),
+        )
+        .await
+        .expect("actor must be freed after cancellation")
+        .unwrap();
+        assert_eq!(res.status, BrowserStatus::NeedsLogin);
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fetch_document_with_opens_until_times_out_and_frees_actor() {
+        let (_dir, mgr, backend) = test_mgr();
+        let url = "https://example.org/slow.pdf";
+        backend.set_fetch_document(sample_pdf_doc(url));
+        backend.set_fetch_delay(Duration::from_secs(10));
+
+        let start = Instant::now();
+        let err = mgr
+            .fetch_document_with_opens_until(
+                url,
+                tokio::time::Instant::now() + Duration::from_millis(100),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout error, got {err}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let (doc, _) = tokio::time::timeout(
+            Duration::from_secs(2),
+            mgr.fetch_document_with_opens_until(
+                url,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            ),
+        )
+        .await
+        .expect("actor must be freed after timed-out fetch")
+        .unwrap();
+        assert!(doc.bytes.starts_with(b"%PDF-"));
+
+        mgr.shutdown().await;
     }
 }

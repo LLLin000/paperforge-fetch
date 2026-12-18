@@ -416,7 +416,12 @@ async fn daemon_http_sse_manual_unlock_telemetry_warm_cache_and_shutdown() {
     assert!(fetch1.ok);
     let results1: Vec<PaperResult> = serde_json::from_value(fetch1.result.unwrap()).unwrap();
     assert_eq!(results1.len(), 1);
-    assert_eq!(results1[0].status, OutcomeStatus::NeedsLogin);
+    assert_eq!(
+        results1[0].status,
+        OutcomeStatus::NeedsLogin,
+        "result: {:?}",
+        results1[0]
+    );
     let action_id = results1[0]
         .manual_action
         .as_ref()

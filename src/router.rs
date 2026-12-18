@@ -13,7 +13,7 @@
 //!    for solvable SSO/MFA/WebVPN/legal-challenge states, strictly refusing
 //!    confirmed `NOT_ENTITLED`.
 
-use crate::browser::{BrowserDocument, BrowserStatus, ManualUnlockKind};
+use crate::browser::{BrowserDocument, BrowserResolution, BrowserStatus, ManualUnlockKind};
 use crate::browser_manager::{
     BrowserBackend, BrowserManager, ManualUnlockOutcome, ManualUnlockTask,
 };
@@ -249,6 +249,7 @@ impl Drop for TempGuard {
 pub struct Fetcher {
     config: Arc<Config>,
     client: reqwest::Client,
+    cookie_jar: Arc<reqwest::cookie::Jar>,
     tdm_client: reqwest::Client,
     limiter: Arc<RateLimiters>,
     ledger: Arc<Ledger>,
@@ -298,8 +299,10 @@ impl Fetcher {
         vault: Arc<SessionVault>,
         browser_manager: Arc<BrowserManager>,
     ) -> Result<Self> {
-        let client = crate::http::build_client()?;
-        let tdm_client = crate::http::build_no_redirect_client()?;
+        let cookie_jar = Arc::new(reqwest::cookie::Jar::default());
+        vault.populate_cookie_jar(&cookie_jar);
+        let client = crate::http::build_client_with_jar_config(cookie_jar.clone(), &config)?;
+        let tdm_client = crate::http::build_no_redirect_client_with_config(&config)?;
         let limiter = Arc::new(RateLimiters::new(
             config.max_global_concurrency,
             config.max_host_concurrency,
@@ -336,6 +339,7 @@ impl Fetcher {
         Ok(Self {
             config: Arc::new(config),
             client,
+            cookie_jar,
             tdm_client,
             limiter,
             ledger,
@@ -377,6 +381,50 @@ impl Fetcher {
 
     pub fn session_vault(&self) -> &Arc<SessionVault> {
         &self.vault
+    }
+
+    fn sync_vault_cookies(&self) {
+        self.vault.populate_cookie_jar(&self.cookie_jar);
+    }
+
+    fn persist_browser_cookies(&self, paper: &PaperRef, doc: &BrowserDocument) {
+        if doc.cookies.is_empty() {
+            return;
+        }
+        let Some(host) = url::Url::parse(&doc.final_url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        else {
+            return;
+        };
+        let publisher = classify_publisher(paper.doi.as_deref(), Some(&doc.final_url));
+        let key = if publisher != PublisherId::Unknown {
+            publisher.as_str().to_string()
+        } else {
+            crate::session_vault::canonical_publisher_key(&host)
+        };
+        let mut domains = vec![host.clone()];
+        let parts: Vec<&str> = host.split('.').collect();
+        if parts.len() >= 2 {
+            let parent = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+            if !domains.contains(&parent) {
+                domains.push(parent);
+            }
+        }
+        if let Ok(summary) = self.vault.upsert_publisher_cookies(
+            &key,
+            publisher.display_name(),
+            domains,
+            doc.cookies.clone(),
+            "browser_session",
+            Some(true),
+            Some("persisted after browser document fetch"),
+        ) {
+            if let Ok(val) = serde_json::to_value(summary) {
+                self.events.session_vault_status(val);
+            }
+            self.sync_vault_cookies();
+        }
     }
 
     /// Control a persistent batch job (`Pause` / `Resume` / `Cancel` / `RetryFailed`).
@@ -455,6 +503,7 @@ impl Fetcher {
         self.clear_result_cache();
         let _ = self.ledger.clear_all_negative();
         self.browser_manager.reset_auth().await;
+        self.sync_vault_cookies();
         self.institution.reload_auth().await
     }
 
@@ -867,6 +916,18 @@ impl Fetcher {
         job_id: &str,
         options: FetchOptions,
     ) -> Vec<PaperResult> {
+        self.execute_batch_job(job_id, papers, options).await
+    }
+
+    /// Shared batch executor used by CLI, Daemon, HUD, and MCP:
+    /// one pause/resume/cancel-aware execution path with bounded,
+    /// cancellable metadata prefetch and per-paper checkpoint sync.
+    async fn execute_batch_job(
+        &self,
+        job_id: &str,
+        papers: Vec<PaperRef>,
+        options: FetchOptions,
+    ) -> Vec<PaperResult> {
         if papers.is_empty() {
             return Vec::new();
         }
@@ -876,15 +937,25 @@ impl Fetcher {
             .unwrap_or(self.config.institution_enabled);
         let explicit_institution = institution_enabled
             && self.institution.requested_mode() != InstitutionMode::Auto;
+        let cancel = self.jobs.cancellation_token(job_id).unwrap_or_default();
 
-        // Bulk Metadata Prefetch (Performance Blueprint B2): resolve up to 50
-        // DOIs per OpenAlex filter request before racing so cold batches avoid
-        // N*3 individual metadata API round-trips!
+        // Bulk metadata prefetch: bounded and cancellable so a slow metadata
+        // service cannot nail the whole batch to a barrier before downloads.
         let prefetch_map: Arc<HashMap<String, ResolvedPaperMetadata>> =
-            if total >= 2 && !explicit_institution {
+            if total >= 2 && !explicit_institution && !cancel.is_cancelled() {
                 let ctx = self.provider_context();
-                match resolve_batch_metadata(&papers, &ctx).await {
-                    Ok(items) => {
+                let budget = self
+                    .config
+                    .route_timeout
+                    .min(std::time::Duration::from_secs(3));
+                let resolved = tokio::select! {
+                    _ = cancel.cancelled() => None,
+                    res = tokio::time::timeout(budget, resolve_batch_metadata(&papers, &ctx)) => {
+                        res.ok().and_then(Result::ok)
+                    }
+                };
+                match resolved {
+                    Some(items) => {
                         let mut map = HashMap::with_capacity(items.len());
                         for item in items {
                             if let Some(ref doi) = item.doi {
@@ -894,13 +965,12 @@ impl Fetcher {
                         }
                         Arc::new(map)
                     }
-                    Err(_) => Arc::new(HashMap::new()),
+                    None => Arc::new(HashMap::new()),
                 }
             } else {
                 Arc::new(HashMap::new())
             };
 
-        let cancel = self.jobs.cancellation_token(job_id).unwrap_or_default();
         let concurrency = self.config.max_batch_concurrency.max(1);
         let jid = job_id.to_string();
         let mut indexed: Vec<(usize, PaperResult)> = stream::iter(papers.into_iter().enumerate())
@@ -913,100 +983,12 @@ impl Fetcher {
                     enrich_paper_from_metadata(&mut paper, meta);
                 }
                 async move {
-                    if cancel.is_cancelled() {
-                        let result = self.cancelled_result(&jid, &paper);
-                        let _ = self.sync_job_paper_result(&jid, &paper, &result);
-                        return (idx, result);
-                    }
-                    let fetch = self.fetch_paper_with_prefetch(paper.clone(), &jid, opts, prefetch);
-                    tokio::pin!(fetch);
-                    let res = tokio::select! {
-                        _ = cancel.cancelled() => self.cancelled_result(&jid, &paper),
-                        result = &mut fetch => result,
-                    };
-                    if res.message.as_deref() == Some("job cancelled") {
-                        let _ = self.sync_job_paper_result(&jid, &paper, &res);
-                    }
-                    (idx, res)
-                }
-            })
-            .buffer_unordered(concurrency)
-            .collect()
-            .await;
-        indexed.sort_by_key(|(idx, _)| *idx);
-        let mut results = Vec::with_capacity(total);
-        for (_, res) in indexed {
-            results.push(res);
-        }
-        results
-    }
-
-    /// Execute a persistent, publisher-scheduled, pause/resume/cancel-capable
-    /// batch job backed by `JobManager` (`state_machine.rs`) with bulk metadata
-    /// prefetch and publisher-grouped one-shot unlock coalescing.
-    pub async fn fetch_batch_job(
-        &self,
-        job_id: Option<String>,
-        name: Option<String>,
-        papers: Vec<PaperRef>,
-        options: FetchOptions,
-    ) -> Result<(StateJobSummary, Vec<PaperResult>)> {
-        let scheduled = schedule_by_publisher(papers);
-        let record = self.jobs.create_job(job_id, name, scheduled.clone(), None)?;
-        let actual_job_id = record.job_id.clone();
-        if let Some(sum) = self.jobs.get_summary(&actual_job_id) {
-            self.events.job_updated(to_domain_job_summary(&sum));
-        }
-
-        let institution_enabled = options
-            .allow_institution
-            .unwrap_or(self.config.institution_enabled);
-        let explicit_institution = institution_enabled
-            && self.institution.requested_mode() != InstitutionMode::Auto;
-
-        let prefetch_map: Arc<HashMap<String, ResolvedPaperMetadata>> =
-            if scheduled.len() >= 2 && !explicit_institution {
-                let ctx = self.provider_context();
-                match resolve_batch_metadata(&scheduled, &ctx).await {
-                    Ok(items) => {
-                        let mut map = HashMap::with_capacity(items.len());
-                        for item in items {
-                            if let Some(ref doi) = item.doi {
-                                map.insert(format!("doi:{}", doi.to_ascii_lowercase()), item.clone());
-                            }
-                            map.insert(item.query_key.clone(), item);
-                        }
-                        Arc::new(map)
-                    }
-                    Err(_) => Arc::new(HashMap::new()),
-                }
-            } else {
-                Arc::new(HashMap::new())
-            };
-
-        let cancel = self
-            .jobs
-            .cancellation_token(&actual_job_id)
-            .unwrap_or_default();
-        let concurrency = self.config.max_batch_concurrency.max(1);
-        let job_id_ref = actual_job_id.clone();
-
-        let mut indexed: Vec<(usize, PaperResult)> = stream::iter(scheduled.into_iter().enumerate())
-            .map(|(idx, mut paper)| {
-                let opts = options.clone();
-                let jid = job_id_ref.clone();
-                let cancel_tok = cancel.clone();
-                let prefetch = prefetch_map.get(&paper.key()).cloned();
-                if let Some(ref meta) = prefetch {
-                    enrich_paper_from_metadata(&mut paper, meta);
-                }
-                async move {
                     let key = paper.key();
                     let can_run = tokio::select! {
-                        _ = cancel_tok.cancelled() => false,
+                        _ = cancel.cancelled() => false,
                         resumed = self.jobs.wait_if_paused(&jid) => resumed,
                     };
-                    if !can_run || cancel_tok.is_cancelled() {
+                    if !can_run || cancel.is_cancelled() {
                         let cancelled = self.cancelled_result(&jid, &paper);
                         let _ = self.sync_job_paper_result(&jid, &paper, &cancelled);
                         return (idx, cancelled);
@@ -1030,7 +1012,7 @@ impl Fetcher {
                     let fetch = self.fetch_paper_with_prefetch(paper.clone(), &jid, opts, prefetch);
                     tokio::pin!(fetch);
                     let res = tokio::select! {
-                        _ = cancel_tok.cancelled() => self.cancelled_result(&jid, &paper),
+                        _ = cancel.cancelled() => self.cancelled_result(&jid, &paper),
                         result = &mut fetch => result,
                     };
                     let _ = self.sync_job_paper_result(&jid, &paper, &res);
@@ -1040,9 +1022,30 @@ impl Fetcher {
             .buffer_unordered(concurrency)
             .collect()
             .await;
-
         indexed.sort_by_key(|(idx, _)| *idx);
-        let results: Vec<PaperResult> = indexed.into_iter().map(|(_, r)| r).collect();
+        indexed.into_iter().map(|(_, r)| r).collect()
+    }
+
+    /// Execute a persistent, publisher-scheduled, pause/resume/cancel-capable
+    /// batch job backed by `JobManager` (`state_machine.rs`) with bulk metadata
+    /// prefetch and publisher-grouped one-shot unlock coalescing.
+    pub async fn fetch_batch_job(
+        &self,
+        job_id: Option<String>,
+        name: Option<String>,
+        papers: Vec<PaperRef>,
+        options: FetchOptions,
+    ) -> Result<(StateJobSummary, Vec<PaperResult>)> {
+        let scheduled = schedule_by_publisher(papers);
+        let record = self.jobs.create_job(job_id, name, scheduled.clone(), None)?;
+        let actual_job_id = record.job_id.clone();
+        if let Some(sum) = self.jobs.get_summary(&actual_job_id) {
+            self.events.job_updated(to_domain_job_summary(&sum));
+        }
+
+        let results = self
+            .execute_batch_job(&actual_job_id, scheduled, options)
+            .await;
         let summary = self
             .jobs
             .get_summary(&actual_job_id)
@@ -1327,114 +1330,135 @@ impl Fetcher {
                 &mut tracker,
             )
             .await;
-        } else {
-            let prefetch_has_candidates = prefetch
-                .as_ref()
-                .is_some_and(|m| !m.candidates.is_empty());
-            let (mut fast_candidates, fast_attempts, fast_errors, institution_result) =
-                if prefetch_has_candidates {
-                    // Bulk prefetch already returned OpenAlex/Crossref OA & PMC
-                    // candidates — skip redundant per-DOI OpenAlex API call!
-                    let mut seeded = prefetch
-                        .as_ref()
-                        .map(|m| m.candidates.clone())
-                        .unwrap_or_default();
-                    let (upw_res, tdm_res, ncbi_res, inst_res) = tokio::join!(
-                        run_provider(
-                            ProviderId::Unpaywall,
-                            providers::unpaywall::resolve(&paper, &ctx),
-                            self.config.route_timeout,
-                        ),
-                        run_provider(
-                            ProviderId::Elsevier,
-                            providers::tdm::resolve(&paper, &ctx),
-                            self.config.route_timeout,
-                        ),
-                        async {
-                            if paper.pmid.is_some() || paper.pmcid.is_some() {
-                                Some(run_provider(
-                                    ProviderId::NcbiPmc,
-                                    providers::ncbi_pmc::resolve(&paper, &ctx),
-                                    self.config.route_timeout,
-                                ).await)
-                            } else {
-                                None
-                            }
-                        },
-                        async {
-                            if institution_enabled && paper.doi.is_some() {
-                                Some(self.institution.candidates(&paper, &self.client).await)
-                            } else {
-                                None
-                            }
-                        }
-                    );
-                    let mut provider_results = vec![upw_res, tdm_res];
-                    if let Some(ncbi_res) = ncbi_res {
-                        provider_results.push(ncbi_res);
-                    }
-                    let (resolved, attempts, errors) =
-                        collect_provider_outputs(provider_results);
-                    seeded.extend(resolved);
-                    (seeded, attempts, errors, inst_res)
-                } else {
-                    let fast_future = resolve_fast(&paper, &ctx, self.config.route_timeout);
-                    let institution_future = async {
-                        if institution_enabled && paper.doi.is_some() {
-                            Some(self.institution.candidates(&paper, &self.client).await)
-                        } else {
-                            None
-                        }
-                    };
-                    let ((fc, fa, fe), ir) = tokio::join!(fast_future, institution_future);
-                    (fc, fa, fe, ir)
-                };
-            for attempt in &fast_attempts {
-                result.attempts.push(attempt.clone());
-                self.record_attempt(job_id, &paper, attempt);
-            }
-            errors.extend(fast_errors);
-            // Zero-network direct preprint routes (arXiv, bioRxiv/medRxiv)
-            fast_candidates.extend(providers::preprints::resolve_fast_preprints(&paper));
-            adjust_tdm_priorities(&mut fast_candidates, tracker.publisher);
-            dedupe_and_sort(&mut fast_candidates);
-            fast_has_ncbi_pmc = fast_candidates
-                .iter()
-                .any(|candidate| candidate.provider == ProviderId::NcbiPmc);
-            combined_candidates.extend(fast_candidates);
-            if let Some(inst_res) = institution_result {
-                self.apply_institution_result(
+            dedupe_and_sort(&mut combined_candidates);
+            if let Some(artifact) = self
+                .race_candidates(
                     &paper,
-                    inst_res,
-                    &mut combined_candidates,
+                    job_id,
+                    &mut result,
+                    combined_candidates,
+                    deadline,
+                    &mut tried_urls,
                     &mut webvpn_to_direct,
                     &mut terminal,
                     &mut next_action,
                     &mut failure_messages,
                     &mut tracker,
-                );
+                )
+                .await
+            {
+                return self
+                    .finish_success(job_id, &paper, result, artifact, started, &mut tracker)
+                    .await;
             }
-        }
-        dedupe_and_sort(&mut combined_candidates);
-        if let Some(artifact) = self
-            .race_candidates(
-                &paper,
-                job_id,
-                &mut result,
-                combined_candidates,
-                deadline,
-                &mut tried_urls,
-                &webvpn_to_direct,
-                &mut terminal,
-                &mut next_action,
-                &mut failure_messages,
-                &mut tracker,
-            )
-            .await
-        {
-            return self
-                .finish_success(job_id, &paper, result, artifact, started, &mut tracker)
-                .await;
+        } else {
+            // Stream each provider's candidates directly into the download race:
+            // a fast OpenAlex/PMC/Unpaywall hit starts downloading immediately
+            // instead of waiting for slower metadata providers or prefetch barriers.
+            let prefetch_has_candidates = prefetch
+                .as_ref()
+                .is_some_and(|m| !m.candidates.is_empty());
+            let mut initial = providers::preprints::resolve_fast_preprints(&paper);
+            initial.extend(oa_publisher_direct_candidates(&paper));
+            let mut resolvers: FuturesUnordered<ResolveFuture> = FuturesUnordered::new();
+            let mut resolver_count = 0usize;
+
+            if prefetch_has_candidates {
+                if let Some(meta) = prefetch.as_ref() {
+                    initial.extend(meta.candidates.clone());
+                }
+                push_provider_resolver(
+                    &mut resolvers,
+                    &mut resolver_count,
+                    ProviderId::Unpaywall,
+                    paper.clone(),
+                    ctx.clone(),
+                    self.config.route_timeout,
+                );
+                push_provider_resolver(
+                    &mut resolvers,
+                    &mut resolver_count,
+                    ProviderId::Elsevier,
+                    paper.clone(),
+                    ctx.clone(),
+                    self.config.route_timeout,
+                );
+                // Always race NCBI efetch JATS XML: it resolves PMCID from DOI
+                // itself and often succeeds when PMC PDF endpoints hit PoW.
+                if paper.doi.is_some() || paper.pmid.is_some() || paper.pmcid.is_some() {
+                    push_provider_resolver(
+                        &mut resolvers,
+                        &mut resolver_count,
+                        ProviderId::NcbiPmc,
+                        paper.clone(),
+                        ctx.clone(),
+                        self.config.route_timeout,
+                    );
+                }
+            } else if paper.doi.is_none() && (paper.pmid.is_some() || paper.pmcid.is_some()) {
+                for provider in [ProviderId::EuropePmc, ProviderId::NcbiPmc] {
+                    push_provider_resolver(
+                        &mut resolvers,
+                        &mut resolver_count,
+                        provider,
+                        paper.clone(),
+                        ctx.clone(),
+                        self.config.route_timeout,
+                    );
+                }
+            } else {
+                let mut ids = vec![
+                    ProviderId::OpenAlex,
+                    ProviderId::Unpaywall,
+                    ProviderId::Elsevier,
+                ];
+                if paper.doi.is_some() || paper.pmid.is_some() || paper.pmcid.is_some() {
+                    ids.push(ProviderId::NcbiPmc);
+                }
+                for provider in ids {
+                    push_provider_resolver(
+                        &mut resolvers,
+                        &mut resolver_count,
+                        provider,
+                        paper.clone(),
+                        ctx.clone(),
+                        self.config.route_timeout,
+                    );
+                }
+            }
+            if institution_enabled && paper.doi.is_some() {
+                let institution = self.institution.clone();
+                let inst_paper = paper.clone();
+                let client = self.client.clone();
+                resolvers.push(Box::pin(async move {
+                    ResolveEvent::Institution(institution.candidates(&inst_paper, &client).await)
+                }));
+                resolver_count += 1;
+            }
+            if let Some(artifact) = self
+                .race_candidates_streaming(
+                    &paper,
+                    job_id,
+                    &mut result,
+                    initial,
+                    resolvers,
+                    resolver_count,
+                    deadline,
+                    &mut tried_urls,
+                    &mut webvpn_to_direct,
+                    &mut terminal,
+                    &mut next_action,
+                    &mut failure_messages,
+                    &mut tracker,
+                    &mut errors,
+                    &mut fast_has_ncbi_pmc,
+                )
+                .await
+            {
+                return self
+                    .finish_success(job_id, &paper, result, artifact, started, &mut tracker)
+                    .await;
+            }
         }
 
         // Lane 2: NCBI PMC JATS XML fallback (OA/auto mode only, when not already checked).
@@ -1457,7 +1481,7 @@ impl Fetcher {
                     epmc_candidates,
                     deadline,
                     &mut tried_urls,
-                    &webvpn_to_direct,
+                    &mut webvpn_to_direct,
                     &mut terminal,
                     &mut next_action,
                     &mut failure_messages,
@@ -1488,7 +1512,18 @@ impl Fetcher {
 
         // Lane 3: Authenticated persistent browser session lane (opt-in, never on NOT_ENTITLED).
         if browser_enabled && !confirmed_not_entitled {
-            if let Some(doi) = paper.doi.as_deref() {
+            if deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .is_zero()
+            {
+                terminal.push(OutcomeStatus::Timeout);
+                failure_messages.push("automated deadline exceeded before browser lane".to_string());
+                tracker.record_unexpected(
+                    &self.events,
+                    "automated_deadline_exceeded",
+                    "deadline reached before browser resolution",
+                );
+            } else if let Some(doi) = paper.doi.as_deref() {
                 self.events.route_decision(
                     &paper.key(),
                     "browser_session",
@@ -1496,7 +1531,34 @@ impl Fetcher {
                     "attempting authenticated persistent browser session",
                 );
                 let launches_before = self.browser_manager.launch_count();
-                let resolution = self.browser_manager.resolve(doi).await;
+                // Queue wait and browser execution both count against the same
+                // absolute automated deadline.
+                let resolution = match tokio::time::timeout_at(
+                    deadline,
+                    self.browser_manager.resolve_until(doi, deadline),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => {
+                        terminal.push(OutcomeStatus::Timeout);
+                        failure_messages
+                            .push("automated deadline exceeded during browser resolve".to_string());
+                        tracker.record_unexpected(
+                            &self.events,
+                            "automated_deadline_exceeded",
+                            "browser resolve hit absolute deadline",
+                        );
+                        Ok(BrowserResolution {
+                            status: BrowserStatus::Error,
+                            final_url: None,
+                            pdf_url: None,
+                            title: None,
+                            message: Some("automated deadline exceeded".to_string()),
+                            html_available: false,
+                        })
+                    }
+                };
                 let launches_delta = self
                     .browser_manager
                     .launch_count()
@@ -1533,12 +1595,26 @@ impl Fetcher {
                                     .clone()
                                     .or_else(|| res.html_available.then(|| res.final_url.clone()).flatten());
                                 if let Some(target_url) = target_url {
-                                    match self
-                                        .browser_manager
-                                        .fetch_document_with_opens(&target_url)
-                                        .await
+                                    match tokio::time::timeout_at(
+                                        deadline,
+                                        self.browser_manager
+                                            .fetch_document_with_opens_until(&target_url, deadline),
+                                    )
+                                    .await
                                     {
-                                        Ok((doc, opens)) => {
+                                        Err(_) => {
+                                            terminal.push(OutcomeStatus::Timeout);
+                                            failure_messages.push(
+                                                "automated deadline exceeded during browser document fetch"
+                                                    .to_string(),
+                                            );
+                                            tracker.record_unexpected(
+                                                &self.events,
+                                                "automated_deadline_exceeded",
+                                                "browser document fetch hit absolute deadline",
+                                            );
+                                        }
+                                        Ok(Ok((doc, opens))) => {
                                             tracker.browser_opens =
                                                 tracker.browser_opens.saturating_add(opens);
                                             self.institution.sync_vault_into_jar();
@@ -1586,7 +1662,7 @@ impl Fetcher {
                                                 }
                                             }
                                         }
-                                        Err(error) => {
+                                        Ok(Err(error)) => {
                                             let msg = error.to_string();
                                             tracker.record_unexpected(
                                                 &self.events,
@@ -1733,7 +1809,7 @@ impl Fetcher {
                                         retry_candidates,
                                         retry_deadline,
                                         &mut retry_tried,
-                                        &retry_map,
+                                        &mut retry_map,
                                         &mut terminal,
                                         &mut next_action,
                                         &mut failure_messages,
@@ -1843,9 +1919,80 @@ impl Fetcher {
         });
         result.elapsed_ms = started.elapsed().as_millis() as u64;
         result.telemetry = tracker.to_telemetry(result.elapsed_ms);
+        self.ensure_manual_action_for_failure(&paper, &mut result);
         populate_failure_diagnostics(&mut result);
         self.record_result(job_id, &paper, &result);
         result
+    }
+
+    fn ensure_manual_action_for_failure(&self, paper: &PaperRef, result: &mut PaperResult) {
+        if result.status.is_success()
+            || result.status.is_not_entitled()
+            || result.manual_action.is_some()
+        {
+            return;
+        }
+        let msg = result
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let solvable_status = matches!(
+            result.status,
+            OutcomeStatus::NeedsLogin
+                | OutcomeStatus::ManualRequired
+                | OutcomeStatus::Challenge
+                | OutcomeStatus::BlockedByHost
+                | OutcomeStatus::ManualTimeout
+        );
+        let proof_marker = msg.contains("proof-of-work")
+            || msg.contains("challenge")
+            || msg.contains("captcha")
+            || msg.contains("login")
+            || msg.contains("sso");
+        if !solvable_status && !proof_marker {
+            return;
+        }
+        let publisher = classify_publisher(paper.doi.as_deref(), None);
+        let open_url = paper
+            .doi
+            .as_deref()
+            .map(|d| format!("https://doi.org/{d}"))
+            .or_else(|| {
+                paper
+                    .input
+                    .as_deref()
+                    .filter(|v| v.starts_with("http://") || v.starts_with("https://"))
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| {
+                paper
+                    .pmcid
+                    .as_deref()
+                    .map(|p| format!("https://pmc.ncbi.nlm.nih.gov/articles/{p}/"))
+                    .unwrap_or_else(|| "https://scholar.google.com/".to_string())
+            });
+        let kind = if msg.contains("proof-of-work") || msg.contains("challenge") || msg.contains("captcha") {
+            ManualUnlockKind::Challenge
+        } else {
+            ManualUnlockKind::PublisherSso
+        };
+        let host = host_from_url(&open_url);
+        let scope = format!("publisher:{}", publisher.as_str());
+        let task = ManualUnlockTask {
+            action_id: None,
+            paper_key: paper.key(),
+            doi: paper.doi.clone(),
+            url: open_url,
+            publisher: Some(publisher.as_str().to_string()),
+            channel: "browser".to_string(),
+            scope,
+            scope_domains: host.into_iter().collect(),
+            kind,
+            reason: result.message.clone().unwrap_or_else(|| "manual acquisition required".to_string()),
+            timeout: self.config.manual_unlock_timeout,
+        };
+        result.manual_action = Some(self.browser_manager.register_pending_manual(task));
     }
 
     async fn finalize_manual_outcome(
@@ -1952,6 +2099,8 @@ impl Fetcher {
                         result.next_action = default_next_action(outcome, paper).map(str::to_string);
                         result.elapsed_ms = started.elapsed().as_millis() as u64;
                         result.telemetry = tracker.to_telemetry(result.elapsed_ms);
+                        self.ensure_manual_action_for_failure(paper, &mut result);
+                        populate_failure_diagnostics(&mut result);
                         self.record_result(job_id, paper, &result);
                         result
                     }
@@ -1971,6 +2120,7 @@ impl Fetcher {
                 result.message = Some(reason);
                 result.elapsed_ms = started.elapsed().as_millis() as u64;
                 result.telemetry = tracker.to_telemetry(result.elapsed_ms);
+                populate_failure_diagnostics(&mut result);
                 self.record_result(job_id, paper, &result);
                 result
             }
@@ -1988,6 +2138,8 @@ impl Fetcher {
                 result.message = Some(reason);
                 result.elapsed_ms = started.elapsed().as_millis() as u64;
                 result.telemetry = tracker.to_telemetry(result.elapsed_ms);
+                self.ensure_manual_action_for_failure(paper, &mut result);
+                populate_failure_diagnostics(&mut result);
                 self.record_result(job_id, paper, &result);
                 result
             }
@@ -2002,6 +2154,8 @@ impl Fetcher {
                 result.message = Some(reason);
                 result.elapsed_ms = started.elapsed().as_millis() as u64;
                 result.telemetry = tracker.to_telemetry(result.elapsed_ms);
+                self.ensure_manual_action_for_failure(paper, &mut result);
+                populate_failure_diagnostics(&mut result);
                 self.record_result(job_id, paper, &result);
                 result
             }
@@ -2340,32 +2494,70 @@ impl Fetcher {
         candidates: Vec<Candidate>,
         deadline: tokio::time::Instant,
         tried_urls: &mut HashSet<String>,
-        webvpn_to_direct: &HashMap<String, String>,
+        webvpn_to_direct: &mut HashMap<String, String>,
         terminal: &mut Vec<OutcomeStatus>,
         next_action: &mut Option<String>,
         failure_messages: &mut Vec<String>,
         tracker: &mut TaskTracker,
     ) -> Option<Artifact> {
-        let mut queue: Vec<Candidate> = candidates
-            .into_iter()
-            .filter(|candidate| tried_urls.insert(candidate.url.clone()))
-            .collect();
-        if queue.is_empty() {
-            return None;
+        let mut errors = Vec::new();
+        let mut fast_has_ncbi_pmc = false;
+        self.race_candidates_streaming(
+            paper,
+            job_id,
+            result,
+            candidates,
+            FuturesUnordered::new(),
+            0,
+            deadline,
+            tried_urls,
+            webvpn_to_direct,
+            terminal,
+            next_action,
+            failure_messages,
+            tracker,
+            &mut errors,
+            &mut fast_has_ncbi_pmc,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn race_candidates_streaming(
+        &self,
+        paper: &PaperRef,
+        job_id: &str,
+        result: &mut PaperResult,
+        candidates: Vec<Candidate>,
+        mut resolvers: FuturesUnordered<ResolveFuture>,
+        mut resolver_count: usize,
+        deadline: tokio::time::Instant,
+        tried_urls: &mut HashSet<String>,
+        webvpn_to_direct: &mut HashMap<String, String>,
+        terminal: &mut Vec<OutcomeStatus>,
+        next_action: &mut Option<String>,
+        failure_messages: &mut Vec<String>,
+        tracker: &mut TaskTracker,
+        errors: &mut Vec<String>,
+        fast_has_ncbi_pmc: &mut bool,
+    ) -> Option<Artifact> {
+        let mut pending: Vec<Candidate> = Vec::new();
+        for candidate in candidates {
+            enqueue_pending(&mut pending, tried_urls, candidate);
         }
+        sort_pending(&mut pending);
         let cancel = CancellationToken::new();
         let mut in_flight: FuturesUnordered<
             Pin<Box<dyn Future<Output = (Candidate, Attempt, DownloadOutcome)> + Send + '_>>,
         > = FuturesUnordered::new();
-        let mut next_index = 0usize;
-
-        while next_index < queue.len() && in_flight.len() < MAX_RACE_CANDIDATES {
-            let candidate = queue[next_index].clone();
-            next_index += 1;
-            in_flight.push(self.spawn_download(candidate, paper.clone(), &cancel));
-        }
 
         loop {
+            while in_flight.len() < MAX_RACE_CANDIDATES {
+                let Some(candidate) = pop_pending(&mut pending) else {
+                    break;
+                };
+                in_flight.push(self.spawn_download(candidate, paper.clone(), &cancel));
+            }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 terminal.push(OutcomeStatus::Timeout);
@@ -2378,10 +2570,11 @@ impl Fetcher {
                 cancel.cancel();
                 break;
             }
-            let next = tokio::time::timeout(remaining, in_flight.next()).await;
-            let Some((candidate, attempt, outcome)) = (match next {
-                Ok(v) => v,
-                Err(_) => {
+            if in_flight.is_empty() && resolver_count == 0 {
+                break;
+            }
+            let download = tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
                     terminal.push(OutcomeStatus::Timeout);
                     failure_messages.push("automated deadline exceeded".to_string());
                     tracker.record_unexpected(
@@ -2392,8 +2585,58 @@ impl Fetcher {
                     cancel.cancel();
                     break;
                 }
-            }) else {
-                break;
+                event = resolvers.next(), if resolver_count > 0 => {
+                    let Some(event) = event else {
+                        resolver_count = 0;
+                        continue;
+                    };
+                    resolver_count -= 1;
+                    match event {
+                        ResolveEvent::Provider((mut found, attempt)) => {
+                            if let Some(attempt) = attempt {
+                                if !attempt.reason.is_empty() {
+                                    errors.push(format!(
+                                        "{}: {}",
+                                        attempt.provider.as_str(),
+                                        attempt.reason
+                                    ));
+                                }
+                                result.attempts.push(attempt.clone());
+                                self.record_attempt(job_id, paper, &attempt);
+                            }
+                            adjust_tdm_priorities(&mut found, tracker.publisher);
+                            for candidate in found {
+                                if candidate.provider == ProviderId::NcbiPmc {
+                                    *fast_has_ncbi_pmc = true;
+                                }
+                                enqueue_pending(&mut pending, tried_urls, candidate);
+                            }
+                            sort_pending(&mut pending);
+                        }
+                        ResolveEvent::Institution(inst_res) => {
+                            let mut inst_candidates = Vec::new();
+                            self.apply_institution_result(
+                                paper,
+                                inst_res,
+                                &mut inst_candidates,
+                                &mut *webvpn_to_direct,
+                                terminal,
+                                next_action,
+                                failure_messages,
+                                tracker,
+                            );
+                            for candidate in inst_candidates {
+                                enqueue_pending(&mut pending, tried_urls, candidate);
+                            }
+                            sort_pending(&mut pending);
+                        }
+                    }
+                    continue;
+                }
+                download = in_flight.next(), if !in_flight.is_empty() => download,
+            };
+            let Some((candidate, attempt, outcome)) = download else {
+                continue;
             };
 
             result.attempts.push(attempt.clone());
@@ -2454,7 +2697,7 @@ impl Fetcher {
                                     Some("institution"),
                                     "WebVPN egress returned HTTP 406; falling back to campus direct",
                                 );
-                                queue.push(Candidate {
+                                pending.push(Candidate {
                                     provider: ProviderId::Institution,
                                     url: direct_url,
                                     version: candidate.version,
@@ -2477,7 +2720,7 @@ impl Fetcher {
                                 crate::providers::ncbi_pmc::html_candidate_for_pmcid(&pmcid, &ctx)
                             {
                                 if tried_urls.insert(html.url.clone()) {
-                                    queue.push(html);
+                                    pending.push(html);
                                 }
                             }
                         }
@@ -2491,7 +2734,7 @@ impl Fetcher {
                                 crate::providers::ncbi_pmc::candidate_for_pmcid(&pmcid, &ctx)
                             {
                                 if tried_urls.insert(xml_cand.url.clone()) {
-                                    queue.push(xml_cand);
+                                    pending.push(xml_cand);
                                 }
                             }
                         }
@@ -2502,11 +2745,7 @@ impl Fetcher {
                     if next_action.is_none() {
                         *next_action = action;
                     }
-                    while next_index < queue.len() && in_flight.len() < MAX_RACE_CANDIDATES {
-                        let next_cand = queue[next_index].clone();
-                        next_index += 1;
-                        in_flight.push(self.spawn_download(next_cand, paper.clone(), &cancel));
-                    }
+                    sort_pending(&mut pending);
                 }
             }
         }
@@ -2795,6 +3034,15 @@ impl Fetcher {
     }
 
     async fn download_inner(&self, candidate: &Candidate, paper: &PaperRef) -> DownloadOutcome {
+        self.download_inner_with_pow(candidate, paper, true).await
+    }
+
+    async fn download_inner_with_pow(
+        &self,
+        candidate: &Candidate,
+        paper: &PaperRef,
+        allow_pow_retry: bool,
+    ) -> DownloadOutcome {
         if candidate.provider == ProviderId::Browser {
             return self.download_browser_inner(candidate, paper).await;
         }
@@ -2978,10 +3226,21 @@ impl Fetcher {
                 }
             };
             if is_pmc_pow_page(&html) {
-                unexpected_events.push((
-                    "pmc_pow_interstitial".to_string(),
-                    host_from_url(&final_base).unwrap_or_else(|| host.clone()),
-                ));
+                let pow_host =
+                    host_from_url(&final_base).unwrap_or_else(|| host.clone());
+                if allow_pow_retry {
+                    if let Some((name, value)) = crate::http::solve_pmc_pow_cookie(&html) {
+                        if let Ok(parsed) = url::Url::parse(&final_base) {
+                            self.cookie_jar
+                                .add_cookie_str(&format!("{name}={value}"), &parsed);
+                            unexpected_events
+                                .push(("pmc_pow_solved".to_string(), pow_host.clone()));
+                            return Box::pin(self.download_inner_with_pow(candidate, paper, false))
+                                .await;
+                        }
+                    }
+                }
+                unexpected_events.push(("pmc_pow_interstitial".to_string(), pow_host));
                 return DownloadOutcome::Failure {
                     status: AttemptStatus::Rejected,
                     outcome: OutcomeStatus::VerifyRejected,
@@ -3256,6 +3515,22 @@ impl Fetcher {
                 let follow_pub = classify_publisher(paper.doi.as_deref(), Some(&follow_final_url));
                 let bytes = response.bytes().await.unwrap_or_default();
                 if is_pmc_pow_page(&bytes) {
+                    if allow_pow_retry {
+                        if let Some((name, value)) = crate::http::solve_pmc_pow_cookie(&bytes) {
+                            if let Ok(parsed) = url::Url::parse(&follow_final_url) {
+                                self.cookie_jar
+                                    .add_cookie_str(&format!("{name}={value}"), &parsed);
+                                unexpected_events.push((
+                                    "pmc_pow_solved".to_string(),
+                                    follow_actual_host.clone(),
+                                ));
+                                return Box::pin(self.download_inner_with_pow(
+                                    &followed, paper, false,
+                                ))
+                                .await;
+                            }
+                        }
+                    }
                     unexpected_events.push((
                         "pmc_pow_interstitial".to_string(),
                         follow_actual_host,
@@ -3510,6 +3785,22 @@ impl Fetcher {
                         };
                     }
                     if is_pmc_pow_page(&prefix) {
+                        if allow_pow_retry {
+                            if let Some((name, value)) =
+                                crate::http::solve_pmc_pow_cookie(&prefix)
+                            {
+                                if let Ok(parsed) = url::Url::parse(&response_url) {
+                                    self.cookie_jar
+                                        .add_cookie_str(&format!("{name}={value}"), &parsed);
+                                    unexpected_events
+                                        .push(("pmc_pow_solved".to_string(), host.clone()));
+                                    return Box::pin(self.download_inner_with_pow(
+                                        candidate, paper, false,
+                                    ))
+                                    .await;
+                                }
+                            }
+                        }
                         unexpected_events
                             .push(("pmc_pow_interstitial".to_string(), host.clone()));
                         return DownloadOutcome::Failure {
@@ -4013,6 +4304,7 @@ impl Fetcher {
         doc: BrowserDocument,
         source: ProviderId,
     ) -> DownloadOutcome {
+        self.persist_browser_cookies(paper, &doc);
         if doc.bytes.len() as u64 > self.config.max_download_bytes {
             return DownloadOutcome::simple_failure(
                 AttemptStatus::Rejected,
@@ -4496,6 +4788,7 @@ fn populate_failure_diagnostics(result: &mut PaperResult) {
     if result.status.is_success() {
         return;
     }
+    result.manual_download = Some(build_manual_download_guide(result));
     result.source_failures = result
         .attempts
         .iter()
@@ -4531,6 +4824,175 @@ fn populate_failure_diagnostics(result: &mut PaperResult) {
         }
         _ => "Check DOI/title metadata or try institutional access / OA search.".to_string(),
     });
+}
+
+fn build_manual_download_guide(result: &PaperResult) -> ManualDownloadGuide {
+    let publisher = classify_publisher(result.doi.as_deref(), None);
+    let open_url = if let Some(doi) = result.doi.as_deref() {
+        format!("https://doi.org/{doi}")
+    } else if let Some(input) = result
+        .input
+        .as_deref()
+        .filter(|v| v.starts_with("http://") || v.starts_with("https://"))
+    {
+        input.to_string()
+    } else if let Some(pmcid) = result.pmcid.as_deref() {
+        format!("https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/")
+    } else if let Some(pmid) = result.pmid.as_deref() {
+        format!("https://pubmed.ncbi.nlm.nih.gov/{pmid}/")
+    } else {
+        "https://doi.org/".to_string()
+    };
+    let mut alternate_urls = Vec::new();
+    if let Some(doi) = result.doi.as_deref() {
+        for (url, _, _) in publisher_fast_urls(publisher, doi, None) {
+            if !alternate_urls.contains(&url) && url != open_url {
+                alternate_urls.push(url);
+            }
+        }
+    }
+    if let Some(pmcid) = result.pmcid.as_deref() {
+        let pmc_url = format!("https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/");
+        if !alternate_urls.contains(&pmc_url) && pmc_url != open_url {
+            alternate_urls.push(pmc_url);
+        }
+    }
+    if let Some(pmid) = result.pmid.as_deref() {
+        let pubmed_url = format!("https://pubmed.ncbi.nlm.nih.gov/{pmid}/");
+        if !alternate_urls.contains(&pubmed_url) && pubmed_url != open_url {
+            alternate_urls.push(pubmed_url);
+        }
+    }
+    let msg = result.message.clone().unwrap_or_default();
+    let msg_lower = msg.to_ascii_lowercase();
+    let reason_kind = if result.status == OutcomeStatus::NotEntitled
+        || msg_lower.contains("not entitled")
+        || msg_lower.contains("not subscribed")
+        || msg_lower.contains("does not have access")
+    {
+        "not_subscribed"
+    } else if result.status == OutcomeStatus::NeedsLogin
+        || result.status == OutcomeStatus::ManualRequired
+        || msg_lower.contains("login")
+        || msg_lower.contains("sso")
+    {
+        "login_required"
+    } else if result.status == OutcomeStatus::Challenge
+        || msg_lower.contains("proof-of-work")
+        || msg_lower.contains("challenge")
+        || msg_lower.contains("captcha")
+    {
+        "anti_bot_challenge"
+    } else if result.status == OutcomeStatus::BlockedByHost {
+        "host_blocked"
+    } else if result.status == OutcomeStatus::VerifyRejected {
+        "verification_rejected"
+    } else if matches!(
+        result.status,
+        OutcomeStatus::NetworkError | OutcomeStatus::Timeout | OutcomeStatus::RateLimited
+    ) {
+        "network_or_rate_limit"
+    } else {
+        "manual_acquisition_required"
+    };
+    let requires_institution_login = matches!(
+        reason_kind,
+        "login_required" | "anti_bot_challenge" | "host_blocked"
+    );
+    let summary = match reason_kind {
+        "not_subscribed" => {
+            "No institutional subscription was detected for this article; signing in again will not unlock it."
+                .to_string()
+        }
+        "login_required" => {
+            "The publisher requires an institutional login or authorized campus session to download the PDF."
+                .to_string()
+        }
+        "anti_bot_challenge" => {
+            "The publisher or PMC requires an interactive browser verification before the PDF can be retrieved."
+                .to_string()
+        }
+        "host_blocked" => {
+            "The publisher temporarily rejected automated access; a browser session or retry later is needed."
+                .to_string()
+        }
+        "verification_rejected" => {
+            "A file was downloaded but failed full-text verification, so it was not saved as the article."
+                .to_string()
+        }
+        "network_or_rate_limit" => {
+            "The download failed because of a network, timeout, or rate-limit condition; retry later."
+                .to_string()
+        }
+        _ => "Automatic download could not complete; open the publisher page to retrieve the PDF manually."
+            .to_string(),
+    };
+    let mut steps: Vec<String> = Vec::new();
+    match reason_kind {
+        "not_subscribed" => {
+            steps.push(format!(
+                "Open {open_url} in a browser to confirm the article page and available access options."
+            ));
+            steps.push(
+                "If your school/institution is not subscribed, use library document delivery/interlibrary loan or contact the authors; signing in again will not unlock it."
+                    .to_string(),
+            );
+        }
+        "login_required" => {
+            steps.push(format!(
+                "Open {open_url}, sign in through your institution/library proxy, then click the PDF download link."
+            ));
+            steps.push(
+                "Or use the one-click unlock command below; the dedicated browser session will be reused for future articles."
+                    .to_string(),
+            );
+        }
+        "anti_bot_challenge" | "host_blocked" => {
+            steps.push(format!(
+                "Open {open_url} in a real browser and complete the institutional login or challenge once."
+            ));
+            steps.push(
+                "After download starts, let PaperForge persist the session cookie so the HTTP fast path can reuse it."
+                    .to_string(),
+            );
+        }
+        "network_or_rate_limit" => {
+            steps.push(format!(
+                "Retry later or open {open_url} directly in a browser while the network/host recovers."
+            ));
+        }
+        _ => {
+            steps.push(format!(
+                "Open {open_url} in a browser and use the publisher PDF link or your institutional access."
+            ));
+        }
+    }
+    if let Some(alt) = alternate_urls.first() {
+        steps.push(format!("Direct publisher/alternate URL to try: {alt}"));
+    }
+    let one_click_command = if let Some(action) = &result.manual_action {
+        action
+            .solvable
+            .then(|| format!("paperforge-fetch unlock --action-id {}", action.action_id))
+    } else if reason_kind == "login_required" || reason_kind == "anti_bot_challenge" {
+        result
+            .doi
+            .as_deref()
+            .map(|d| format!("paperforge-fetch unlock --doi {d} --timeout-secs 180"))
+    } else {
+        None
+    };
+    ManualDownloadGuide {
+        reason_kind: reason_kind.to_string(),
+        summary,
+        open_url,
+        alternate_urls,
+        steps,
+        requires_institution_login,
+        publisher: (publisher != PublisherId::Unknown)
+            .then(|| publisher.as_str().to_string()),
+        one_click_command,
+    }
 }
 
 fn paper_from_manual_request(
@@ -4613,6 +5075,98 @@ fn modified_ns(meta: &std::fs::Metadata) -> Option<u64> {
 }
 
 type ProviderOutcome = (Vec<Candidate>, Option<Attempt>);
+type ResolveFuture = Pin<Box<dyn Future<Output = ResolveEvent> + Send + 'static>>;
+
+enum ResolveEvent {
+    Provider(ProviderOutcome),
+    Institution(Result<Vec<Candidate>>),
+}
+
+async fn call_provider(
+    provider: ProviderId,
+    paper: &PaperRef,
+    ctx: &ProviderContext,
+) -> Result<Vec<Candidate>> {
+    match provider {
+        ProviderId::OpenAlex => providers::openalex::resolve(paper, ctx).await,
+        ProviderId::EuropePmc => providers::europepmc::resolve(paper, ctx).await,
+        ProviderId::NcbiPmc => providers::ncbi_pmc::resolve(paper, ctx).await,
+        ProviderId::Unpaywall => providers::unpaywall::resolve(paper, ctx).await,
+        ProviderId::Elsevier => providers::tdm::resolve(paper, ctx).await,
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Publisher-hosted direct PDF URLs that work without institutional auth
+/// (notably Springer's cookie-redirect PDF endpoint). Tried alongside OA
+/// providers; verification still enforces identity and body completeness.
+fn oa_publisher_direct_candidates(paper: &PaperRef) -> Vec<Candidate> {
+    let Some(doi) = paper.doi.as_deref() else {
+        return Vec::new();
+    };
+    let publisher = classify_publisher(Some(doi), None);
+    if matches!(
+        publisher,
+        PublisherId::Unknown | PublisherId::Pmc | PublisherId::CnLegal
+    ) {
+        return Vec::new();
+    }
+    publisher_fast_urls(publisher, doi, None)
+        .into_iter()
+        .map(|(url, format, priority)| Candidate {
+            provider: ProviderId::PublisherDirect,
+            url,
+            version: Some(Version::Published),
+            format,
+            priority,
+            route_cost: RouteCost::Free,
+        })
+        .collect()
+}
+
+fn push_provider_resolver(
+    resolvers: &mut FuturesUnordered<ResolveFuture>,
+    count: &mut usize,
+    provider: ProviderId,
+    paper: PaperRef,
+    ctx: ProviderContext,
+    timeout: Duration,
+) {
+    resolvers.push(Box::pin(async move {
+        let outcome = run_provider(provider, call_provider(provider, &paper, &ctx), timeout).await;
+        ResolveEvent::Provider(outcome)
+    }));
+    *count += 1;
+}
+
+fn enqueue_pending(
+    pending: &mut Vec<Candidate>,
+    tried_urls: &mut HashSet<String>,
+    candidate: Candidate,
+) {
+    if tried_urls.insert(candidate.url.clone()) {
+        pending.push(candidate);
+    }
+}
+
+fn sort_pending(pending: &mut Vec<Candidate>) {
+    pending.sort_by_key(|c| (c.priority, c.version.unwrap_or(Version::Unknown).rank()));
+}
+
+fn pop_pending(pending: &mut Vec<Candidate>) -> Option<Candidate> {
+    if pending.is_empty() {
+        return None;
+    }
+    let mut best = 0usize;
+    for idx in 1..pending.len() {
+        let a = (pending[idx].priority, pending[idx].version.unwrap_or(Version::Unknown).rank());
+        let b = (pending[best].priority, pending[best].version.unwrap_or(Version::Unknown).rank());
+        if a < b {
+            best = idx;
+        }
+    }
+    Some(pending.swap_remove(best))
+}
 
 async fn run_provider<F>(provider: ProviderId, future: F, timeout: Duration) -> ProviderOutcome
 where
@@ -5006,5 +5560,60 @@ mod tests {
         dedupe_and_sort(&mut cands);
         assert_eq!(cands[0].provider, ProviderId::Springer);
         assert_eq!(cands[1].provider, ProviderId::Elsevier);
+    }
+
+    #[test]
+    fn oa_publisher_direct_candidates_cover_springer_and_wiley() {
+        let springer = PaperRef::parse_input("10.1007/s11999-009-1151-9").unwrap();
+        let candidates = oa_publisher_direct_candidates(&springer);
+        assert!(candidates.iter().any(|c| {
+            c.provider == ProviderId::PublisherDirect
+                && c.url == "https://link.springer.com/content/pdf/10.1007/s11999-009-1151-9.pdf"
+        }));
+
+        let wiley = PaperRef::parse_input("10.1002/test.12345").unwrap();
+        let candidates = oa_publisher_direct_candidates(&wiley);
+        assert!(candidates.iter().any(|c| {
+            c.provider == ProviderId::PublisherDirect
+                && c.url.contains("onlinelibrary.wiley.com/doi/pdf/10.1002/test.12345")
+        }));
+    }
+
+    #[test]
+    fn failure_guide_distinguishes_not_subscribed_and_login() {
+        let mut not_subscribed = PaperResult {
+            doi: Some("10.1016/j.test.2020.1".into()),
+            status: OutcomeStatus::NotEntitled,
+            message: Some("No institutional subscription".into()),
+            ..Default::default()
+        };
+        populate_failure_diagnostics(&mut not_subscribed);
+        let guide = not_subscribed.manual_download.expect("guide");
+        assert_eq!(guide.reason_kind, "not_subscribed");
+        assert!(guide.open_url.contains("doi.org/10.1016/j.test.2020.1"));
+        assert!(guide
+            .steps
+            .iter()
+            .any(|s| s.contains("not subscribed") || s.contains("interlibrary")));
+        assert!(guide.one_click_command.is_none());
+
+        let mut login = PaperResult {
+            doi: Some("10.1007/s11999-009-1151-9".into()),
+            status: OutcomeStatus::NeedsLogin,
+            message: Some("publisher requires institutional login".into()),
+            ..Default::default()
+        };
+        populate_failure_diagnostics(&mut login);
+        let guide = login.manual_download.expect("guide");
+        assert_eq!(guide.reason_kind, "login_required");
+        assert!(guide.requires_institution_login);
+        assert!(guide
+            .alternate_urls
+            .iter()
+            .any(|u| u.contains("link.springer.com/content/pdf/")));
+        assert!(guide
+            .one_click_command
+            .as_deref()
+            .is_some_and(|c| c.contains("unlock --doi")));
     }
 }

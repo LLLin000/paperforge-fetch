@@ -294,7 +294,8 @@ impl State {
 
     fn provider_context(&self) -> ProviderContext {
         let cfg = Arc::new(self.fetcher.config().clone());
-        let client = crate::http::build_client().unwrap_or_else(|_| reqwest::Client::new());
+        let client = crate::http::build_client_with_config(&cfg)
+            .unwrap_or_else(|_| reqwest::Client::new());
         let limiter = Arc::new(RateLimiters::new(
             cfg.max_global_concurrency,
             cfg.max_host_concurrency,

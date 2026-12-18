@@ -63,7 +63,7 @@ impl McpContext {
         fetcher: Arc<Fetcher>,
         job_manager: Arc<JobManager>,
     ) -> Result<Self> {
-        let http_client = crate::http::build_client()?;
+        let http_client = crate::http::build_client_with_config(&config)?;
         let limiter = Arc::new(RateLimiters::new(
             config.max_global_concurrency,
             config.max_host_concurrency,
@@ -866,18 +866,6 @@ async fn tool_fetch_papers(args: &Value, ctx: &McpContext) -> Result<Value> {
         Some("legal_only".into()),
     )?;
     let job_id = job.job_id.clone();
-
-    for p in &papers {
-        let _ = ctx.job_manager.transition_paper(
-            &job_id,
-            &p.key(),
-            PaperLifecycleState::RacingLanes,
-            Some(LaneMask::OPENALEX.union(LaneMask::UNPAYWALL)),
-            Some("mcp fetch_papers started".into()),
-            None,
-            None,
-        );
-    }
 
     let mut results = ctx
         .fetcher

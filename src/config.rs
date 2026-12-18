@@ -102,7 +102,7 @@ impl Default for Config {
             springer_base: "https://api.springernature.com".to_string(),
             max_cost_usd: 1.0,
             automated_deadline: Duration::from_secs(30),
-            route_timeout: Duration::from_secs(10),
+            route_timeout: Duration::from_secs(15),
             max_global_concurrency: 16,
             max_batch_concurrency: 8,
             max_host_concurrency: 2,
@@ -317,7 +317,14 @@ impl Config {
     }
 
     pub fn browser_profile_dir(&self) -> PathBuf {
-        self.data_dir.join("browser-profile")
+        let base = if self.data_dir.is_absolute() {
+            self.data_dir.clone()
+        } else {
+            std::env::current_dir()
+                .unwrap_or_default()
+                .join(&self.data_dir)
+        };
+        base.join("browser-profile")
     }
 
     pub fn webvpn_ticket_path(&self) -> PathBuf {

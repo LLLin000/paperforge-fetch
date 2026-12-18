@@ -21,7 +21,6 @@ use std::time::Duration;
 use chromiumoxide::{Browser, BrowserConfig, Handler};
 #[cfg(feature = "browser")]
 use futures_util::StreamExt;
-#[cfg(feature = "browser")]
 use std::path::Path;
 #[cfg(feature = "browser")]
 use tokio_util::sync::CancellationToken;
@@ -316,6 +315,158 @@ pub async fn fetch_pdf_bytes(
         )));
     }
     Ok(doc.bytes)
+}
+
+/// Open a visible persistent browser at `start_url`, wait (bounded) for the
+/// user to log in and press Enter in the terminal, then return the captured
+/// non-expired, non-empty cookies relevant to `start_url`'s host (falling back
+/// to all live cookies when none match). Does NOT persist to the vault — the
+/// CLI caller does that.
+#[cfg(feature = "browser")]
+pub async fn interactive_publisher_login(
+    profile_dir: &Path,
+    executable: Option<&Path>,
+    start_url: &str,
+    timeout: Duration,
+) -> Result<Vec<SavedCookie>> {
+    let parsed = crate::providers::parse_url(start_url)
+        .ok_or_else(|| FetchError::InvalidInput(format!("invalid publisher login URL: {start_url}")))?;
+    if parsed.host_str().is_none() {
+        return Err(FetchError::InvalidInput(format!(
+            "publisher login URL has no host: {start_url}"
+        )));
+    }
+    let timeout = timeout.max(Duration::from_secs(30));
+    let (mut browser, handler) =
+        launch_browser_session(profile_dir, executable, false, timeout).await?;
+    let handle = handler_task(handler);
+    let result: Result<Vec<SavedCookie>> = async {
+        let page = browser
+            .new_page("about:blank")
+            .await
+            .map_err(|e| FetchError::Provider(format!("browser: create page: {e}")))?;
+        page.goto(start_url)
+            .await
+            .map_err(|e| FetchError::Provider(format!("browser: open publisher login page: {e}")))?;
+        eprintln!(
+            "Log in to the publisher in the opened browser window, then return here and press Enter to save cookies (waiting up to {timeout:?})..."
+        );
+        let read = tokio::task::spawn_blocking(|| {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).map(|_| line)
+        });
+        match tokio::time::timeout(timeout, read).await {
+            Err(_) => Err(FetchError::Timeout(format!(
+                "publisher login timed out after {timeout:?} waiting for Enter"
+            ))),
+            Ok(Err(e)) => Err(FetchError::Provider(format!(
+                "browser: wait for Enter failed: {e}"
+            ))),
+            Ok(Ok(Err(e))) => Err(FetchError::Io(e)),
+            Ok(Ok(Ok(_))) => {
+                let raw = browser
+                    .get_cookies()
+                    .await
+                    .map_err(|e| FetchError::Provider(format!("browser: get cookies: {e}")))?;
+                let mapped: Vec<SavedCookie> = raw
+                    .into_iter()
+                    .map(|c| SavedCookie {
+                        name: c.name,
+                        value: c.value,
+                        domain: Some(c.domain),
+                        path: Some(c.path),
+                        expires_at_ms: if c.expires > 0.0 {
+                            Some((c.expires * 1000.0) as u64)
+                        } else {
+                            None
+                        },
+                        secure: c.secure,
+                        http_only: c.http_only,
+                    })
+                    .collect();
+                Ok(filter_login_cookies(mapped, start_url, now_epoch_ms()))
+            }
+        }
+    }
+    .await;
+    close_browser(&mut browser).await;
+    handle.abort();
+    result
+}
+
+#[cfg(not(feature = "browser"))]
+pub async fn interactive_publisher_login(
+    profile_dir: &Path,
+    executable: Option<&Path>,
+    start_url: &str,
+    timeout: Duration,
+) -> Result<Vec<SavedCookie>> {
+    let _ = (profile_dir, executable, start_url, timeout);
+    Err(FetchError::Config(
+        "publisher login requires building with --features browser".into(),
+    ))
+}
+
+#[cfg(feature = "browser")]
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Keep non-empty, non-expired cookies relevant to `start_url`'s host (host +
+/// parent suffix, subdomains included); if none are relevant, fall back to all
+/// live cookies. Session cookies (`expires_at_ms` None/0) are kept.
+pub fn filter_login_cookies(
+    cookies: Vec<SavedCookie>,
+    start_url: &str,
+    now_ms: u64,
+) -> Vec<SavedCookie> {
+    let live: Vec<SavedCookie> = cookies
+        .into_iter()
+        .filter(|c| !c.value.trim().is_empty() && !c.is_expired(now_ms))
+        .collect();
+    let mut allowed: Vec<String> = Vec::new();
+    if let Ok(parsed) = url::Url::parse(start_url) {
+        if let Some(host) = parsed.host_str() {
+            let h = host.to_ascii_lowercase();
+            allowed.push(h.clone());
+            let parts: Vec<&str> = h.split('.').collect();
+            if parts.len() >= 2 {
+                let parent = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+                if !allowed.contains(&parent) {
+                    allowed.push(parent);
+                }
+            }
+        }
+    }
+    if allowed.is_empty() {
+        return live;
+    }
+    let mut relevant: Vec<SavedCookie> = Vec::new();
+    let mut fallback: Vec<SavedCookie> = Vec::new();
+    for cookie in live {
+        let dom = cookie
+            .domain
+            .as_deref()
+            .unwrap_or("")
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        let hit = allowed.iter().any(|a| {
+            crate::session_vault::domain_matches_host(&dom, a)
+                || crate::session_vault::domain_matches_host(a, &dom)
+        });
+        if hit {
+            relevant.push(cookie.clone());
+        }
+        fallback.push(cookie);
+    }
+    if relevant.is_empty() {
+        fallback
+    } else {
+        relevant
+    }
 }
 
 /// Fetch raw PDF bytes inside an already-running browser session (backwards
@@ -1170,8 +1321,9 @@ const EXTRACT_JS: &str = r#"(() => {
       const href = a.href || '';
       const label = (a.innerText || a.getAttribute('aria-label') || a.title || '').toLowerCase();
       if (!href || isExcluded(href)) continue;
-      if ((label.includes('download pdf') || label.includes('view pdf') || label.includes('full text pdf')) &&
-          (/\.pdf(\?|#|$)|\/pdf\/|\/epdf\/|pdfdirect/i.test(href))) {
+      if (((label.includes('download pdf') || label.includes('view pdf') || label.includes('full text pdf')) &&
+          (/\.pdf(\?|#|$)|\/pdf\/|\/epdf\/|pdfdirect/i.test(href))) ||
+          (label.includes('pdf') && /\/content\/pdf\/|\/article-pdf\/|\/doi\/pdf/i.test(href))) {
         pdf = href;
         break;
       }
@@ -1180,15 +1332,26 @@ const EXTRACT_JS: &str = r#"(() => {
   if (!pdf) {
     for (const a of document.querySelectorAll('a[href]')) {
       const href = a.href || '';
-      if (href && !isExcluded(href) && (/\.pdf(\?|#|$)/i.test(href) || /\/doi\/pdf(direct)?\//i.test(href))) {
+      if (href && !isExcluded(href) && (/\.pdf(\?|#|$)/i.test(href) || /\/doi\/pdf(direct)?\//i.test(href) || /\/content\/pdf\/|\/article-pdf\//i.test(href))) {
         pdf = href;
         break;
       }
     }
   }
   if (!pdf) {
-    const emb = document.querySelector('embed[type="application/pdf"][src], iframe[src*=".pdf"]');
-    if (emb && emb.src && !isExcluded(emb.src)) pdf = emb.src;
+    const link = document.querySelector('link[type="application/pdf"][href]');
+    const linkHref = link ? (link.href || link.getAttribute('href') || '') : '';
+    if (linkHref && !isExcluded(linkHref)) pdf = linkHref;
+  }
+  if (!pdf) {
+    const obj = document.querySelector('object[data*=".pdf"]');
+    const data = obj ? (obj.data || obj.getAttribute('data') || '') : '';
+    if (data && !isExcluded(data)) pdf = data;
+  }
+  if (!pdf) {
+    const emb = document.querySelector('embed[type="application/pdf"][src], embed[src*=".pdf"], iframe[src*=".pdf"]');
+    const src = emb ? (emb.src || emb.getAttribute('src') || '') : '';
+    if (src && !isExcluded(src)) pdf = src;
   }
   const url = location.href.toLowerCase();
   const title = document.title || '';
@@ -1261,6 +1424,30 @@ mod tests {
             None
         );
         assert_eq!(resolve_pdf_url_raw("not a url", Some("/a.pdf")), None);
+    }
+
+    #[test]
+    fn filter_login_cookies_relevant_live_only() {
+        let mut expired = SavedCookie::simple("old", "v", Some(".publisher.org".into()), None);
+        expired.expires_at_ms = Some(1_000);
+        let session = SavedCookie::simple("sess", "v", Some("publisher.org".into()), None);
+        let sub = SavedCookie::simple("sub", "v", Some("auth.publisher.org".into()), None);
+        let other = SavedCookie::simple("other", "v", Some("elsewhere.example".into()), None);
+        let empty = SavedCookie::simple("empty", "", Some("publisher.org".into()), None);
+        let got = filter_login_cookies(
+            vec![expired, session, sub, other, empty],
+            "https://www.publisher.org/login",
+            2_000_000,
+        );
+        let names: Vec<&str> = got.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["sess", "sub"]);
+        // Fallback: no relevant cookie -> all live cookies.
+        let got = filter_login_cookies(
+            vec![SavedCookie::simple("x", "v", Some("unrelated.example".into()), None)],
+            "https://www.publisher.org/login",
+            2_000_000,
+        );
+        assert_eq!(got.len(), 1);
     }
 
     fn ex(

@@ -118,7 +118,10 @@ pub fn verify_jats_xml_bytes(bytes: &[u8], expected: &PaperRef) -> Verification 
         Ok(xml) => xml,
         Err(reason) => return fail(reason, 0),
     };
-    if !matches!(xml.root.as_str(), "article" | "TEI" | "tei") {
+    if !matches!(
+        xml.root.as_str(),
+        "article" | "TEI" | "tei" | "pmc-articleset"
+    ) {
         return fail("missing <article> or <TEI> root".into(), 0);
     }
     if xml.body_text.chars().filter(|c| c.is_alphanumeric()).count() < 120 {
@@ -233,7 +236,9 @@ fn parse_article_xml(bytes: &[u8]) -> Result<ParsedArticleXml, String> {
         return Err("truncated XML or missing <body>".into());
     }
     let root = root.unwrap();
-    if !matches!(root.as_str(), "article" | "TEI" | "tei") { return Err("missing <article> or <TEI> root".into()); }
+    if !matches!(root.as_str(), "article" | "TEI" | "tei" | "pmc-articleset") {
+        return Err("missing <article> or <TEI> root".into());
+    }
     Ok(ParsedArticleXml { root, body_text, title, doi: doi.map(|s| s.trim().to_string()) })
 }
 
@@ -852,6 +857,18 @@ mod tests {
 
         let html = b"<!DOCTYPE html><html><body>hi</body></html>";
         assert!(!verify_jats_xml_bytes(html, &PaperRef::default()).ok);
+
+        // NCBI E-utilities efetch wraps PMC JATS inside <pmc-articleset>.
+        let wrapped = format!(
+            "<?xml version=\"1.0\"?><!DOCTYPE pmc-articleset PUBLIC \"-//NLM//DTD ARTICLE SET 2.0//EN\" \"https://dtd.nlm.nih.gov/ncbi/pmc/articleset/nlm-articleset-2.0.dtd\"><pmc-articleset><article><front><article-meta><article-id pub-id-type=\"doi\">10.1000/xyz</article-id><title-group><article-title>A study of sleep</article-title></title-group></article-meta></front><body><p>{body}</p></body></article></pmc-articleset>"
+        );
+        let v = verify_jats_xml_bytes(wrapped.as_bytes(), &expected);
+        assert!(v.ok, "pmc-articleset wrapper should verify: {}", v.reason);
+        let wrapped_no_body = format!(
+            "<pmc-articleset><article><front><article-meta><article-id pub-id-type=\"doi\">10.1000/xyz</article-id><title-group><article-title>A study of sleep</article-title></title-group></article-meta></front><!-- publisher does not allow XML full text --></article></pmc-articleset>"
+        );
+        let v = verify_jats_xml_bytes(wrapped_no_body.as_bytes(), &expected);
+        assert!(!v.ok && v.reason.contains("body"), "got: {}", v.reason);
     }
 
     #[test]

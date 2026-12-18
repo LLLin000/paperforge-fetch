@@ -14,6 +14,7 @@
 
 use crate::domain::PaperRef;
 use crate::error::{FetchError, Result};
+use crate::ledger::{JobCheckpointMeta, JobCheckpointPaper, JobCheckpointStore};
 use crate::events::{now_ms, EventBus};
 use crate::providers::publishers::{classify_publisher, PublisherId};
 use serde::{Deserialize, Serialize};
@@ -981,10 +982,59 @@ struct ManagedJob {
 /// Persistent Batch Job Manager + FSM Engine + Publisher-Grouped Unlock Queue.
 pub struct JobManager {
     jobs_dir: Option<PathBuf>,
+    /// Incremental SQLite checkpoint store (`<data_dir>/ledger.sqlite`).
+    checkpoint_store: Option<Arc<JobCheckpointStore>>,
     jobs: RwLock<HashMap<String, ManagedJob>>,
     events_bus: Option<Arc<EventBus>>,
     tx: broadcast::Sender<StateMachineEvent>,
     checkpoint_seq: AtomicU64,
+}
+
+/// Small scalar snapshot of a job row, captured under the jobs lock so the
+/// hot per-paper path never clones the whole `JobRecord`.
+struct JobMetaSnapshot {
+    job_id: String,
+    name: String,
+    state: JobState,
+    strategy: String,
+    created_at_ms: u64,
+    updated_at_ms: u64,
+    paused_accum_ms: u64,
+    paused_at_ms: Option<u64>,
+}
+
+impl JobMetaSnapshot {
+    fn from_record(record: &JobRecord) -> Self {
+        Self {
+            job_id: record.job_id.clone(),
+            name: record.name.clone(),
+            state: record.state,
+            strategy: record.strategy.clone(),
+            created_at_ms: record.created_at_ms,
+            updated_at_ms: record.updated_at_ms,
+            paused_accum_ms: record.paused_accum_ms,
+            paused_at_ms: record.paused_at_ms,
+        }
+    }
+
+    fn to_checkpoint_meta(
+        &self,
+        order_json: Option<String>,
+        unlock_groups_json: Option<String>,
+    ) -> JobCheckpointMeta {
+        JobCheckpointMeta {
+            job_id: self.job_id.clone(),
+            name: self.name.clone(),
+            state: self.state.as_str().to_string(),
+            strategy: self.strategy.clone(),
+            created_at_ms: self.created_at_ms as i64,
+            updated_at_ms: self.updated_at_ms as i64,
+            paused_accum_ms: self.paused_accum_ms as i64,
+            paused_at_ms: self.paused_at_ms.map(|v| v as i64),
+            order_json,
+            unlock_groups_json,
+        }
+    }
 }
 
 impl JobManager {
@@ -995,9 +1045,14 @@ impl JobManager {
     pub fn open(data_dir: &Path, events_bus: Option<Arc<EventBus>>) -> Result<Self> {
         let jobs_dir = data_dir.join("jobs");
         std::fs::create_dir_all(&jobs_dir)?;
+        // Incremental checkpoints share the ledger DB file (`ledger.sqlite`,
+        // cf. `Config::ledger_path`); WAL makes the extra connection safe.
+        let checkpoint_store =
+            Arc::new(JobCheckpointStore::open(&data_dir.join("ledger.sqlite"))?);
         let (tx, _) = broadcast::channel(512);
         let mgr = Self {
             jobs_dir: Some(jobs_dir),
+            checkpoint_store: Some(checkpoint_store),
             jobs: RwLock::new(HashMap::new()),
             events_bus,
             tx,
@@ -1012,6 +1067,7 @@ impl JobManager {
         let (tx, _) = broadcast::channel(512);
         Self {
             jobs_dir: None,
+            checkpoint_store: None,
             jobs: RwLock::new(HashMap::new()),
             events_bus,
             tx,
@@ -1090,7 +1146,9 @@ impl JobManager {
         let (mut rx, cancel) = {
             let jobs = self.jobs.read().unwrap_or_else(|e| e.into_inner());
             let Some(m) = jobs.get(job_id) else {
-                return false;
+                // Unmanaged job ids (e.g. daemon cache-only single fetches) have
+                // no pause/cancel state and should run normally.
+                return true;
             };
             if m.record.state == JobState::Cancelled {
                 return false;
@@ -1156,7 +1214,7 @@ impl JobManager {
         artifact_path: Option<String>,
     ) -> Result<StateTransitionEvent> {
         let now = now_ms();
-        let (ev, summary, snapshot_for_disk) = {
+        let (ev, summary, paper_snap, meta_snap, completed_snapshot) = {
             let mut jobs = self.jobs.write().unwrap_or_else(|e| e.into_inner());
             let managed = jobs
                 .get_mut(job_id)
@@ -1180,12 +1238,27 @@ impl JobManager {
             }
 
             let summary = managed.record.summary(now);
-            let snapshot = next.is_terminal().then(|| managed.record.clone());
-            (ev, summary, snapshot)
+            // Only the changed paper + scalar job row are captured for the
+            // incremental checkpoint; the full record is cloned solely on
+            // final job completion (for the JSON baseline snapshot).
+            let paper_snap = managed
+                .record
+                .papers
+                .get(paper_key)
+                .expect("checked above")
+                .clone();
+            let meta_snap = JobMetaSnapshot::from_record(&managed.record);
+            let completed_snapshot = (managed.record.state == JobState::Completed
+                && next.is_terminal())
+            .then(|| managed.record.clone());
+            (ev, summary, paper_snap, meta_snap, completed_snapshot)
         };
 
-        if let Some(record) = snapshot_for_disk {
-            self.save_checkpoint(&record)?;
+        // Incremental checkpoint: one paper row + job row, one transaction.
+        let meta = meta_snap.to_checkpoint_meta(None, None);
+        self.persist_paper_checkpoints(&meta, std::slice::from_ref(&paper_snap))?;
+        if let Some(record) = completed_snapshot {
+            self.write_json_checkpoint(&record)?;
         }
         self.emit_transition(job_id, &ev);
         self.emit_job_updated(summary);
@@ -1206,7 +1279,7 @@ impl JobManager {
         url: &str,
     ) -> Result<EnqueueUnlockResult> {
         let now = now_ms();
-        let (enqueue_res, ev, summary, record) = {
+        let (enqueue_res, ev, summary, paper_snap, meta_snap, unlock_groups) = {
             let mut jobs = self.jobs.write().unwrap_or_else(|e| e.into_inner());
             let managed = jobs
                 .get_mut(job_id)
@@ -1249,10 +1322,22 @@ impl JobManager {
             managed.record.unlock_groups = managed.unlock_coordinator.all_groups_map();
             managed.record.updated_at_ms = now;
             let summary = managed.record.summary(now);
-            (enqueue_res, ev, summary, managed.record.clone())
+            let paper_snap = managed
+                .record
+                .papers
+                .get(paper_key)
+                .expect("checked above")
+                .clone();
+            let meta_snap = JobMetaSnapshot::from_record(&managed.record);
+            let unlock_groups = managed.record.unlock_groups.clone();
+            (enqueue_res, ev, summary, paper_snap, meta_snap, unlock_groups)
         };
 
-        self.save_checkpoint(&record)?;
+        let meta = meta_snap.to_checkpoint_meta(
+            None,
+            Some(serde_json::to_string(&unlock_groups)?),
+        );
+        self.persist_paper_checkpoints(&meta, std::slice::from_ref(&paper_snap))?;
         self.emit_transition(job_id, &ev);
         self.emit_unlock_group(job_id, &enqueue_res.group, enqueue_res.is_new_group);
         self.emit_job_updated(summary);
@@ -1267,7 +1352,7 @@ impl JobManager {
         scope_or_action_id: &str,
     ) -> Result<Option<PublisherUnlockGroup>> {
         let now = now_ms();
-        let (group, events, summary, record) = {
+        let (group, events, summary, changed, meta_snap, unlock_groups) = {
             let mut jobs = self.jobs.write().unwrap_or_else(|e| e.into_inner());
             let managed = jobs
                 .get_mut(job_id)
@@ -1276,6 +1361,7 @@ impl JobManager {
                 return Ok(None);
             };
             let mut events = Vec::new();
+            let mut changed = Vec::new();
             for key in &group.waiting_paper_keys {
                 if let Some(rec) = managed.record.papers.get_mut(key) {
                     if rec.state == PaperLifecycleState::ManualRequired {
@@ -1288,6 +1374,7 @@ impl JobManager {
                             now,
                         ) {
                             events.push(ev);
+                            changed.push(rec.clone());
                         }
                     }
                 }
@@ -1295,10 +1382,16 @@ impl JobManager {
             managed.record.unlock_groups = managed.unlock_coordinator.all_groups_map();
             managed.record.updated_at_ms = now;
             let summary = managed.record.summary(now);
-            (group, events, summary, managed.record.clone())
+            let meta_snap = JobMetaSnapshot::from_record(&managed.record);
+            let unlock_groups = managed.record.unlock_groups.clone();
+            (group, events, summary, changed, meta_snap, unlock_groups)
         };
 
-        self.save_checkpoint(&record)?;
+        let meta = meta_snap.to_checkpoint_meta(
+            None,
+            Some(serde_json::to_string(&unlock_groups)?),
+        );
+        self.persist_paper_checkpoints(&meta, &changed)?;
         for ev in &events {
             self.emit_transition(job_id, ev);
         }
@@ -1312,7 +1405,7 @@ impl JobManager {
     /// cascades them in parallel using the newly persisted session cookies.
     pub fn drain_waiting_for_scope(&self, job_id: &str, scope: &str) -> Result<Vec<PaperRef>> {
         let now = now_ms();
-        let (cascaded, events, summary, record, group_opt) = {
+        let (cascaded, events, summary, changed, meta_snap, unlock_groups, group_opt) = {
             let mut jobs = self.jobs.write().unwrap_or_else(|e| e.into_inner());
             let managed = jobs
                 .get_mut(job_id)
@@ -1321,6 +1414,7 @@ impl JobManager {
             let group_opt = managed.unlock_coordinator.get_group(scope);
             let mut cascaded = Vec::with_capacity(entries.len());
             let mut events = Vec::new();
+            let mut changed = Vec::new();
             for entry in entries {
                 if let Some(rec) = managed.record.papers.get_mut(&entry.paper_key) {
                     if matches!(
@@ -1336,6 +1430,7 @@ impl JobManager {
                             now,
                         ) {
                             events.push(ev);
+                            changed.push(rec.clone());
                         }
                     }
                     cascaded.push(rec.paper.clone());
@@ -1344,10 +1439,24 @@ impl JobManager {
             managed.record.unlock_groups = managed.unlock_coordinator.all_groups_map();
             managed.record.updated_at_ms = now;
             let summary = managed.record.summary(now);
-            (cascaded, events, summary, managed.record.clone(), group_opt)
+            let meta_snap = JobMetaSnapshot::from_record(&managed.record);
+            let unlock_groups = managed.record.unlock_groups.clone();
+            (
+                cascaded,
+                events,
+                summary,
+                changed,
+                meta_snap,
+                unlock_groups,
+                group_opt,
+            )
         };
 
-        self.save_checkpoint(&record)?;
+        let meta = meta_snap.to_checkpoint_meta(
+            None,
+            Some(serde_json::to_string(&unlock_groups)?),
+        );
+        self.persist_paper_checkpoints(&meta, &changed)?;
         for ev in &events {
             self.emit_transition(job_id, ev);
         }
@@ -1368,12 +1477,13 @@ impl JobManager {
     /// Execute `Pause`, `Resume`, `Cancel`, or `RetryFailed` on a job and persist checkpoint.
     pub fn control_job(&self, job_id: &str, cmd: JobControlCommand) -> Result<JobSummary> {
         let now = now_ms();
-        let (summary, events, record) = {
+        let (summary, events, record, changed, meta_snap) = {
             let mut jobs = self.jobs.write().unwrap_or_else(|e| e.into_inner());
             let managed = jobs
                 .get_mut(job_id)
                 .ok_or_else(|| FetchError::InvalidInput(format!("unknown job_id: {job_id}")))?;
             let mut events = Vec::new();
+            let mut changed: Vec<PaperStateRecord> = Vec::new();
 
             match cmd {
                 JobControlCommand::Pause => {
@@ -1427,6 +1537,7 @@ impl JobManager {
                                     now,
                                 ) {
                                     events.push(ev);
+                                    changed.push(rec.clone());
                                 }
                             }
                         }
@@ -1439,6 +1550,7 @@ impl JobManager {
                             if rec.state == PaperLifecycleState::Failed {
                                 if let Ok(ev) = rec.reset_to_queued(now, "retry_failed requested") {
                                     events.push(ev);
+                                    changed.push(rec.clone());
                                     reset_any = true;
                                 }
                             }
@@ -1454,10 +1566,15 @@ impl JobManager {
 
             managed.record.updated_at_ms = now;
             let summary = managed.record.summary(now);
-            (summary, events, managed.record.clone())
+            let meta_snap = JobMetaSnapshot::from_record(&managed.record);
+            (summary, events, managed.record.clone(), changed, meta_snap)
         };
 
-        self.save_checkpoint(&record)?;
+        // Incremental row for changed papers + job state, plus the full JSON
+        // baseline (control operations are rare, so a full snapshot is fine).
+        let meta = meta_snap.to_checkpoint_meta(None, None);
+        self.persist_paper_checkpoints(&meta, &changed)?;
+        self.write_json_checkpoint(&record)?;
         for ev in &events {
             self.emit_transition(job_id, ev);
         }
@@ -1482,8 +1599,47 @@ impl JobManager {
             .collect()
     }
 
-    /// Persist a job checkpoint atomically (`temp -> sync -> rename`).
+    /// Persist only `papers` (usually the single changed paper) plus the job
+    /// scalar row, in one SQLite transaction. No-op for in-memory managers.
+    fn persist_paper_checkpoints(
+        &self,
+        meta: &JobCheckpointMeta,
+        papers: &[PaperStateRecord],
+    ) -> Result<()> {
+        let Some(store) = &self.checkpoint_store else {
+            return Ok(());
+        };
+        let rows: Vec<JobCheckpointPaper> = papers
+            .iter()
+            .map(|p| {
+                Ok(JobCheckpointPaper {
+                    paper_key: p.paper_key.clone(),
+                    record_json: serde_json::to_string(p)?,
+                    updated_at_ms: p.updated_at_ms as i64,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        store.upsert_checkpoint(meta, &rows)?;
+        Ok(())
+    }
+
+    /// Full checkpoint: JSON baseline file plus a full SQLite upsert. Used on
+    /// job creation and explicit flushes only — never on the per-paper hot path.
     pub fn save_checkpoint(&self, record: &JobRecord) -> Result<()> {
+        self.write_json_checkpoint(record)?;
+        if self.checkpoint_store.is_some() {
+            let meta = JobMetaSnapshot::from_record(record).to_checkpoint_meta(
+                Some(serde_json::to_string(&record.order)?),
+                Some(serde_json::to_string(&record.unlock_groups)?),
+            );
+            let papers: Vec<PaperStateRecord> = record.papers.values().cloned().collect();
+            self.persist_paper_checkpoints(&meta, &papers)?;
+        }
+        Ok(())
+    }
+
+    /// Persist a job checkpoint atomically (`temp -> sync -> rename`).
+    fn write_json_checkpoint(&self, record: &JobRecord) -> Result<()> {
         let Some(dir) = &self.jobs_dir else {
             return Ok(());
         };
@@ -1525,29 +1681,128 @@ impl JobManager {
         let Some(dir) = &self.jobs_dir else {
             return Ok(0);
         };
-        if !dir.exists() {
-            return Ok(0);
-        }
         let now = now_ms();
+
+        // 1) JSON baselines (written on creation / control / completion).
+        let mut records: Vec<JobRecord> = Vec::new();
+        if dir.exists() {
+            for entry in std::fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let raw = match std::fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(_) => continue,
+                };
+                if let Ok(rec) = serde_json::from_slice::<JobRecord>(&raw) {
+                    records.push(rec);
+                }
+            }
+        }
+
+        // 2) Incremental SQLite rows win over the JSON baseline wherever they
+        // are at least as new; jobs present only in SQLite are rebuilt.
+        if let Some(store) = &self.checkpoint_store {
+            for (meta, papers) in store.load_all_checkpoints()? {
+                let parse_state = |s: &str| {
+                    serde_json::from_str::<JobState>(&format!("\"{s}\""))
+                        .unwrap_or(JobState::Running)
+                };
+                if let Some(record) = records.iter_mut().find(|r| r.job_id == meta.job_id) {
+                    if meta.updated_at_ms >= record.updated_at_ms as i64 {
+                        record.name = meta.name.clone();
+                        record.state = parse_state(&meta.state);
+                        record.strategy = meta.strategy.clone();
+                        record.created_at_ms = meta.created_at_ms.max(0) as u64;
+                        record.updated_at_ms = meta.updated_at_ms.max(0) as u64;
+                        record.paused_accum_ms = meta.paused_accum_ms.max(0) as u64;
+                        record.paused_at_ms = meta.paused_at_ms.map(|v| v.max(0) as u64);
+                        if let Some(order_json) = &meta.order_json {
+                            if let Ok(order) =
+                                serde_json::from_str::<Vec<String>>(order_json)
+                            {
+                                if !order.is_empty() {
+                                    record.order = order;
+                                }
+                            }
+                        }
+                        if let Some(groups_json) = &meta.unlock_groups_json {
+                            if let Ok(groups) =
+                                serde_json::from_str(&groups_json)
+                            {
+                                record.unlock_groups = groups;
+                            }
+                        }
+                    }
+                    for row in &papers {
+                        if let Ok(paper) =
+                            serde_json::from_str::<PaperStateRecord>(&row.record_json)
+                        {
+                            let key = paper.paper_key.clone();
+                            let wins = match record.papers.get(&key) {
+                                None => true,
+                                Some(cur) => row.updated_at_ms >= cur.updated_at_ms as i64,
+                            };
+                            if wins {
+                                if !record.papers.contains_key(&key)
+                                    && !record.order.contains(&key)
+                                {
+                                    record.order.push(key.clone());
+                                }
+                                record.papers.insert(key, paper);
+                            }
+                        }
+                    }
+                } else {
+                    let mut paper_map: HashMap<String, PaperStateRecord> = HashMap::new();
+                    for row in &papers {
+                        if let Ok(paper) =
+                            serde_json::from_str::<PaperStateRecord>(&row.record_json)
+                        {
+                            paper_map.insert(paper.paper_key.clone(), paper);
+                        }
+                    }
+                    let mut order: Vec<String> = meta
+                        .order_json
+                        .as_deref()
+                        .and_then(|j| serde_json::from_str::<Vec<String>>(j).ok())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|k| paper_map.contains_key(k))
+                        .collect();
+                    for key in paper_map.keys() {
+                        if !order.contains(key) {
+                            order.push(key.clone());
+                        }
+                    }
+                    records.push(JobRecord {
+                        job_id: meta.job_id.clone(),
+                        name: meta.name.clone(),
+                        state: parse_state(&meta.state),
+                        strategy: meta.strategy.clone(),
+                        created_at_ms: meta.created_at_ms.max(0) as u64,
+                        updated_at_ms: meta.updated_at_ms.max(0) as u64,
+                        paused_accum_ms: meta.paused_accum_ms.max(0) as u64,
+                        paused_at_ms: meta.paused_at_ms.map(|v| v.max(0) as u64),
+                        papers: paper_map,
+                        order,
+                        unlock_groups: meta
+                            .unlock_groups_json
+                            .as_deref()
+                            .and_then(|j| serde_json::from_str(j).ok())
+                            .unwrap_or_default(),
+                    });
+                }
+            }
+        }
+
         let mut loaded = 0usize;
         let mut updated_records = Vec::new();
         let mut jobs = self.jobs.write().unwrap_or_else(|e| e.into_inner());
 
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let raw = match std::fs::read(&path) {
-                Ok(bytes) => bytes,
-                Err(_) => continue,
-            };
-            let mut record: JobRecord = match serde_json::from_slice(&raw) {
-                Ok(rec) => rec,
-                Err(_) => continue,
-            };
-
+        for mut record in records {
             let mut touched = false;
             for rec in record.papers.values_mut() {
                 if rec.state.is_in_flight() {
@@ -2257,6 +2512,196 @@ mod tests {
         assert!(!cb.is_tripped("onlinelibrary.wiley.com"));
         cb.reset_host("api.elsevier.com");
         assert!(!cb.is_tripped("api.elsevier.com"));
+    }
+
+    #[test]
+    fn incremental_sqlite_checkpoint_survives_restart_and_beats_stale_json() {
+        let dir = tempdir().unwrap();
+        let papers: Vec<PaperRef> = (0..25)
+            .map(|i| doi_ref(&format!("10.1016/j.joca.2024.{i}")))
+            .collect();
+        let (p_ready, p_failed, p_manual, p_inflight) = (
+            papers[0].clone(),
+            papers[1].clone(),
+            papers[2].clone(),
+            papers[3].clone(),
+        );
+
+        {
+            let mgr = JobManager::open(dir.path(), None).unwrap();
+            mgr.create_job(Some("many-job".into()), None, papers.clone(), None)
+                .unwrap();
+
+            mgr.transition_paper_with_artifact(
+                "many-job",
+                &p_ready.key(),
+                PaperLifecycleState::Ready,
+                Some(LaneMask::LOCAL),
+                None,
+                None,
+                None,
+                Some("/tmp/many-ready.pdf".into()),
+            )
+            .unwrap();
+
+            mgr.transition_paper(
+                "many-job",
+                &p_failed.key(),
+                PaperLifecycleState::RacingLanes,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            mgr.transition_paper(
+                "many-job",
+                &p_failed.key(),
+                PaperLifecycleState::Failed,
+                None,
+                Some("timeout".into()),
+                Some("timeout".into()),
+                None,
+            )
+            .unwrap();
+
+            mgr.transition_paper(
+                "many-job",
+                &p_manual.key(),
+                PaperLifecycleState::RacingLanes,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            mgr.register_manual_required(
+                "many-job",
+                &p_manual.key(),
+                Some("publisher:elsevier"),
+                "publisher_sso",
+                "institutional_sso",
+                "https://www.sciencedirect.com/article/x",
+            )
+            .unwrap();
+
+            // Non-terminal in-flight transition: persisted incrementally too.
+            mgr.transition_paper(
+                "many-job",
+                &p_inflight.key(),
+                PaperLifecycleState::RacingLanes,
+                Some(LaneMask::INSTITUTION),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        }
+
+        // No full-record JSON rewrite happened on terminal paper transitions:
+        // the on-disk baseline still shows the ready paper as Queued.
+        let raw = std::fs::read(dir.path().join("jobs/many-job.json")).unwrap();
+        let baseline: JobRecord = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(
+            baseline.papers.get(&p_ready.key()).unwrap().state,
+            PaperLifecycleState::Queued,
+            "JSON baseline must stay at creation snapshot on per-paper transitions"
+        );
+
+        // Fresh manager: SQLite incremental rows win over the stale baseline.
+        let restarted = JobManager::open(dir.path(), None).unwrap();
+        let reloaded = restarted.get_job("many-job").unwrap();
+        let ready = reloaded.papers.get(&p_ready.key()).unwrap();
+        assert_eq!(ready.state, PaperLifecycleState::Ready);
+        assert_eq!(ready.artifact_path.as_deref(), Some("/tmp/many-ready.pdf"));
+        assert_eq!(
+            reloaded.papers.get(&p_failed.key()).unwrap().state,
+            PaperLifecycleState::Failed
+        );
+        let manual = reloaded.papers.get(&p_manual.key()).unwrap();
+        assert_eq!(manual.state, PaperLifecycleState::ManualRequired);
+        assert_eq!(manual.unlock_scope.as_deref(), Some("publisher:elsevier"));
+        assert!(
+            !reloaded.unlock_groups.is_empty(),
+            "unlock groups must survive restart via the job checkpoint row"
+        );
+        assert_eq!(restarted.active_unlock_groups("many-job").len(), 1);
+        // In-flight paper reset to Queued on reload, as before.
+        assert_eq!(
+            reloaded.papers.get(&p_inflight.key()).unwrap().state,
+            PaperLifecycleState::Queued
+        );
+        let pending: Vec<_> = restarted
+            .pending_papers_for_resume("many-job")
+            .iter()
+            .map(|p| p.key())
+            .collect();
+        assert!(pending.contains(&p_inflight.key()));
+        assert!(pending.contains(&papers[24].key()));
+        assert!(!pending.contains(&p_ready.key()));
+    }
+
+    #[test]
+    fn pause_and_cancel_persist_via_checkpoint_reload() {
+        let dir = tempdir().unwrap();
+        let p1 = doi_ref("10.1016/j.1");
+        let p2 = doi_ref("10.1002/j.2");
+        let p3 = doi_ref("10.1007/j.3");
+
+        {
+            let mgr = JobManager::open(dir.path(), None).unwrap();
+            mgr.create_job(
+                Some("ctrl-sqlite".into()),
+                None,
+                vec![p1.clone(), p2.clone(), p3.clone()],
+                None,
+            )
+            .unwrap();
+            mgr.transition_paper(
+                "ctrl-sqlite",
+                &p1.key(),
+                PaperLifecycleState::Ready,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let paused = mgr
+                .control_job("ctrl-sqlite", JobControlCommand::Pause)
+                .unwrap();
+            assert_eq!(paused.state, JobState::Paused);
+        }
+
+        {
+            let restarted = JobManager::open(dir.path(), None).unwrap();
+            let job = restarted.get_job("ctrl-sqlite").unwrap();
+            assert_eq!(job.state, JobState::Paused);
+            assert_eq!(
+                job.papers.get(&p1.key()).unwrap().state,
+                PaperLifecycleState::Ready
+            );
+            let cancelled = restarted
+                .control_job("ctrl-sqlite", JobControlCommand::Cancel)
+                .unwrap();
+            assert_eq!(cancelled.state, JobState::Cancelled);
+        }
+
+        let restarted = JobManager::open(dir.path(), None).unwrap();
+        let job = restarted.get_job("ctrl-sqlite").unwrap();
+        assert_eq!(job.state, JobState::Cancelled);
+        assert_eq!(
+            job.papers.get(&p1.key()).unwrap().state,
+            PaperLifecycleState::Ready
+        );
+        assert_eq!(
+            job.papers.get(&p2.key()).unwrap().state,
+            PaperLifecycleState::Cancelled
+        );
+        assert_eq!(
+            job.papers.get(&p3.key()).unwrap().state,
+            PaperLifecycleState::Cancelled
+        );
     }
 
     #[test]

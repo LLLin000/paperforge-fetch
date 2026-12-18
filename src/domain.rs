@@ -163,6 +163,7 @@ pub enum ProviderId {
     Elsevier,
     Wiley,
     Springer,
+    PublisherDirect,
     Institution,
     InstitutionWebVpn,
     Browser,
@@ -187,6 +188,7 @@ impl ProviderId {
             Self::Elsevier => "elsevier",
             Self::Wiley => "wiley",
             Self::Springer => "springer",
+            Self::PublisherDirect => "publisher_direct",
             Self::Institution => "institution",
             Self::InstitutionWebVpn => "institution_webvpn",
             Self::Browser => "browser",
@@ -608,12 +610,36 @@ pub struct PaperResult {
     pub telemetry: TaskTelemetry,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_action: Option<PendingManualAction>,
+    /// User-facing fallback guide for manual acquisition (where to open, what to
+    /// expect, and one-click unlock command when available).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_download: Option<ManualDownloadGuide>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_info: Option<FormatAdaptationInfo>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_failures: Vec<SourceFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ManualDownloadGuide {
+    /// Machine-readable reason: not_subscribed, login_required, challenge, host_blocked, network, manual_required, etc.
+    pub reason_kind: String,
+    /// Short human-readable explanation of why automatic download stopped.
+    pub summary: String,
+    /// Primary page the user should open in a browser.
+    pub open_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternate_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub requires_institution_login: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub one_click_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]

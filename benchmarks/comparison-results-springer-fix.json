@@ -1,0 +1,105 @@
+{
+  "generated_at_utc": "2026-12-18T07:11:51Z",
+  "config": {
+    "manifest": "benchmarks/manifest-oa.jsonl",
+    "limit": 8,
+    "seed": 42,
+    "timeout_s": 45.0,
+    "scansci_strategy": "legal_only",
+    "browser": false,
+    "institution": false,
+    "unpaywall_email": "bench@example.org"
+  },
+  "summary": {
+    "paperforge": {
+      "runs": 2,
+      "success": 2,
+      "success_rate": 1.0,
+      "timeouts": 0,
+      "p50_ms_all": 3215.5,
+      "p95_ms_all": 3356.9,
+      "mean_ms_all": 3286.2,
+      "p50_ms_ok": 3215.5,
+      "p95_ms_ok": 3356.9
+    },
+    "scansci": {
+      "runs": 2,
+      "success": 2,
+      "success_rate": 1.0,
+      "timeouts": 0,
+      "p50_ms_all": 8959.4,
+      "p95_ms_all": 9522.1,
+      "mean_ms_all": 9240.8,
+      "p50_ms_ok": 8959.4,
+      "p95_ms_ok": 9522.1
+    }
+  },
+  "rows": [
+    {
+      "tool": "paperforge",
+      "doi": "10.1007/s11999-009-1151-9",
+      "success": true,
+      "pdf": [
+        "10.1007_s11999-009-1151-9.pdf",
+        208285
+      ],
+      "wall_ms": 3356.9,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "e=xml&tool=paperforge-fetch&email=REDACTED\",\"status\":\"rejected\",\"http_status\":200,\"elapsed_ms\":1846,\"bytes\":0,\"reason\":\"XML body is empty or not substantive\"},{\"provider\":\"publisher_direct\",\"url\":\"https://link.springer.com/content/pdf/10.1007/s11999-009-1151-9.pdf\",\"status\":\"success\",\"http_status\":200,\"elapsed_ms\":3312,\"bytes\":208285,\"reason\":\"verified via publisher_direct\"}],\"elapsed_ms\":3313,\"telemetry\":{\"latency_ms\":3313,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:publisher_direct\",\"publisher\":\"springer\",\"browser_opens\":0,\"manual_interventions\":0,\"unexpected_events\":[\"pmc_pow_interstitial: pmc.ncbi.nlm.nih.gov\",\"verify_rejected: XML body is empty or not substantive\"],\"coalesced\":false},\"format_info\":{\"original_format\":\"pdf\",\"pdf_origin\":\"native_publisher_pdf\",\"paperforge_ready\":true}}\n",
+      "category": "explicit",
+      "title": ""
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1007/s11999-009-1151-9",
+      "success": true,
+      "pdf": [
+        "Abboud2010_Effect.pdf",
+        208285
+      ],
+      "wall_ms": 9522.1,
+      "timed_out": false,
+      "rc": 0,
+      "status": "pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.1007/s11999-009-1151-9\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    OK SpringerBrowser\n[INFO]    Racing finished with 1 source(s) still running (waived)\n[INFO] Renamed: 10.1007_s11999-009-1151-9.pdf -> Abboud2010_Effect.pdf\n[INFO]    Renamed: 10.1007_s11999-009-1151-9.pdf -> Abboud2010_Effect.pdf\n  OK: D:\\L\\AI\\Paperforge-fetch\\benchmarks\\.compare-work\\000-scansci-2n0l0y6o\\out-scansci\\Abboud2010_Effect.pdf\n  Source: Springer(Direct)\n",
+      "category": "explicit",
+      "title": ""
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1007/s11999-008-0260-1",
+      "success": true,
+      "pdf": [
+        "Andres2008_Treatment.pdf",
+        449992
+      ],
+      "wall_ms": 8959.4,
+      "timed_out": false,
+      "rc": 0,
+      "status": "pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.1007/s11999-008-0260-1\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    OK SpringerBrowser\n[INFO]    Racing finished with 1 source(s) still running (waived)\n[INFO] Renamed: 10.1007_s11999-008-0260-1.pdf -> Andres2008_Treatment.pdf\n[INFO]    Renamed: 10.1007_s11999-008-0260-1.pdf -> Andres2008_Treatment.pdf\n  OK: D:\\L\\AI\\Paperforge-fetch\\benchmarks\\.compare-work\\001-scansci-p2wn24vz\\out-scansci\\Andres2008_Treatment.pdf\n  Source: Springer(Direct)\n",
+      "category": "explicit",
+      "title": ""
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1007/s11999-008-0260-1",
+      "success": true,
+      "pdf": [
+        "10.1007_s11999-008-0260-1.pdf",
+        449992
+      ],
+      "wall_ms": 3215.5,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "e=xml&tool=paperforge-fetch&email=REDACTED\",\"status\":\"rejected\",\"http_status\":200,\"elapsed_ms\":2042,\"bytes\":0,\"reason\":\"XML body is empty or not substantive\"},{\"provider\":\"publisher_direct\",\"url\":\"https://link.springer.com/content/pdf/10.1007/s11999-008-0260-1.pdf\",\"status\":\"success\",\"http_status\":200,\"elapsed_ms\":3167,\"bytes\":449992,\"reason\":\"verified via publisher_direct\"}],\"elapsed_ms\":3169,\"telemetry\":{\"latency_ms\":3169,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:publisher_direct\",\"publisher\":\"springer\",\"browser_opens\":0,\"manual_interventions\":0,\"unexpected_events\":[\"pmc_pow_interstitial: pmc.ncbi.nlm.nih.gov\",\"verify_rejected: XML body is empty or not substantive\"],\"coalesced\":false},\"format_info\":{\"original_format\":\"pdf\",\"pdf_origin\":\"native_publisher_pdf\",\"paperforge_ready\":true}}\n",
+      "category": "explicit",
+      "title": ""
+    }
+  ]
+}

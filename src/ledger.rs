@@ -95,7 +95,188 @@ CREATE TABLE IF NOT EXISTS local_cache(
 );
 CREATE INDEX IF NOT EXISTS idx_attempts_job ON attempts(job_id);
 CREATE INDEX IF NOT EXISTS idx_negative_expires ON negative_cache(expires_at);
+CREATE TABLE IF NOT EXISTS job_checkpoints(
+    job_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT '',
+    strategy TEXT NOT NULL DEFAULT '',
+    created_at_ms INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL DEFAULT 0,
+    paused_accum_ms INTEGER NOT NULL DEFAULT 0,
+    paused_at_ms INTEGER,
+    order_json TEXT NOT NULL DEFAULT '[]',
+    unlock_groups_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS job_paper_checkpoints(
+    job_id TEXT NOT NULL,
+    paper_key TEXT NOT NULL,
+    record_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(job_id, paper_key)
+);
 "#;
+
+/// Scalar job-row snapshot for the incremental checkpoint store. `order_json` /
+/// `unlock_groups_json` are `None` on per-paper upserts so a single-paper
+/// transition never re-serializes the full order/group payloads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobCheckpointMeta {
+    pub job_id: String,
+    pub name: String,
+    pub state: String,
+    pub strategy: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub paused_accum_ms: i64,
+    pub paused_at_ms: Option<i64>,
+    pub order_json: Option<String>,
+    pub unlock_groups_json: Option<String>,
+}
+
+/// One per-paper checkpoint row (opaque JSON owned by `state_machine`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobCheckpointPaper {
+    pub paper_key: String,
+    pub record_json: String,
+    pub updated_at_ms: i64,
+}
+
+/// Incremental SQLite checkpoint store for batch jobs, sharing the ledger DB
+/// file. One `job_checkpoints` row per job plus one `job_paper_checkpoints`
+/// row per changed paper, written in a single WAL transaction.
+pub struct JobCheckpointStore {
+    conn: Mutex<Connection>,
+}
+
+impl JobCheckpointStore {
+    pub fn open(path: &std::path::Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).ok();
+            }
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;",
+        )?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| FetchError::Provider("job checkpoint store lock poisoned".into()))
+    }
+
+    /// Upsert the job row plus `papers` (only the changed papers on the hot
+    /// path; all papers on full checkpoints) in one transaction.
+    pub fn upsert_checkpoint(
+        &self,
+        meta: &JobCheckpointMeta,
+        papers: &[JobCheckpointPaper],
+    ) -> Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        // `order_json`/`unlock_groups_json` are only touched when present, so
+        // per-paper upserts preserve the values written at creation.
+        let mut set = String::from(
+            "name=excluded.name, state=excluded.state, strategy=excluded.strategy, created_at_ms=excluded.created_at_ms, updated_at_ms=excluded.updated_at_ms, paused_accum_ms=excluded.paused_accum_ms, paused_at_ms=excluded.paused_at_ms",
+        );
+        if meta.order_json.is_some() {
+            set.push_str(", order_json=excluded.order_json");
+        }
+        if meta.unlock_groups_json.is_some() {
+            set.push_str(", unlock_groups_json=excluded.unlock_groups_json");
+        }
+        // Timestamp guard: a late-arriving older snapshot (persisted after the
+        // jobs lock was released) must not overwrite a newer row.
+        let sql = format!(
+            "INSERT INTO job_checkpoints(job_id, name, state, strategy, created_at_ms, updated_at_ms, paused_accum_ms, paused_at_ms, order_json, unlock_groups_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(job_id) DO UPDATE SET {set} WHERE excluded.updated_at_ms >= job_checkpoints.updated_at_ms"
+        );
+        tx.execute(
+            &sql,
+            params![
+                meta.job_id,
+                meta.name,
+                meta.state,
+                meta.strategy,
+                meta.created_at_ms,
+                meta.updated_at_ms,
+                meta.paused_accum_ms,
+                meta.paused_at_ms,
+                meta.order_json.as_deref().unwrap_or("[]"),
+                meta.unlock_groups_json.as_deref().unwrap_or("{}"),
+            ],
+        )?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO job_paper_checkpoints(job_id, paper_key, record_json, updated_at_ms) VALUES(?1,?2,?3,?4) ON CONFLICT(job_id, paper_key) DO UPDATE SET record_json=excluded.record_json, updated_at_ms=excluded.updated_at_ms WHERE excluded.updated_at_ms >= job_paper_checkpoints.updated_at_ms",
+            )?;
+            for paper in papers {
+                stmt.execute(params![
+                    meta.job_id,
+                    paper.paper_key,
+                    paper.record_json,
+                    paper.updated_at_ms,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load all checkpoint jobs with their per-paper rows.
+    pub fn load_all_checkpoints(
+        &self,
+    ) -> Result<Vec<(JobCheckpointMeta, Vec<JobCheckpointPaper>)>> {
+        let conn = self.lock()?;
+        let mut jobs: Vec<JobCheckpointMeta> = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT job_id, name, state, strategy, created_at_ms, updated_at_ms, paused_accum_ms, paused_at_ms, order_json, unlock_groups_json FROM job_checkpoints ORDER BY job_id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(JobCheckpointMeta {
+                    job_id: r.get(0)?,
+                    name: r.get(1)?,
+                    state: r.get(2)?,
+                    strategy: r.get(3)?,
+                    created_at_ms: r.get(4)?,
+                    updated_at_ms: r.get(5)?,
+                    paused_accum_ms: r.get(6)?,
+                    paused_at_ms: r.get(7)?,
+                    order_json: Some(r.get(8)?),
+                    unlock_groups_json: Some(r.get(9)?),
+                })
+            })?;
+            for row in rows {
+                jobs.push(row?);
+            }
+        }
+        let mut paper_stmt = conn.prepare(
+            "SELECT paper_key, record_json, updated_at_ms FROM job_paper_checkpoints WHERE job_id=?1 ORDER BY paper_key",
+        )?;
+        let mut out = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let mut papers = Vec::new();
+            let rows = paper_stmt.query_map(params![job.job_id], |r| {
+                Ok(JobCheckpointPaper {
+                    paper_key: r.get(0)?,
+                    record_json: r.get(1)?,
+                    updated_at_ms: r.get(2)?,
+                })
+            })?;
+            for row in rows {
+                papers.push(row?);
+            }
+            out.push((job, papers));
+        }
+        Ok(out)
+    }
+}
 
 /// Serialize a snake/SCREAMING_SNAKE enum to its bare string form (`"openalex"`, not `"\"openalex\""`).
 fn enum_str<T: Serialize>(v: &T) -> Result<String> {
@@ -744,6 +925,69 @@ mod tests {
         }
         let rows = l.list_pending(1).unwrap();
         assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
+    fn job_checkpoint_upsert_loads_meta_and_papers_and_paper_only_preserves_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.sqlite");
+        let store = JobCheckpointStore::open(&path).unwrap();
+        let meta = JobCheckpointMeta {
+            job_id: "job-1".into(),
+            name: "Batch".into(),
+            state: "running".into(),
+            strategy: "legal_default".into(),
+            created_at_ms: 100,
+            updated_at_ms: 100,
+            paused_accum_ms: 0,
+            paused_at_ms: None,
+            order_json: Some("[\"k1\",\"k2\"]".into()),
+            unlock_groups_json: Some("{}".into()),
+        };
+        let paper = |key: &str, json: &str, at: i64| JobCheckpointPaper {
+            paper_key: key.into(),
+            record_json: json.into(),
+            updated_at_ms: at,
+        };
+        store
+            .upsert_checkpoint(&meta, &[paper("k1", "{\"state\":\"queued\"}", 100)])
+            .unwrap();
+
+        // Per-paper upsert (no order/groups payloads) updates scalar state and
+        // the changed paper only, preserving order_json.
+        let mut meta2 = meta.clone();
+        meta2.state = "paused".into();
+        meta2.updated_at_ms = 200;
+        meta2.paused_at_ms = Some(200);
+        meta2.order_json = None;
+        meta2.unlock_groups_json = None;
+        store
+            .upsert_checkpoint(&meta2, &[paper("k2", "{\"state\":\"ready\"}", 200)])
+            .unwrap();
+        // Latest paper version wins on key conflict.
+        store
+            .upsert_checkpoint(&meta2, &[paper("k1", "{\"state\":\"failed\"}", 210)])
+            .unwrap();
+        // A stale (older-timestamp) snapshot must not overwrite the newer row.
+        store
+            .upsert_checkpoint(&meta2, &[paper("k1", "{\"state\":\"stale\"}", 50)])
+            .unwrap();
+
+        let loaded = store.load_all_checkpoints().unwrap();
+        assert_eq!(loaded.len(), 1);
+        let (m, papers) = &loaded[0];
+        assert_eq!(m.job_id, "job-1");
+        assert_eq!(m.state, "paused");
+        assert_eq!(m.paused_at_ms, Some(200));
+        assert_eq!(m.order_json.as_deref(), Some("[\"k1\",\"k2\"]"));
+        assert_eq!(papers.len(), 2);
+        assert_eq!(papers[0].record_json, "{\"state\":\"failed\"}");
+        assert_eq!(papers[1].paper_key, "k2");
+
+        // Reopening the same file sees the persisted rows.
+        drop(store);
+        let reopened = JobCheckpointStore::open(&path).unwrap();
+        assert_eq!(reopened.load_all_checkpoints().unwrap().len(), 1);
     }
 
     #[test]
