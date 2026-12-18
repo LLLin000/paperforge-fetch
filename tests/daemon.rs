@@ -179,7 +179,7 @@ fn build_daemon_test_pdf(title: &str, doi: &str) -> Vec<u8> {
             (
                 b"Resources".to_vec(),
                 Object::Dictionary(
-                    [(b"Font".to_vec(), Object::Dictionary(fonts))]
+                    [(b"Font".to_vec(), Object::Dictionary(fonts.clone()))]
                         .into_iter()
                         .collect::<Dictionary>(),
                 ),
@@ -195,13 +195,38 @@ fn build_daemon_test_pdf(title: &str, doi: &str) -> Vec<u8> {
             .into_bytes(),
     )
     .expect("add page contents");
+    let page2 = doc.add_object(Object::Dictionary(
+        [
+            (b"Type".to_vec(), Object::Name(b"Page".to_vec())),
+            (
+                b"MediaBox".to_vec(),
+                Object::Array(vec![0.into(), 0.into(), 612.into(), 792.into()]),
+            ),
+            (
+                b"Resources".to_vec(),
+                Object::Dictionary(
+                    [(b"Font".to_vec(), Object::Dictionary(fonts))]
+                        .into_iter()
+                        .collect::<Dictionary>(),
+                ),
+            ),
+        ]
+        .into_iter()
+        .collect::<Dictionary>(),
+    ));
+    doc.add_page_contents(
+        page2,
+        b"BT /F1 12 Tf 72 720 Td (Introduction We report the methods and results of the verified study in detail across the full article body.) Tj ET"
+            .to_vec(),
+    )
+    .expect("add page 2 contents");
     let pages = doc.add_object(Object::Dictionary(
         [
             (b"Type".to_vec(), Object::Name(b"Pages".to_vec())),
-            (b"Count".to_vec(), 1.into()),
+            (b"Count".to_vec(), 2.into()),
             (
                 b"Kids".to_vec(),
-                Object::Array(vec![Object::Reference(page)]),
+                Object::Array(vec![Object::Reference(page), Object::Reference(page2)]),
             ),
         ]
         .into_iter()
@@ -547,7 +572,7 @@ async fn daemon_v2_hud_endpoints_search_parse_jobs_export_and_sse_streaming() {
                 } else if path == "/eutils/efetch.fcgi" {
                     (
                         "application/xml",
-                        br#"<?xml version="1.0"?><article><front><article-meta><article-id pub-id-type="doi">10.1000/v2.xml</article-id><title-group><article-title>Daemon v2 Search Paper</article-title></title-group></article-meta></front><body><sec><title>Results</title><p>Verified JATS body for 10.1000/v2.xml in daemon v2 SSE test.</p></sec></body></article>"#.to_vec(),
+                        br#"<?xml version="1.0"?><article><front><article-meta><article-id pub-id-type="doi">10.1000/v2.xml</article-id><title-group><article-title>Daemon v2 Search Paper</article-title></title-group></article-meta></front><body><sec><title>Results</title><p>Verified JATS body for 10.1000/v2.xml in daemon v2 SSE test. This report describes the methods, results, and discussion of the verified daemon integration workflow in sufficient detail for full-text indexing.</p></sec></body></article>"#.to_vec(),
                     )
                 } else {
                     (

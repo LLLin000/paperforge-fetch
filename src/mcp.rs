@@ -54,10 +54,7 @@ pub struct McpContext {
 
 impl McpContext {
     pub fn new(config: Config, fetcher: Arc<Fetcher>) -> Result<Self> {
-        let job_manager = Arc::new(JobManager::open(
-            &config.data_dir,
-            Some(fetcher.events().clone()),
-        )?);
+        let job_manager = fetcher.job_manager().clone();
         Self::with_job_manager(config, fetcher, job_manager)
     }
 
@@ -186,31 +183,58 @@ pub async fn run_mcp_stdio(config: Config, fetcher: Arc<Fetcher>) -> Result<()> 
         }
     });
 
-    while let Some(msg) = rx.recv().await {
-        let frame = msg.map_err(FetchError::InvalidInput)?;
-        match frame {
-            StdinFrame::Framed(payload) => {
-                if let Some(resp) = handle_mcp_line(&payload, &ctx).await {
-                    let framed = format!("Content-Length: {}\r\n\r\n{}", resp.len(), resp);
-                    let stdout = std::io::stdout();
-                    let mut out = stdout.lock();
-                    out.write_all(framed.as_bytes())?;
-                    out.flush()?;
-                }
+    let (responses_tx, mut responses_rx) =
+        mpsc::unbounded_channel::<(String, bool)>();
+    let writer = tokio::spawn(async move {
+        while let Some((resp, framed)) = responses_rx.recv().await {
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            if framed {
+                write!(
+                    out,
+                    "Content-Length: {}\r\n\r\n{}",
+                    resp.len(),
+                    resp
+                )?;
+            } else {
+                writeln!(out, "{resp}")?;
             }
-            StdinFrame::Line(payload) => {
-                if let Some(resp) = handle_mcp_line(&payload, &ctx).await {
-                    let stdout = std::io::stdout();
-                    let mut out = stdout.lock();
-                    out.write_all(resp.as_bytes())?;
-                    out.write_all(b"\n")?;
-                    out.flush()?;
-                }
-            }
+            out.flush()?;
         }
+        Ok::<(), std::io::Error>(())
+    });
+    let mut requests = tokio::task::JoinSet::new();
+    let mut input_error = None;
+
+    while let Some(msg) = rx.recv().await {
+        let frame = match msg {
+            Ok(frame) => frame,
+            Err(err) => {
+                input_error = Some(FetchError::InvalidInput(err));
+                break;
+            }
+        };
+        let (payload, framed) = match frame {
+            StdinFrame::Framed(payload) => (payload, true),
+            StdinFrame::Line(payload) => (payload, false),
+        };
+        let ctx = ctx.clone();
+        let responses_tx = responses_tx.clone();
+        requests.spawn(async move {
+            if let Some(resp) = handle_mcp_line(&payload, &ctx).await {
+                let _ = responses_tx.send((resp, framed));
+            }
+        });
     }
 
+    while requests.join_next().await.is_some() {}
+    drop(responses_tx);
+    let write_result = writer.await.map_err(|e| FetchError::InvalidInput(e.to_string()))?;
     ctx.fetcher.shutdown().await;
+    if let Some(err) = input_error {
+        return Err(err);
+    }
+    write_result?;
     Ok(())
 }
 
@@ -219,11 +243,12 @@ pub async fn handle_mcp_line(line: &str, ctx: &McpContext) -> Option<String> {
     let parsed: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(err) => {
-            let err_resp = jsonrpc_error(
+            let mut err_resp = jsonrpc_error(
                 Value::Null,
                 JSONRPC_PARSE_ERROR,
                 format!("JSON parse error: {err}"),
             );
+            redact_mcp_value(&mut err_resp, ctx.config.openalex_api_key.as_deref());
             return serde_json::to_string(&err_resp).ok();
         }
     };
@@ -234,6 +259,14 @@ pub async fn handle_mcp_line(line: &str, ctx: &McpContext) -> Option<String> {
 /// Handle one decoded JSON-RPC 2.0 message (`Value`).
 /// Returns `None` for JSON-RPC notifications (messages without an `id`).
 pub async fn handle_mcp_request(req: Value, ctx: &McpContext) -> Option<Value> {
+    let mut response = handle_mcp_request_inner(req, ctx).await;
+    if let Some(response) = &mut response {
+        redact_mcp_value(response, ctx.config.openalex_api_key.as_deref());
+    }
+    response
+}
+
+async fn handle_mcp_request_inner(req: Value, ctx: &McpContext) -> Option<Value> {
     let obj = match req.as_object() {
         Some(o) => o,
         None => {
@@ -288,6 +321,32 @@ pub async fn handle_mcp_request(req: Value, ctx: &McpContext) -> Option<Value> {
         }),
         Err((code, msg)) => jsonrpc_error(req_id, code, msg),
     })
+}
+
+fn redact_mcp_value(value: &mut Value, api_key: Option<&str>) {
+    match value {
+        Value::String(text) => {
+            if text.contains("://") && url::Url::parse(text).is_ok() {
+                *text = crate::http::redact_url(text);
+            }
+            if let Some(key) = api_key.filter(|key| !key.is_empty()) {
+                *text = text.replace(key, "REDACTED");
+                let encoded: String = url::form_urlencoded::byte_serialize(key.as_bytes()).collect();
+                *text = text.replace(&encoded, "REDACTED");
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                redact_mcp_value(value, api_key);
+            }
+        }
+        Value::Object(values) => {
+            for value in values.values_mut() {
+                redact_mcp_value(value, api_key);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
@@ -1603,7 +1662,37 @@ mod tests {
         let backend = Arc::new(MockBrowserBackend::new(MockManualBehavior::NeverComplete));
         let fetcher = Arc::new(Fetcher::with_browser_backend(cfg.clone(), backend).unwrap());
         let ctx = McpContext::new(cfg, fetcher).unwrap();
+        assert!(Arc::ptr_eq(&ctx.job_manager, ctx.fetcher.job_manager()));
         (dir, ctx)
+    }
+
+    #[test]
+    fn mcp_parse_response_redacts_openalex_credentials() {
+        let secret = "mcp-test-openalex-secret";
+        let mut cfg = Config::default();
+        cfg.openalex_api_key = Some(secret.into());
+        let mut response = json!({
+            "result": {
+                "structuredContent": {
+                    "resolved": [{
+                        "candidates": [{
+                            "url": format!("https://content.openalex.org/x.pdf?api_key={secret}")
+                        }]
+                    }]
+                },
+                "content": [{
+                    "type": "text",
+                    "text": format!(
+                        "{{\"resolved\":[{{\"url\":\"https://content.openalex.org/x.pdf?api_key={secret}\"}}]}}"
+                    )
+                }]
+            },
+            "error": { "message": format!("failed for api_key={secret}") }
+        });
+        redact_mcp_value(&mut response, cfg.openalex_api_key.as_deref());
+        let serialized = serde_json::to_string(&response).unwrap();
+        assert!(!serialized.contains(secret));
+        assert!(serialized.contains("REDACTED"));
     }
 
     #[tokio::test]

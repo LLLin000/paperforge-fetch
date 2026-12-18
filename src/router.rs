@@ -616,13 +616,36 @@ impl Fetcher {
         }
 
         let started = Instant::now();
-        let paper = paper_from_manual_request(&req, pending_task.as_ref()).unwrap_or_else(|| {
+        let mut paper = paper_from_manual_request(&req, pending_task.as_ref()).unwrap_or_else(|| {
             PaperRef {
                 doi: doi.clone(),
                 input: doi.clone().or_else(|| req.url.clone()),
                 ..Default::default()
             }
         });
+        // Hydrate identity metadata (title/DOI) from the job record that enqueued
+        // this manual action, so verification does not lose the expected title.
+        if paper.title.is_none() || paper.doi.is_none() {
+            let lookup_key = pending_meta
+                .as_ref()
+                .map(|a| a.paper_key.clone())
+                .filter(|k| !k.is_empty())
+                .unwrap_or_else(|| paper.key());
+            'hydrate: for summary in self.jobs.list_summaries() {
+                let Some(job) = self.jobs.get_job(&summary.job_id) else {
+                    continue;
+                };
+                if let Some(rec) = job.papers.get(&lookup_key) {
+                    if paper.title.is_none() {
+                        paper.title = rec.paper.title.clone();
+                    }
+                    if paper.doi.is_none() {
+                        paper.doi = rec.paper.doi.clone();
+                    }
+                    break 'hydrate;
+                }
+            }
+        }
         let mut tracker = TaskTracker::new(&paper, &FetchOptions {
             cache_tier_hint: CacheTier::WarmDaemon,
             ..Default::default()
@@ -877,18 +900,33 @@ impl Fetcher {
                 Arc::new(HashMap::new())
             };
 
+        let cancel = self.jobs.cancellation_token(job_id).unwrap_or_default();
         let concurrency = self.config.max_batch_concurrency.max(1);
+        let jid = job_id.to_string();
         let mut indexed: Vec<(usize, PaperResult)> = stream::iter(papers.into_iter().enumerate())
             .map(|(idx, mut paper)| {
                 let opts = options.clone();
+                let cancel = cancel.clone();
+                let jid = jid.clone();
                 let prefetch = prefetch_map.get(&paper.key()).cloned();
                 if let Some(ref meta) = prefetch {
                     enrich_paper_from_metadata(&mut paper, meta);
                 }
                 async move {
-                    let res = self
-                        .fetch_paper_with_prefetch(paper, job_id, opts, prefetch)
-                        .await;
+                    if cancel.is_cancelled() {
+                        let result = self.cancelled_result(&jid, &paper);
+                        let _ = self.sync_job_paper_result(&jid, &paper, &result);
+                        return (idx, result);
+                    }
+                    let fetch = self.fetch_paper_with_prefetch(paper.clone(), &jid, opts, prefetch);
+                    tokio::pin!(fetch);
+                    let res = tokio::select! {
+                        _ = cancel.cancelled() => self.cancelled_result(&jid, &paper),
+                        result = &mut fetch => result,
+                    };
+                    if res.message.as_deref() == Some("job cancelled") {
+                        let _ = self.sync_job_paper_result(&jid, &paper, &res);
+                    }
                     (idx, res)
                 }
             })
@@ -964,26 +1002,13 @@ impl Fetcher {
                 }
                 async move {
                     let key = paper.key();
-                    if !self.jobs.wait_if_paused(&jid).await || cancel_tok.is_cancelled() {
-                        let _ = self.jobs.transition_paper(
-                            &jid,
-                            &key,
-                            PaperLifecycleState::Cancelled,
-                            None,
-                            Some("job cancelled".to_string()),
-                            None,
-                            None,
-                        );
-                        self.events.paper_lifecycle(
-                            &key,
-                            paper.doi.as_deref(),
-                            "cancelled",
-                            Some(&jid),
-                            Some("job cancelled"),
-                        );
-                        let mut cancelled = PaperResult::new(&paper);
-                        cancelled.status = OutcomeStatus::Timeout;
-                        cancelled.message = Some("job cancelled".to_string());
+                    let can_run = tokio::select! {
+                        _ = cancel_tok.cancelled() => false,
+                        resumed = self.jobs.wait_if_paused(&jid) => resumed,
+                    };
+                    if !can_run || cancel_tok.is_cancelled() {
+                        let cancelled = self.cancelled_result(&jid, &paper);
+                        let _ = self.sync_job_paper_result(&jid, &paper, &cancelled);
                         return (idx, cancelled);
                     }
                     let _ = self.jobs.transition_paper(
@@ -1002,9 +1027,12 @@ impl Fetcher {
                         Some(&jid),
                         None,
                     );
-                    let res = self
-                        .fetch_paper_with_prefetch(paper.clone(), &jid, opts, prefetch)
-                        .await;
+                    let fetch = self.fetch_paper_with_prefetch(paper.clone(), &jid, opts, prefetch);
+                    tokio::pin!(fetch);
+                    let res = tokio::select! {
+                        _ = cancel_tok.cancelled() => self.cancelled_result(&jid, &paper),
+                        result = &mut fetch => result,
+                    };
                     let _ = self.sync_job_paper_result(&jid, &paper, &res);
                     (idx, res)
                 }
@@ -1023,14 +1051,49 @@ impl Fetcher {
         Ok((summary, results))
     }
 
-    fn sync_job_paper_result(
+    pub fn sync_results_to_job(&self, job_id: &str, results: &[PaperResult]) {
+        for result in results {
+            let paper = paper_ref_from_result(result);
+            let _ = self.sync_job_paper_result(job_id, &paper, result);
+        }
+        if let Some(sum) = self.jobs.get_summary(job_id) {
+            self.events.job_updated(to_domain_job_summary(&sum));
+        }
+    }
+
+    fn cancelled_result(&self, job_id: &str, paper: &PaperRef) -> PaperResult {
+        let mut result = PaperResult::new(paper);
+        result.status = OutcomeStatus::Timeout;
+        result.message = Some("job cancelled".to_string());
+        self.record_result(job_id, paper, &result);
+        result
+    }
+
+    pub(crate) fn sync_job_paper_result(
         &self,
         job_id: &str,
         paper: &PaperRef,
         result: &PaperResult,
     ) -> Result<()> {
         let key = paper.key();
-        if result.status.is_success() {
+        if result.message.as_deref() == Some("job cancelled") {
+            let _ = self.jobs.transition_paper(
+                job_id,
+                &key,
+                PaperLifecycleState::Cancelled,
+                None,
+                Some("job cancelled".to_string()),
+                None,
+                None,
+            );
+            self.events.paper_lifecycle(
+                &key,
+                paper.doi.as_deref(),
+                "cancelled",
+                Some(job_id),
+                Some("job cancelled"),
+            );
+        } else if result.status.is_success() {
             let artifact_path = result
                 .artifact
                 .as_ref()
@@ -1215,12 +1278,14 @@ impl Fetcher {
             result.source = Some(ProviderId::Local);
             result.format_info = Some(FormatAdaptationInfo {
                 original_format: Some(artifact.format),
-                pdf_origin: (artifact.format == Format::Pdf)
+                pdf_origin: (artifact.format == Format::Pdf
+                    && !artifact.path.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".rendered.pdf")))
                     .then(|| "native_publisher_pdf".to_string()),
                 synthesized_pdf_path: None,
                 canonical_json_path: None,
                 fulltext_md_path: None,
-                paperforge_ready: artifact.format == Format::Pdf,
+                paperforge_ready: artifact.format == Format::Pdf
+                    && !artifact.path.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".rendered.pdf")),
                 si_paths: Vec::new(),
             });
             result.artifact = Some(artifact);
@@ -1274,12 +1339,28 @@ impl Fetcher {
                         .as_ref()
                         .map(|m| m.candidates.clone())
                         .unwrap_or_default();
-                    let (tdm_res, inst_res) = tokio::join!(
+                    let (upw_res, tdm_res, ncbi_res, inst_res) = tokio::join!(
+                        run_provider(
+                            ProviderId::Unpaywall,
+                            providers::unpaywall::resolve(&paper, &ctx),
+                            self.config.route_timeout,
+                        ),
                         run_provider(
                             ProviderId::Elsevier,
                             providers::tdm::resolve(&paper, &ctx),
                             self.config.route_timeout,
                         ),
+                        async {
+                            if paper.pmid.is_some() || paper.pmcid.is_some() {
+                                Some(run_provider(
+                                    ProviderId::NcbiPmc,
+                                    providers::ncbi_pmc::resolve(&paper, &ctx),
+                                    self.config.route_timeout,
+                                ).await)
+                            } else {
+                                None
+                            }
+                        },
                         async {
                             if institution_enabled && paper.doi.is_some() {
                                 Some(self.institution.candidates(&paper, &self.client).await)
@@ -1288,10 +1369,14 @@ impl Fetcher {
                             }
                         }
                     );
-                    let (tdm_cands, tdm_attempts, tdm_errors) =
-                        collect_provider_outputs(vec![tdm_res]);
-                    seeded.extend(tdm_cands);
-                    (seeded, tdm_attempts, tdm_errors, inst_res)
+                    let mut provider_results = vec![upw_res, tdm_res];
+                    if let Some(ncbi_res) = ncbi_res {
+                        provider_results.push(ncbi_res);
+                    }
+                    let (resolved, attempts, errors) =
+                        collect_provider_outputs(provider_results);
+                    seeded.extend(resolved);
+                    (seeded, attempts, errors, inst_res)
                 } else {
                     let fast_future = resolve_fast(&paper, &ctx, self.config.route_timeout);
                     let institution_future = async {
@@ -3582,6 +3667,7 @@ impl Fetcher {
             total,
             mtime_ns,
             &sha256,
+            candidate.version,
             &verification,
         );
         let artifact = Artifact {
@@ -4092,6 +4178,7 @@ impl Fetcher {
             bytes_len,
             mtime_ns,
             &sha256,
+            version,
             &verification,
         );
         DownloadOutcome::Success {
@@ -4207,6 +4294,11 @@ impl Fetcher {
             (Format::Html, "html"),
         ] {
             let mut path = self.config.output_path(paper);
+            if extension == "pdf"
+                && path.file_name().is_some_and(|name| name.to_string_lossy().ends_with(".rendered.pdf"))
+            {
+                continue;
+            }
             if extension != "pdf" {
                 path.set_extension(extension);
             }
@@ -4228,7 +4320,7 @@ impl Fetcher {
                         sha256: entry.sha256,
                         bytes: size,
                         format,
-                        version: None,
+                        version: entry.version,
                         source: ProviderId::Local,
                         verification: entry.verification,
                     });
@@ -4266,6 +4358,7 @@ impl Fetcher {
                 size,
                 mtime_ns,
                 &sha256,
+                None,
                 &verification,
             );
             return Some(Artifact {
@@ -4728,6 +4821,18 @@ fn dedupe_and_sort(candidates: &mut Vec<Candidate>) {
     }
     deduped.sort_by_key(|c| (c.priority, c.version.unwrap_or(Version::Unknown).rank()));
     *candidates = deduped;
+}
+
+fn paper_ref_from_result(res: &PaperResult) -> PaperRef {
+    PaperRef {
+        doi: res.doi.clone(),
+        pmid: res.pmid.clone(),
+        pmcid: res.pmcid.clone(),
+        arxiv_id: res.arxiv_id.clone(),
+        title: None,
+        year: None,
+        input: res.input.clone(),
+    }
 }
 
 fn choose_terminal_status(

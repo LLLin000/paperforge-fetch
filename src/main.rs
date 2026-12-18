@@ -663,9 +663,11 @@ async fn run() -> Result<()> {
                     cache_tier_hint: CacheTier::ColdNetwork,
                     ..Default::default()
                 };
-                fetcher
+                let results = fetcher
                     .fetch_many_with_options(pending, &resume_id, opts)
-                    .await
+                    .await;
+                fetcher.sync_results_to_job(&resume_id, &results);
+                results
             } else {
                 let path = file.ok_or_else(|| {
                     FetchError::InvalidInput("batch requires <FILE> or --resume <JOB_ID>".into())

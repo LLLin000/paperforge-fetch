@@ -29,6 +29,7 @@ pub struct LocalCacheEntry {
     pub size: u64,
     pub mtime_ns: u64,
     pub sha256: String,
+    pub version: Option<crate::domain::Version>,
     pub verification: Verification,
 }
 
@@ -88,6 +89,7 @@ CREATE TABLE IF NOT EXISTS local_cache(
     mtime_ns INTEGER NOT NULL,
     sha256 TEXT NOT NULL,
     verification TEXT NOT NULL,
+    version TEXT,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY(paper_key, format)
 );
@@ -123,6 +125,7 @@ impl Ledger {
         }
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
+        Self::migrate_local_cache_version(&conn)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-16000; PRAGMA temp_store=MEMORY;",
         )?;
@@ -137,6 +140,7 @@ impl Ledger {
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
+        Self::migrate_local_cache_version(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             hot: RwLock::new(HotCache {
@@ -144,6 +148,20 @@ impl Ledger {
                 ..Default::default()
             }),
         })
+    }
+
+    fn migrate_local_cache_version(conn: &Connection) -> Result<()> {
+        let has_version = {
+            let mut stmt = conn.prepare("PRAGMA table_info(local_cache)")?;
+            let found = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .any(|column| column.is_ok_and(|name| name == "version"));
+            found
+        };
+        if !has_version {
+            conn.execute("ALTER TABLE local_cache ADD COLUMN version TEXT", [])?;
+        }
+        Ok(())
     }
 
     fn hydrate_hot_cache(conn: &Connection) -> HotCache {
@@ -369,7 +387,7 @@ impl Ledger {
         let format_s = enum_str(&format)?;
         let row = conn
             .query_row(
-                "SELECT path, size, mtime_ns, sha256, verification FROM local_cache WHERE paper_key=?1 AND format=?2",
+                "SELECT path, size, mtime_ns, sha256, verification, version FROM local_cache WHERE paper_key=?1 AND format=?2",
                 params![paper_key, format_s],
                 |r| {
                     Ok((
@@ -378,18 +396,20 @@ impl Ledger {
                         r.get::<_, i64>(2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(5)?,
                     ))
                 },
             )
             .ok();
         drop(conn);
-        let parsed = row.and_then(|(path, size, mtime_ns, sha256, verification_json)| {
+        let parsed = row.and_then(|(path, size, mtime_ns, sha256, verification_json, version)| {
             let verification: Verification = serde_json::from_str(&verification_json).ok()?;
             Some(LocalCacheEntry {
                 path,
                 size: size.max(0) as u64,
                 mtime_ns: mtime_ns.max(0) as u64,
                 sha256,
+                version: version.and_then(|v| from_enum_str(&v).ok()),
                 verification,
             })
         });
@@ -411,6 +431,7 @@ impl Ledger {
         size: u64,
         mtime_ns: u64,
         sha256: &str,
+        version: Option<crate::domain::Version>,
         verification: &Verification,
     ) -> Result<()> {
         let conn = self.lock()?;
@@ -418,11 +439,11 @@ impl Ledger {
         let verification_json = serde_json::to_string(verification)?;
         let path_str = path.to_string_lossy().to_string();
         conn.execute(
-            "INSERT INTO local_cache(paper_key, format, path, size, mtime_ns, sha256, verification, updated_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+            "INSERT INTO local_cache(paper_key, format, path, size, mtime_ns, sha256, verification, version, updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
              ON CONFLICT(paper_key, format) DO UPDATE SET
                path=excluded.path, size=excluded.size, mtime_ns=excluded.mtime_ns,
-               sha256=excluded.sha256, verification=excluded.verification, updated_at=excluded.updated_at",
+               sha256=excluded.sha256, verification=excluded.verification, version=excluded.version, updated_at=excluded.updated_at",
             params![
                 paper_key,
                 format_s,
@@ -431,6 +452,7 @@ impl Ledger {
                 mtime_ns as i64,
                 sha256,
                 verification_json,
+                version.map(|v| enum_str(&v)).transpose()?,
                 now_unix(),
             ],
         )?;
@@ -443,6 +465,7 @@ impl Ledger {
                     size,
                     mtime_ns,
                     sha256: sha256.to_string(),
+                    version,
                     verification: verification.clone(),
                 }),
             );
@@ -536,7 +559,8 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{Attempt, AttemptStatus, PaperRef, PaperResult, ProviderId};
+    use crate::domain::{Attempt, AttemptStatus, PaperRef, PaperResult, ProviderId, Verification};
+
 
     fn sample_attempt() -> Attempt {
         Attempt {
@@ -548,6 +572,55 @@ mod tests {
             bytes: 1024,
             reason: String::new(),
         }
+    }
+
+    #[test]
+    fn local_cache_preserves_version_and_migrates_existing_schema() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE local_cache(
+                paper_key TEXT NOT NULL,
+                format TEXT NOT NULL,
+                path TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                verification TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY(paper_key, format)
+            );",
+        )
+        .unwrap();
+        Ledger::migrate_local_cache_version(&conn).unwrap();
+        assert!(conn
+            .prepare("SELECT version FROM local_cache")
+            .is_ok());
+
+        let ledger = Ledger::open_in_memory().unwrap();
+        let verification = Verification {
+            ok: true,
+            ..Default::default()
+        };
+        ledger
+            .put_local_cache(
+                "doi:10.1/x",
+                Format::Pdf,
+                std::path::Path::new("paper.pdf"),
+                10,
+                20,
+                "hash",
+                Some(crate::domain::Version::Accepted),
+                &verification,
+            )
+            .unwrap();
+        assert_eq!(
+            ledger
+                .get_local_cache("doi:10.1/x", Format::Pdf)
+                .unwrap()
+                .unwrap()
+                .version,
+            Some(crate::domain::Version::Accepted)
+        );
     }
 
     #[test]

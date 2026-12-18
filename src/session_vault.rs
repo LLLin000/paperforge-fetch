@@ -852,28 +852,30 @@ pub fn write_secret_file_atomic(path: &Path, content: &[u8]) -> Result<()> {
     );
     let tmp_path = parent.join(tmp_name);
     {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp_path)?;
-            file.write_all(content)?;
-            file.sync_all()?;
+            options.mode(0o600);
         }
-        #[cfg(not(unix))]
-        {
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            file.write_all(content)?;
-            file.sync_all()?;
-        }
+        let mut file = options.open(&tmp_path)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+    }
+    #[cfg(windows)]
+    if let Some(username) = std::env::var("USERNAME").ok().filter(|name| !name.is_empty()) {
+        let principal = std::env::var("USERDOMAIN")
+            .ok()
+            .filter(|domain| !domain.is_empty())
+            .map(|domain| format!("{domain}\\{username}"))
+            .unwrap_or(username);
+        let _ = std::process::Command::new("icacls")
+            .arg(&tmp_path)
+            .args(["/inheritance:r", "/grant:r"])
+            .arg(format!("{principal}:F"))
+            .status();
     }
     if let Err(err) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);

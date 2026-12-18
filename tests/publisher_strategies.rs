@@ -250,7 +250,7 @@ impl PublisherMockServer {
                             ("200 OK", "", "application/json", body)
                         } else if path == "/eutils/efetch.fcgi" {
                             xml_hits.fetch_add(1, Ordering::SeqCst);
-                            let xml = r#"<?xml version="1.0"?><article><front><article-meta><article-id pub-id-type="doi">10.1002/pmc.pow</article-id><title-group><article-title>PMC PoW Fallback Verified JATS Study</article-title></title-group></article-meta></front><body><sec><title>Introduction</title><p>Full verified JATS XML body for 10.1002/pmc.pow after PMC PoW PDF interstitial.</p></sec></body></article>"#;
+                            let xml = r#"<?xml version="1.0"?><article><front><article-meta><article-id pub-id-type="doi">10.1002/pmc.pow</article-id><title-group><article-title>PMC PoW Fallback Verified JATS Study</article-title></title-group></article-meta></front><body><sec><title>Introduction</title><p>Full verified JATS XML body for 10.1002/pmc.pow after PMC PoW PDF interstitial, including the methods, results, and discussion needed for full-text verification and indexing.</p></sec></body></article>"#;
                             ("200 OK", "", "application/xml", xml.as_bytes().to_vec())
                         } else if path.starts_with("/works/") {
                             (

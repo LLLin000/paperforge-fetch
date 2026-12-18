@@ -668,21 +668,8 @@ impl State {
                         cache_tier_hint: CacheTier::WarmDaemon,
                         ..Default::default()
                     };
-                    let _ = fetcher.fetch_many_with_options(pending, &jid, opts).await;
-                    if let Some(s) = jobs_ref.get_summary(&jid) {
-                        events_ref.job_updated(crate::domain::JobSummary {
-                            job_id: s.job_id,
-                            name: Some(s.name),
-                            state: s.state.as_str().to_string(),
-                            total: s.total,
-                            counts: s.counts,
-                            completed: s.completed_count,
-                            failed: s.failed_count,
-                            papers_per_sec: s.papers_per_sec,
-                            eta_ms: s.eta_ms,
-                            updated_at_ms: s.updated_at_ms,
-                        });
-                    }
+                    let results = fetcher.fetch_many_with_options(pending, &jid, opts).await;
+                    fetcher.sync_results_to_job(&jid, &results);
                 });
             }
         }

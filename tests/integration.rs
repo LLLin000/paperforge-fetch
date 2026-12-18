@@ -86,7 +86,7 @@ impl MockServer {
                         (
                             "200 OK",
                             "application/xml",
-                            br#"<?xml version="1.0"?><article><title>Mock XML Paper</title><body>10.1000/xml</body></article>"#.to_vec(),
+                            br#"<?xml version="1.0"?><article><front><article-meta><article-id pub-id-type="doi">10.1000/xml</article-id><title-group><article-title>Mock XML Paper</article-title></title-group></article-meta></front><body><sec><title>Introduction</title><p>Substantive verified JATS XML body for 10.1000/xml covering the methods, results, and discussion in enough detail for full-text indexing and verification.</p></sec></body></article>"#.to_vec(),
                         )
                     } else if path == "/search" {
                         (
@@ -215,7 +215,10 @@ fn build_test_pdf(text: &str, doi: &str) -> Vec<u8> {
     };
     doc.add_page_contents(
         page,
-        format!("BT /F1 12 Tf 72 720 Td ({t}{d}) Tj ET").into_bytes(),
+        format!(
+            "BT /F1 12 Tf 72 720 Td ({t}{d} Introduction Methods Results Discussion of the verified study full text.) Tj ET"
+        )
+        .into_bytes(),
     )
     .expect("add page content");
     let pages: lopdf::ObjectId = doc.add_object(Object::Dictionary(

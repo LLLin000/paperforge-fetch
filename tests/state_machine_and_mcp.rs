@@ -54,8 +54,10 @@ fn build_pdf(title: &str, doi: &str) -> Vec<u8> {
     let safe = title.replace('(', "[").replace(')', "]");
     doc.add_page_contents(
         page,
-        format!("BT /F1 12 Tf 72 720 Td ({safe} {doi} Verified study content) Tj ET")
-            .into_bytes(),
+        format!(
+            "BT /F1 12 Tf 72 720 Td ({safe} {doi} Verified study content Introduction Methods Results Discussion of the full article.) Tj ET"
+        )
+        .into_bytes(),
     )
     .unwrap();
     let pages = doc.add_object(Object::Dictionary(
@@ -244,7 +246,7 @@ async fn publisher_grouped_unlock_collapses_four_dois_and_cascades_zero_extra_br
         "10.1016/j.group.004",
     ];
     let doc1 = BrowserDocument {
-        bytes: build_pdf("Group Unlock Paper", ""),
+        bytes: build_pdf("Group Unlock Paper", "10.1016/j.group.001"),
         format: Format::Pdf,
         final_url: "https://www.sciencedirect.com/science/article/pii/SG1".into(),
         pdf_url: Some("https://www.sciencedirect.com/science/article/pii/SG1/pdfft".into()),
@@ -323,7 +325,7 @@ async fn publisher_grouped_unlock_collapses_four_dois_and_cascades_zero_extra_br
 
     // Now configure backend so subsequent fetches on the unlocked session return CandidateFound + PDFs
     let doc_cascade = BrowserDocument {
-        bytes: build_pdf("Group Unlock Paper", ""),
+        bytes: build_pdf("Group Unlock Paper", "10.1016/j.group.001"),
         format: Format::Pdf,
         final_url: "https://www.sciencedirect.com/science/article/pii/SG2".into(),
         pdf_url: Some("https://www.sciencedirect.com/science/article/pii/SG2/pdfft".into()),

@@ -33,93 +33,69 @@ pub fn verify_pdf_bytes(bytes: &[u8], expected: &PaperRef) -> Verification {
         return fail("PDF has no pages".into(), 0);
     }
 
-    // BTreeMap keys are 1..=n in order; take the first two pages.
-    let first: Vec<u32> = pages_map.keys().take(2).copied().collect();
-
-    // lopdf first (page-scoped, bounded); pdf-extract as fallback.
-    let text = match doc.extract_text(&first) {
-        Ok(t) => t,
-        Err(_) => pdf_extract::extract_text_from_mem(bytes).unwrap_or_default(),
+    // Inspect only the opening pages; never allocate whole-document extracted text.
+    let mut ids = pages_map.keys().take(2).copied();
+    let Some(first) = ids.next().and_then(|id| doc.extract_text(&[id]).ok()) else {
+        return fail("PDF has no usable text layer; OCR needed".into(), pages);
     };
-    let text = normalize_title(&text);
-    let has_text = !text.is_empty();
-    let head: String = text.chars().take(FIRST_PAGE_CHARS).collect();
+    let first = normalize_title(&first);
+    if first.is_empty() {
+        return fail("PDF has no usable text layer; OCR needed".into(), pages);
+    }
+    let second = match ids.next() {
+        Some(id) => match doc.extract_text(&[id]) {
+            Ok(text) => normalize_title(&text),
+            Err(_) => String::new(),
+        },
+        None => String::new(),
+    };
+    let combined = if second.is_empty() { first.clone() } else { format!("{first} {second}") };
+    let head: String = first.chars().take(FIRST_PAGE_CHARS).collect();
     if looks_like_supporting(&head) {
         return Verification {
-            ok: false,
-            reason: "supporting information / supplementary material detected".into(),
-            pages,
-            title_match: None,
-            has_text,
+            ok: false, reason: "supporting information / supplementary material detected".into(),
+            pages, title_match: None, has_text: true,
         };
     }
-    if looks_like_template_document(&head) && !identifier_present(text.as_str(), expected) {
+    if looks_like_template_document(&head) && !identifier_present(&combined, expected) {
         return Verification {
-            ok: false,
-            reason: "publisher author/permission template document detected".into(),
-            pages,
-            title_match: Some(false),
-            has_text,
+            ok: false, reason: "publisher author/permission template document detected".into(),
+            pages, title_match: Some(false), has_text: true,
         };
     }
-
-    if has_text {
-        if let Some(title) = &expected.title {
-            if identifier_present(text.as_str(), expected) {
-                return Verification {
-                    ok: true,
-                    reason: "identifier found in first pages".into(),
-                    pages,
-                    title_match: Some(true),
-                    has_text: true,
-                };
-            }
-            let matched = title_matches(text.as_str(), title);
-            return Verification {
-                ok: matched,
-                reason: if matched {
-                    "title match".into()
-                } else {
-                    "title mismatch".into()
-                },
-                pages,
-                title_match: Some(matched),
-                has_text: true,
-            };
-        }
-        if identifier_present(text.as_str(), expected) {
-            return Verification {
-                ok: true,
-                reason: "expected identifier found in first pages".into(),
-                pages,
-                title_match: Some(true),
-                has_text: true,
-            };
-        }
-        return Verification {
-            ok: true,
-            reason: "no expected title; structural checks only".into(),
-            pages,
-            title_match: None,
-            has_text: true,
-        };
-    }
-
-    if pages < 3 {
+    let title_match = expected.title.as_ref().map(|title| title_matches(&combined, title));
+    let identity_ok = if expected.title.is_some() {
+        title_match == Some(true)
+    } else {
+        identifier_present(&combined, expected)
+    };
+    if !identity_ok {
         return Verification {
             ok: false,
-            reason: "no text layer and fewer than 3 pages".into(),
-            pages,
-            title_match: None,
-            has_text: false,
+            reason: if expected.title.is_some() { "title mismatch" } else { "expected identifier required" }.into(),
+            pages, title_match, has_text: true,
+        };
+    }
+    let body_marker = ["introduction", "methods", "results", "discussion", "references"]
+        .iter().any(|marker| contains_word(&first, marker) || contains_word(&second, marker));
+    let complete = if pages >= 2 {
+        let body_chars = second.chars().filter(|c| c.is_alphanumeric()).count();
+        body_chars >= 120 || body_marker
+    } else {
+        // Single-page PDFs are legitimate for short articles / synthesized fulltext,
+        // but a title+DOI+abstract preview must not pass.
+        let first_chars = first.chars().filter(|c| c.is_alphanumeric()).count();
+        body_marker || first_chars >= 600
+    };
+    if !complete {
+        return Verification {
+            ok: false, reason: "PDF appears to be a first-page preview, not full text".into(),
+            pages, title_match, has_text: true,
         };
     }
     Verification {
-        ok: true,
-        reason: "no text layer; scan accepted by page count".into(),
-        pages,
-        title_match: None,
-        has_text: false,
+        ok: true, reason: "identity and fulltext body verified".into(),
+        pages, title_match, has_text: true,
     }
 }
 
@@ -135,41 +111,221 @@ pub fn verify_jats_xml_bytes(bytes: &[u8], expected: &PaperRef) -> Verification 
     if bytes.len() as u64 > JATS_MAX_BYTES {
         return fail("file exceeds 20MB cap".into(), 0);
     }
-    let text = String::from_utf8_lossy(bytes).into_owned();
-    let lower = text.to_ascii_lowercase();
-    if crate::domain::looks_like_html(&bytes) {
+    if crate::domain::looks_like_html(bytes) {
         return fail("HTML document, not JATS XML".into(), 0);
     }
-    let has_article_or_tei =
-        lower.contains("<article") || lower.contains("<tei") || lower.contains("<tei_");
-    let has_body = lower.contains("<body");
-    if !has_article_or_tei {
+    let xml = match parse_article_xml(bytes) {
+        Ok(xml) => xml,
+        Err(reason) => return fail(reason, 0),
+    };
+    if !matches!(xml.root.as_str(), "article" | "TEI" | "tei") {
         return fail("missing <article> or <TEI> root".into(), 0);
     }
-    if !has_body {
-        return fail("missing <body> element".into(), 0);
+    if xml.body_text.chars().filter(|c| c.is_alphanumeric()).count() < 120 {
+        return fail("XML body is empty or not substantive".into(), 0);
     }
-    let normalized = normalize_title(&text);
-    if let Some(title) = &expected.title {
-        if !title_matches(&normalized, title) {
-            return fail("title mismatch".into(), 0);
-        }
+    let title_match = expected.title.as_ref().map(|title| title_matches(&xml.title, title));
+    if title_match == Some(false) {
+        return Verification { ok: false, reason: "title mismatch".into(), pages: 0, title_match, has_text: true };
     }
     if let Some(doi) = &expected.doi {
-        if !lower.contains(doi.as_str()) {
-            return fail("expected DOI not found".into(), 0);
+        if !xml.doi.as_deref().is_some_and(|found| found.eq_ignore_ascii_case(doi)) {
+            return Verification { ok: false, reason: "expected DOI not found in article metadata".into(), pages: 0, title_match, has_text: true };
         }
+    } else if expected.title.is_none() && !identifier_present(&xml.doi.clone().unwrap_or_default(), expected) {
+        return fail("expected identifier required".into(), 0);
     }
-    Verification {
-        ok: true,
-        reason: "JATS XML body present".into(),
-        pages: 0,
-        title_match: expected
-            .title
-            .as_ref()
-            .map(|t| title_matches(&normalized, t)),
-        has_text: !normalized.is_empty(),
+    Verification { ok: true, reason: "JATS XML identity and body verified".into(), pages: 0, title_match, has_text: true }
+}
+
+struct ParsedArticleXml { root: String, body_text: String, title: String, doi: Option<String> }
+
+fn parse_article_xml(bytes: &[u8]) -> Result<ParsedArticleXml, String> {
+    let source = std::str::from_utf8(bytes).map_err(|_| "XML is not valid UTF-8".to_string())?;
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let (mut i, mut stack) = (0, Vec::<String>::new());
+    let (mut root, mut body_depth, mut doi_depth, mut root_closed, mut body_text, mut title) =
+        (None, None, None, false, String::new(), String::new());
+    let mut doi: Option<String> = None;
+    while i < source.len() {
+        if !source[i..].starts_with('<') {
+            let end = source[i..].find('<').map_or(source.len(), |n| i + n);
+            let raw = &source[i..end];
+            if stack.is_empty() {
+                if !raw.trim().is_empty() { return Err("text outside XML root".into()); }
+            } else {
+                let decoded = decode_xml_text(raw)?;
+                if body_depth.is_some() { body_text.push_str(&decoded); body_text.push(' '); }
+                if stack.last().is_some_and(|n| n == "article-title" || (matches!(root.as_deref(), Some("TEI" | "tei")) && n == "title")) {
+                    title.push_str(&decoded);
+                }
+                if doi_depth == Some(stack.len()) {
+                    if let Some(value) = doi.as_mut() { value.push_str(&decoded); }
+                }
+            }
+            i = end;
+            continue;
+        }
+        if source[i..].starts_with("<!--") {
+            i += 4; i = source[i..].find("-->").map(|n| i + n + 3).ok_or("malformed XML comment")?; continue;
+        }
+        if source[i..].starts_with("<![CDATA[") {
+            i += 9; let end = source[i..].find("]]>").map(|n| i + n).ok_or("malformed XML CDATA")?;
+            if body_depth.is_some() { body_text.push_str(&source[i..end]); body_text.push(' '); }
+            if stack.last().is_some_and(|n| n == "article-title" || (matches!(root.as_deref(), Some("TEI" | "tei")) && n == "title")) {
+                title.push_str(&source[i..end]);
+            }
+            if doi_depth == Some(stack.len()) {
+                if let Some(value) = doi.as_mut() { value.push_str(&source[i..end]); }
+            }
+            i = end + 3; continue;
+        }
+        if source[i..].starts_with("<?") {
+            i += 2; i = source[i..].find("?>").map(|n| i + n + 2).ok_or("malformed XML processing instruction")?; continue;
+        }
+        if source[i..].starts_with("<!") {
+            let (mut quote, mut subset) = (None, 0usize); i += 2;
+            while i < source.len() {
+                let b = source.as_bytes()[i];
+                if let Some(q) = quote { if b == q { quote = None; } }
+                else { match b { b'\'' | b'"' => quote = Some(b), b'[' => subset += 1, b']' => subset = subset.saturating_sub(1), b'>' if subset == 0 => break, _ => {} } }
+                i += 1;
+            }
+            if i == source.len() { return Err("truncated XML declaration".into()); }
+            i += 1; continue;
+        }
+        let end = xml_tag_end(source, i + 1).ok_or("truncated XML tag")?;
+        let mut tag = source[i + 1..end].trim();
+        if let Some(closing) = tag.strip_prefix('/') {
+            let name = closing.trim();
+            let local = name.rsplit(':').next().unwrap_or(name);
+            if name.is_empty() || name.contains(char::is_whitespace) || stack.pop().as_deref() != Some(local) {
+                return Err("mismatched XML closing tag".into());
+            }
+            if doi_depth == Some(stack.len() + 1) { doi_depth = None; }
+            if body_depth == Some(stack.len() + 1) { body_depth = None; }
+            if stack.is_empty() { root_closed = true; }
+        } else {
+            let self_closing = tag.ends_with('/');
+            if self_closing { tag = tag[..tag.len() - 1].trim_end(); }
+            let split = tag.find(char::is_whitespace).unwrap_or(tag.len());
+            let qualified = &tag[..split];
+            if !valid_xml_name(qualified) || !valid_xml_attributes(&tag[split..]) {
+                return Err("malformed XML element or attributes".into());
+            }
+            let local = qualified.rsplit(':').next().unwrap_or(qualified).to_string();
+            let parent = stack.last().map(String::as_str);
+            if root_closed || (root.is_some() && stack.is_empty()) { return Err("multiple XML root elements".into()); }
+            if root.is_none() { root = Some(local.clone()); }
+            if local == "body" && body_depth.is_none() { body_depth = Some(stack.len() + 1); }
+            if local == "article-title" { title.clear(); }
+            if local == "title" && matches!(root.as_deref(), Some("TEI" | "tei")) { title.clear(); }
+            if local == "article-id" && parent == Some("article-meta")
+                && xml_attribute(&tag[split..], "pub-id-type").is_some_and(|v| v.eq_ignore_ascii_case("doi")) {
+                doi = Some(String::new());
+                doi_depth = Some(stack.len() + 1);
+            }
+            if !self_closing { stack.push(local); }
+        }
+        i = end + 1;
     }
+    if !stack.is_empty() || root.is_none() || !root_closed || body_depth.is_some() {
+        return Err("truncated XML or missing <body>".into());
+    }
+    let root = root.unwrap();
+    if !matches!(root.as_str(), "article" | "TEI" | "tei") { return Err("missing <article> or <TEI> root".into()); }
+    Ok(ParsedArticleXml { root, body_text, title, doi: doi.map(|s| s.trim().to_string()) })
+}
+
+fn valid_xml_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == ':')
+        && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | '-' | '.'))
+}
+
+fn valid_xml_attributes(mut tail: &str) -> bool {
+    let mut names = std::collections::HashSet::new();
+    while !tail.trim_start().is_empty() {
+        let trimmed = tail.trim_start();
+        let consumed = tail.len() - trimmed.len();
+        tail = &tail[consumed..];
+        let name_end = tail.find(|c: char| c.is_whitespace() || c == '=').unwrap_or(tail.len());
+        if name_end == 0 || !valid_xml_name(&tail[..name_end]) { return false; }
+        let name = &tail[..name_end];
+        if !names.insert(name) { return false; }
+        tail = tail[name_end..].trim_start();
+        let Some(value) = tail.strip_prefix('=') else { return false; };
+        tail = value.trim_start();
+        let Some(quote) = tail.chars().next().filter(|c| matches!(c, '\'' | '"')) else { return false; };
+        tail = &tail[quote.len_utf8()..];
+        let Some(end) = tail.find(quote) else { return false; };
+        let value = &tail[..end];
+        if value.contains('<') || decode_xml_text(value).is_err() { return false; }
+        tail = &tail[end + quote.len_utf8()..];
+        if !tail.is_empty() && !tail.starts_with(char::is_whitespace) { return false; }
+    }
+    true
+}
+
+fn xml_tag_end(source: &str, mut i: usize) -> Option<usize> {
+    let mut quote = None;
+    while i < source.len() {
+        let byte = source.as_bytes()[i];
+        if let Some(q) = quote {
+            if byte == q { quote = None; }
+        } else {
+            match byte {
+                b'\'' | b'"' => quote = Some(byte),
+                b'>' => return Some(i),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn xml_attribute(tag_tail: &str, wanted: &str) -> Option<String> {
+    let bytes = tag_tail.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' { i += 1; }
+        if start == i { break; }
+        let name = &tag_tail[start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+        if i == bytes.len() || bytes[i] != b'=' { return None; }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+        if i == bytes.len() || !matches!(bytes[i], b'\'' | b'"') { return None; }
+        let quote = bytes[i]; i += 1; let start = i;
+        while i < bytes.len() && bytes[i] != quote { i += 1; }
+        if i == bytes.len() { return None; }
+        if name == wanted { return Some(tag_tail[start..i].to_string()); }
+        i += 1;
+    }
+    None
+}
+
+fn decode_xml_text(text: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos + 1..];
+        let end = tail.find(';').ok_or("unterminated XML entity")?;
+        let entity = &tail[..end];
+        let ch = match entity {
+            "amp" => '&', "lt" => '<', "gt" => '>', "quot" => '"', "apos" => '\'',
+            _ if entity.starts_with("#x") => char::from_u32(u32::from_str_radix(&entity[2..], 16).map_err(|_| "invalid XML character reference")?).ok_or("invalid XML character reference")?,
+            _ if entity.starts_with('#') => char::from_u32(entity[1..].parse().map_err(|_| "invalid XML character reference")?).ok_or("invalid XML character reference")?,
+            _ => return Err("unknown XML entity".into()),
+        };
+        out.push(ch); rest = &tail[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 /// Verify a downloaded HTML article page: it must contain an actual
@@ -547,6 +703,10 @@ mod tests {
     }
 
     fn build_test_pdf(text: &str, doi: &str) -> Vec<u8> {
+        build_test_pdf_with_second(text, doi, &"Methods and results ".repeat(12))
+    }
+
+    fn build_test_pdf_with_second(text: &str, doi: &str, second: &str) -> Vec<u8> {
         use lopdf::{Dictionary, Document, Object};
         let mut doc = Document::new();
         let font: lopdf::ObjectId = doc.add_object(Object::Dictionary(
@@ -586,18 +746,28 @@ mod tests {
         } else {
             format!(" {doi}")
         };
-        doc.add_page_contents(
-            page,
-            format!("BT /F1 12 Tf 72 720 Td ({t}{d}) Tj ET").into_bytes(),
-        )
-        .expect("add page content");
+        if !text.is_empty() {
+            doc.add_page_contents(page, format!("BT /F1 12 Tf 72 720 Td ({t}{d}) Tj ET").into_bytes())
+                .expect("add page content");
+        }
+        let page2 = doc.add_object(doc.get_object(page).expect("page").clone());
+        let second = second.replace('(', "[").replace(')', "]");
+        if !second.is_empty() {
+            doc.add_page_contents(page2, format!("BT /F1 12 Tf 72 720 Td ({second}) Tj ET").into_bytes())
+                .expect("add second page content");
+        }
+        let page3 = doc.add_object(doc.get_object(page).expect("page").clone());
+        if !second.is_empty() {
+            doc.add_page_contents(page3, format!("BT /F1 12 Tf 72 720 Td ({second}) Tj ET").into_bytes())
+                .expect("add third page content");
+        }
         let pages: lopdf::ObjectId = doc.add_object(Object::Dictionary(
             [
                 (b"Type".to_vec(), Object::Name(b"Pages".to_vec())),
-                (b"Count".to_vec(), 1.into()),
+                (b"Count".to_vec(), 3.into()),
                 (
                     b"Kids".to_vec(),
-                    Object::Array(vec![Object::Reference(page)]),
+                    Object::Array(vec![Object::Reference(page), Object::Reference(page2), Object::Reference(page3)]),
                 ),
             ]
             .into_iter()
@@ -623,8 +793,27 @@ mod tests {
         let f = temp_pdf(&bytes);
         let v = verify_pdf(f.path(), &ref_all("A Study of Sleep"));
         assert!(v.ok, "expected pass, got: {} (text probe)", v.reason);
-        assert_eq!(v.pages, 1);
+        assert_eq!(v.pages, 3);
         assert!(v.has_text);
+    }
+
+    #[test]
+    fn preview_and_identity_regressions() {
+        let preview = build_test_pdf_with_second("A study of sleep", "10.1000/xyz", "tiny");
+        let v = verify_pdf_bytes(&preview, &ref_all("A Study of Sleep"));
+        assert!(!v.ok && v.reason.contains("preview"));
+
+        let wrong_title = build_test_pdf("Unrelated tea article", "10.1000/xyz");
+        assert!(!verify_pdf_bytes(&wrong_title, &ref_all("A Study of Sleep")).ok);
+
+        let no_identity = PaperRef { title: None, ..Default::default() };
+        let valid_body = build_test_pdf("Some article", "");
+        assert!(!verify_pdf_bytes(&valid_body, &no_identity).ok);
+
+        let scan = build_test_pdf_with_second("", "", "");
+        let rejected = verify_pdf_bytes(&scan, &ref_all("A study of sleep"));
+        assert_eq!(rejected.pages, 3);
+        assert!(!rejected.ok && rejected.reason.contains("OCR needed"));
     }
 
     #[test]
@@ -646,20 +835,23 @@ mod tests {
 
     #[test]
     fn jats_xml_checks() {
-        let good =
-            "<article xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><body><p>x</p></body></article>";
-        let f = temp_pdf(good.as_bytes());
-        let no_title = PaperRef::default();
-        let v = verify_jats_xml(f.path(), &no_title);
+        let body = "Substantive article text on methods and results. ".repeat(5);
+        let good = format!(
+            "<article><front><article-meta><article-id pub-id-type=\"doi\">10.1000/xyz</article-id><title-group><article-title>A study of sleep</article-title></title-group></article-meta></front><body><p>{body}</p></body></article>"
+        );
+        let expected = ref_all("A study of sleep");
+        let v = verify_jats_xml_bytes(good.as_bytes(), &expected);
         assert!(v.ok, "got: {}", v.reason);
 
-        let html = b"<!DOCTYPE html><html><body>hi</body></html>";
-        let f2 = temp_pdf(html);
-        assert!(!verify_jats_xml(f2.path(), &PaperRef::default()).ok);
+        let truncated = format!("<article><body>{body}");
+        assert!(!verify_jats_xml_bytes(truncated.as_bytes(), &expected).ok);
+        let empty = "<article><front><article-meta><article-id pub-id-type=\"doi\">10.1000/xyz</article-id><title-group><article-title>A study of sleep</article-title></title-group></article-meta></front><body></body></article>";
+        assert!(!verify_jats_xml_bytes(empty.as_bytes(), &expected).ok);
+        let refs_only = format!("<article><front><article-meta><title-group><article-title>A study of sleep</article-title></title-group></article-meta></front><body><p>{body}</p></body><back><ref-list><pub-id pub-id-type=\"doi\">10.1000/xyz</pub-id></ref-list></back></article>");
+        assert!(!verify_jats_xml_bytes(refs_only.as_bytes(), &expected).ok);
 
-        let f3 = temp_pdf(b"<article><body><p>main text</p></body></article>");
-        let vb = verify_jats_xml(f3.path(), &no_title);
-        assert!(vb.ok && vb.pages == 0 && vb.has_text);
+        let html = b"<!DOCTYPE html><html><body>hi</body></html>";
+        assert!(!verify_jats_xml_bytes(html, &PaperRef::default()).ok);
     }
 
     #[test]
