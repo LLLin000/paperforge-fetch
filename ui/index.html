@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light" />
+  <title>Paperforge Fetch · Floating HUD</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body class="mode-hud">
+  <div id="hud-root" class="hud-shell" data-compact="false">
+    <!-- Top Slim Command Bar -->
+    <header class="hud-topbar" role="banner">
+      <div class="brand-cluster">
+        <span id="conn-dot" class="status-dot status-dot--connecting" title="Connecting to daemon event stream"></span>
+        <span class="brand-name">Paperforge</span>
+        <span id="header-summary" class="header-pill">Connecting…</span>
+      </div>
+
+      <div class="topbar-controls">
+        <nav class="tab-strip" role="tablist" aria-label="HUD Views">
+          <button type="button" class="tab-btn is-active" role="tab" id="tab-live" aria-selected="true" aria-controls="panel-live" data-tab="live">Live</button>
+          <button type="button" class="tab-btn" role="tab" id="tab-search" aria-selected="false" aria-controls="panel-search" data-tab="search">Search</button>
+          <button type="button" class="tab-btn" role="tab" id="tab-vault" aria-selected="false" aria-controls="panel-vault" data-tab="vault">
+            Vault<span id="vault-dot" class="mini-indicator" hidden></span>
+          </button>
+          <button type="button" class="tab-btn" role="tab" id="tab-telemetry" aria-selected="false" aria-controls="panel-telemetry" data-tab="telemetry">Telemetry</button>
+        </nav>
+
+        <button type="button" id="btn-compact-toggle" class="icon-btn" title="Toggle compact floating pill" aria-label="Toggle compact floating pill" aria-pressed="false">
+          <svg class="icon-svg" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M3 6.25L8 10.75L13 6.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Universal Smart Input + Drop Zone -->
+    <form id="fetch-form" class="fetch-bar" autocomplete="off">
+      <label class="sr-only" for="fetch-input">Search query, DOI, URL, PMID, BibTeX/RIS, or drop file</label>
+      <div class="fetch-input-wrap" id="drop-zone">
+        <svg class="input-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <circle cx="7.25" cy="7.25" r="4.5" stroke="currentColor" stroke-width="1.5"/>
+          <path d="M10.75 10.75L13.75 13.75" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+        </svg>
+        <input
+          id="fetch-input"
+          class="fetch-input"
+          type="text"
+          placeholder="Search topic, paste DOI/citations, or drop .bib/.ris/.csv/.xlsx…"
+          spellcheck="false"
+        />
+        <input id="file-picker" type="file" accept=".bib,.ris,.csv,.tsv,.xlsx,.txt,.md,.json,.jsonl" hidden />
+        <button type="button" id="btn-file-browse" class="btn-icon-inline" title="Import .bib, .ris, .csv, .xlsx, .txt" aria-label="Import file">
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M8 10.5V3.5M8 3.5L5.25 6.25M8 3.5L10.75 6.25" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M3 11.25V12.25C3 12.66 3.34 13 3.75 13H12.25C12.66 13 13 12.66 13 12.25V11.25" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          </svg>
+        </button>
+        <button type="submit" id="fetch-submit" class="btn-fetch">Go</button>
+      </div>
+      <div id="drop-overlay" class="drop-overlay" hidden>Drop .bib / .ris / .csv / .xlsx / .txt to parse &amp; classify</div>
+    </form>
+
+    <!-- Compact Health Ribbon -->
+    <div id="health-ribbon" class="health-ribbon" aria-label="Session & Browser Health">
+      <button type="button" class="ribbon-chip" data-jump-tab="vault" id="chip-campus" title="Campus direct network route">
+        <span class="chip-dot chip-dot--neutral"></span>
+        <span class="chip-label">Campus</span>
+        <span class="chip-value" id="val-campus">—</span>
+      </button>
+      <button type="button" class="ribbon-chip" data-jump-tab="vault" id="chip-webvpn" title="School WebVPN / CARSI / EZproxy session">
+        <span class="chip-dot chip-dot--neutral"></span>
+        <span class="chip-label">Gateway</span>
+        <span class="chip-value" id="val-webvpn">—</span>
+      </button>
+      <button type="button" class="ribbon-chip" data-jump-tab="telemetry" id="chip-browser" title="Managed browser lifecycle">
+        <span class="chip-dot chip-dot--neutral"></span>
+        <span class="chip-label">Browser</span>
+        <span class="chip-value" id="val-browser">0 open</span>
+      </button>
+      <button type="button" class="ribbon-chip" data-jump-tab="vault" id="chip-zotero" title="Zotero Local API bridge">
+        <span class="chip-dot chip-dot--neutral"></span>
+        <span class="chip-label">Zotero</span>
+        <span class="chip-value" id="val-zotero">Auto</span>
+      </button>
+    </div>
+
+    <!-- Priority Event Notices: Publisher-Grouped One-Shot Unlock & Honest Not-Entitled -->
+    <section id="priority-zone" class="priority-zone" aria-live="polite"></section>
+
+    <!-- Main Scrollable Viewport -->
+    <main class="hud-main">
+      <!-- PANEL 1: Live Batch Queue, FSM & Parallel Lanes -->
+      <section id="panel-live" class="hud-panel is-active" role="tabpanel" aria-labelledby="tab-live">
+        <!-- Parsed Import Preview / Channel Prediction Banner (appears after drop/paste) -->
+        <div id="parsed-preview" class="parsed-preview" hidden></div>
+
+        <!-- Active Batch Job Bar (FSM throughput, ETA, Pause/Resume/Retry/Cancel, Export) -->
+        <div id="batch-job-bar" class="batch-job-bar" hidden></div>
+
+        <div id="papers-list" class="papers-list"></div>
+        <div id="papers-empty" class="empty-state" hidden>
+          <svg class="empty-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M7 3.75H14.5L19.25 8.5V19.25C19.25 19.8 18.8 20.25 18.25 20.25H7C6.45 20.25 6 19.8 6 19.25V4.75C6 4.2 6.45 3.75 7 3.75Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+            <path d="M14 3.75V9H19.25" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+            <path d="M9.25 13H15.75M9.25 16.25H13.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+          <p class="empty-title">Ready for instant retrieval</p>
+          <p class="empty-desc">Search a topic, paste DOIs/references, or drop a .bib / .ris / .xlsx file. Parallel lanes race Local, OA, TDM, Campus Direct &amp; WebVPN silently.</p>
+        </div>
+      </section>
+
+      <!-- PANEL 2: Federated Academic Search -->
+      <section id="panel-search" class="hud-panel" role="tabpanel" aria-labelledby="tab-search" hidden>
+        <div class="search-controls">
+          <div class="search-query-row">
+            <input id="search-query-input" class="input-compact" type="text" placeholder="Search OpenAlex, Crossref, PubMed, PMC, arXiv, bioRxiv…" />
+            <button type="button" id="btn-run-search" class="btn-primary btn-xs">Search</button>
+          </div>
+          <div class="search-filter-row">
+            <input id="search-year-from" class="input-year" type="number" min="1900" max="2030" placeholder="From" aria-label="Year from" />
+            <select id="search-sort" class="select-mini" aria-label="Sort results">
+              <option value="relevance">Relevance</option>
+              <option value="citations">Most Cited</option>
+              <option value="year_desc">Newest</option>
+            </select>
+            <label class="check-pill">
+              <input type="checkbox" id="search-oa-only" />
+              <span>OA only</span>
+            </label>
+            <span id="search-meta" class="search-meta"></span>
+          </div>
+        </div>
+
+        <div id="search-action-bar" class="search-action-bar" hidden>
+          <label class="select-all-wrap">
+            <input type="checkbox" id="search-select-all" />
+            <span id="search-selected-label">0 selected</span>
+          </label>
+          <div class="search-action-btns">
+            <button type="button" id="btn-download-selected" class="btn-primary btn-xs">Download Selected</button>
+            <button type="button" id="btn-export-search-bib" class="btn-ghost btn-xs">BibTeX</button>
+            <button type="button" id="btn-export-search-ris" class="btn-ghost btn-xs">RIS</button>
+          </div>
+        </div>
+
+        <div id="search-results-list" class="hairline-list"></div>
+        <div id="search-empty" class="empty-state">
+          <svg class="empty-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="10.5" cy="10.5" r="6.25" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M15.25 15.25L20 20" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+          <p class="empty-title">Federated literature search</p>
+          <p class="empty-desc">Queries OpenAlex, Crossref, PubMed, Europe PMC, arXiv &amp; bioRxiv in parallel and predicts access before downloading.</p>
+        </div>
+      </section>
+
+      <!-- PANEL 3: Personal Auth, Institutional Gateways & Session Vault -->
+      <section id="panel-vault" class="hud-panel" role="tabpanel" aria-labelledby="tab-vault" hidden>
+        <div class="section-block">
+          <div class="section-head">
+            <h2 class="section-title">1-Time Setup Checklist</h2>
+            <span class="section-meta" id="onboarding-progress">0/3 ready</span>
+          </div>
+          <div id="onboarding-list" class="onboarding-strip"></div>
+        </div>
+
+        <div class="section-block">
+          <div class="section-head">
+            <h2 class="section-title">Institutional Gateways</h2>
+            <button type="button" id="btn-reload-auth" class="btn-ghost btn-xs">
+              <svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M13 8A5 5 0 1 1 11.4 4.35" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+                <path d="M11.75 2.25V4.75H9.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              Reload Auth
+            </button>
+          </div>
+
+          <div class="vault-grid">
+            <div class="vault-row">
+              <div class="vault-row-main">
+                <span class="vault-row-title">Campus Network (Direct IP)</span>
+                <span class="vault-row-sub" id="vault-campus-desc">Checking institutional direct route…</span>
+              </div>
+              <span class="status-badge status-badge--neutral" id="vault-campus-badge">Idle</span>
+            </div>
+
+            <div class="vault-row vault-row--stack">
+              <div class="vault-row-top">
+                <div class="vault-row-main">
+                  <span class="vault-row-title">School Gateway / SSO</span>
+                  <span class="vault-row-sub" id="vault-webvpn-desc">No active ticket loaded</span>
+                </div>
+                <span class="status-badge status-badge--neutral" id="vault-webvpn-badge">Unchecked</span>
+              </div>
+
+              <div class="webvpn-controls">
+                <label class="sr-only" for="school-select">School gateway protocol</label>
+                <select id="school-select" class="select-compact" aria-label="School gateway protocol">
+                  <option value="zju_wrd">ZJU WebVPN (Sangfor WRD)</option>
+                  <option value="wrd">Generic Sangfor WRD</option>
+                  <option value="carsi">CARSI / Shibboleth WAYFless</option>
+                  <option value="openathens">OpenAthens SSO</option>
+                  <option value="ezproxy">EZproxy Gateway</option>
+                  <option value="custom">Custom URL Template</option>
+                </select>
+                <button type="button" id="btn-webvpn-login" class="btn-primary btn-xs">
+                  One-Click Login
+                </button>
+              </div>
+            </div>
+
+            <div class="vault-row">
+              <div class="vault-row-main">
+                <span class="vault-row-title">Zotero 10+ Local Bridge</span>
+                <span class="vault-row-sub" id="vault-zotero-desc">Authoritative citation &amp; PDF store</span>
+              </div>
+              <span class="status-badge status-badge--neutral" id="vault-zotero-badge">Auto</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="section-block">
+          <div class="section-head">
+            <h2 class="section-title">Saved Publisher &amp; SSO Sessions</h2>
+            <span class="section-meta" id="vault-session-count">0 active</span>
+          </div>
+          <div id="publisher-sessions-list" class="hairline-list"></div>
+        </div>
+
+        <div id="cooldowns-block" class="section-block" hidden>
+          <div class="section-head">
+            <h2 class="section-title">Host Cooldowns</h2>
+            <span class="section-meta" id="cooldown-count">0</span>
+          </div>
+          <div id="cooldowns-list" class="hairline-list"></div>
+        </div>
+
+        <p class="privacy-note">
+          <svg class="privacy-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M8 2L13 4.2V7.8C13 10.95 10.85 13.45 8 14.25C5.15 13.45 3 10.95 3 7.8V4.2L8 2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+            <path d="M6 8.1L7.35 9.45L10.25 6.55" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          Only local gateway cookies &amp; persistent browser profiles are kept. Passwords are never saved or displayed.
+        </p>
+      </section>
+
+      <!-- PANEL 4: Per-Task Telemetry & Live SSE Stream -->
+      <section id="panel-telemetry" class="hud-panel" role="tabpanel" aria-labelledby="tab-telemetry" hidden>
+        <div class="metrics-strip" aria-label="Session Telemetry Summary">
+          <div class="metric-cell">
+            <span class="metric-label">Browsers</span>
+            <span class="metric-val metric-val--jade" id="stat-browsers">0</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">Manual</span>
+            <span class="metric-val" id="stat-manual">0</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">Cold / Warm</span>
+            <span class="metric-val" id="stat-cache-split">0 / 0</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">Unexpected</span>
+            <span class="metric-val" id="stat-unexpected">0</span>
+          </div>
+        </div>
+
+        <div class="section-block">
+          <div class="section-head">
+            <h2 class="section-title">Per-Task Telemetry</h2>
+            <span class="section-meta" id="telemetry-count">0 tasks</span>
+          </div>
+          <div id="telemetry-list" class="hairline-list"></div>
+        </div>
+
+        <details class="sse-drawer" id="sse-drawer">
+          <summary class="sse-summary">
+            <span>Live SSE Stream</span>
+            <span class="mono-dim" id="sse-seq">seq #0</span>
+          </summary>
+          <div id="sse-log" class="sse-log"></div>
+        </details>
+      </section>
+    </main>
+
+    <!-- Bottom Action / Status Footer -->
+    <footer class="hud-footer" id="hud-footer">
+      <span class="footer-left" id="footer-daemon">127.0.0.1 · EventSource</span>
+      <span class="footer-right" id="footer-hint">Zero-poll push</span>
+    </footer>
+  </div>
+
+  <!-- Transient Micro-Toast -->
+  <div id="micro-toast" class="micro-toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

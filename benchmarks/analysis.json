@@ -1,0 +1,40 @@
+{
+  "total": 100,
+  "status": {
+    "VERIFY_REJECTED": 7,
+    "NO_OA_VERSION": 40,
+    "FETCHED_OA": 7,
+    "BLOCKED_BY_HOST": 6,
+    "TIMEOUT": 40
+  },
+  "categories": {
+    "cached_oa": {
+      "VERIFY_REJECTED": 3,
+      "NO_OA_VERSION": 20,
+      "FETCHED_OA": 7
+    },
+    "oa_repository": {
+      "VERIFY_REJECTED": 4,
+      "NO_OA_VERSION": 11,
+      "BLOCKED_BY_HOST": 6,
+      "TIMEOUT": 9
+    },
+    "closed": {
+      "TIMEOUT": 31,
+      "NO_OA_VERSION": 9
+    }
+  },
+  "artifact_count": 7,
+  "sources": {
+    "none": 93,
+    "unpaywall": 7
+  },
+  "attempts": {
+    "unpaywall:rejected": 8,
+    "europepmc:network_error": 27,
+    "unpaywall:success": 7,
+    "unpaywall:http_error": 1,
+    "europepmc:timeout": 47,
+    "unpaywall:blocked": 6
+  }
+}

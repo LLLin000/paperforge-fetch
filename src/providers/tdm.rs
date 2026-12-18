@@ -1,0 +1,259 @@
+//! Publisher TDM candidate builders: Elsevier, Wiley, Springer Nature.
+//!
+//! `resolve` performs **no** network I/O: it only builds candidate URLs,
+//! each gated on its credential being configured. The router/main fetches
+//! the candidate and injects authentication — secrets never appear in the
+//! candidate URL:
+//!
+//! - Elsevier — docs: https://dev.elsevier.com/tecdoc_text_mining.html
+//!   `GET {elsevier_base}/{doi}` with `X-ELS-APIKey` (from
+//!   `Config::elsevier_api_key`), optional `X-ELS-Insttoken`
+//!   (`Config::elsevier_insttoken`), and `Accept: application/pdf`.
+//! - Wiley — official TDM API (`api.wiley.com/onlinelibrary/tdm/v1/articles/`):
+//!   header `Wiley-TDM-Client-Token` (from `Config::wiley_tdm_token`) and
+//!   `Accept: application/pdf`. The DOI path segment is percent-encoded
+//!   (`/` -> `%2F`).
+//! - Springer Nature — official Full Text (TDM) API per dev.springernature.com
+//!   (`/xmldata/jats`): the `api_key` query parameter (`KEY/METRIC` form,
+//!   from `Config::springer_api_key`) is appended by the router/main; the
+//!   endpoint returns JATS XML (the only documented full-text TDM route —
+//!   no PDF endpoint is published, hence `Format::JatsXml` below).
+
+use crate::domain::{Candidate, Format, ProviderContext, ProviderId, RouteCost, Version};
+use crate::error::Result;
+
+/// Conservative Wiley DOI prefix map (registered Wiley prefixes). Only these
+/// are routed to the Wiley TDM API; other publishers' DOIs would just 404 and
+/// waste a licensed token call.
+const WILEY_PREFIXES: &[&str] = &["10.1002/", "10.1111/"];
+
+fn is_wiley_doi(doi: &str) -> bool {
+    let lower = doi.to_ascii_lowercase();
+    WILEY_PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+/// Elsevier candidate. No DOI prefix gate: the Article Retrieval API is safe
+/// to query with any DOI (404 when not entitled to that article), and its
+/// prefix list (10.1016, 10.1017, 10.1006, ...) is too long to maintain
+/// conservatively here. Gating is by credential instead.
+fn elsevier_candidate(doi: &str, base: &str) -> Candidate {
+    // DOI path segment is URL-safe as-is (alphanumeric, `/`, `.`, `-`);
+    // the API expects the raw DOI, not percent-encoded.
+    Candidate {
+        provider: ProviderId::Elsevier,
+        url: format!("{}/{}", base.trim_end_matches('/'), doi),
+        version: Some(Version::Published),
+        format: Format::Pdf,
+        priority: 50,
+        route_cost: RouteCost::RequiresAuth,
+    }
+}
+
+fn wiley_candidate(doi: &str, base: &str) -> Candidate {
+    // Percent-encode the DOI for the path segment (slash -> %2F).
+    // form_urlencoded is correct for DOI characters; DOIs carry no space,
+    // so its `+`-for-space rule cannot misfire.
+    let encoded: String = url::form_urlencoded::byte_serialize(doi.as_bytes()).collect();
+    Candidate {
+        provider: ProviderId::Wiley,
+        url: format!("{}/{}", base.trim_end_matches('/'), encoded),
+        version: Some(Version::Published),
+        format: Format::Pdf,
+        priority: 55,
+        route_cost: RouteCost::RequiresAuth,
+    }
+}
+
+/// Springer Nature candidate. Official Full Text API endpoint
+/// (`/xmldata/jats`, documented at dev.springernature.com). Router/main must
+/// append `&api_key={springer_api_key}` — the configured key, in
+/// `KEY/METRIC` form; it is deliberately kept out of this URL.
+fn springer_candidate(doi: &str, base: &str) -> Candidate {
+    Candidate {
+        provider: ProviderId::Springer,
+        url: format!("{}/xmldata/jats?q=doi:{}", base.trim_end_matches('/'), doi),
+        version: Some(Version::Published),
+        format: Format::JatsXml,
+        priority: 60,
+        route_cost: RouteCost::RequiresAuth,
+    }
+}
+
+/// Pure candidate construction, split out so tests need no async runtime.
+fn build_candidates(
+    paper: &crate::domain::PaperRef,
+    cfg: &crate::config::Config,
+) -> Vec<Candidate> {
+    let Some(doi) = &paper.doi else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if cfg.elsevier_api_key.is_some() {
+        out.push(elsevier_candidate(doi, &cfg.elsevier_base));
+    }
+    if cfg.wiley_tdm_token.is_some() && is_wiley_doi(doi) {
+        out.push(wiley_candidate(doi, &cfg.wiley_base));
+    }
+    if cfg.springer_api_key.is_some() {
+        out.push(springer_candidate(doi, &cfg.springer_base));
+    }
+    out
+}
+
+/// Build publisher TDM candidates for a paper. No I/O: the returned URLs are
+/// fetched later by the router, which injects the auth header/query from
+/// `Config` (see module docs). Requires `paper.doi`.
+pub async fn resolve(
+    paper: &crate::domain::PaperRef,
+    ctx: &ProviderContext,
+) -> Result<Vec<Candidate>> {
+    Ok(build_candidates(paper, &ctx.config))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::PaperRef;
+
+    fn paper(doi: &str) -> PaperRef {
+        PaperRef {
+            doi: Some(doi.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn default_cfg() -> crate::config::Config {
+        crate::config::Config::default()
+    }
+
+    #[test]
+    fn no_credentials_no_candidates() {
+        assert!(build_candidates(&paper("10.1002/net.22207"), &default_cfg()).is_empty());
+    }
+
+    #[test]
+    fn elsevier_candidate_fields_and_secret_free_url() {
+        let mut cfg = default_cfg();
+        cfg.elsevier_api_key = Some("ELSEVIER_SECRET_KEY".to_string());
+        cfg.elsevier_insttoken = Some("INST_TOKEN".to_string());
+        let c = build_candidates(&paper("10.1016/j.cell.2020.01.022"), &cfg);
+        assert_eq!(c.len(), 1);
+        let c = &c[0];
+        assert_eq!(c.provider, ProviderId::Elsevier);
+        assert_eq!(
+            c.url,
+            "https://api.elsevier.com/content/article/doi/10.1016/j.cell.2020.01.022"
+        );
+        assert_eq!(c.format, Format::Pdf);
+        assert_eq!(c.priority, 50);
+        assert_eq!(c.route_cost, RouteCost::RequiresAuth);
+        assert_eq!(c.version, Some(Version::Published));
+        assert!(!c.url.contains("ELSEVIER_SECRET_KEY"));
+        assert!(!c.url.contains("INST_TOKEN"));
+    }
+
+    #[test]
+    fn elsevier_routes_any_doi_when_key_configured() {
+        // No prefix gate: a non-Elsevier DOI still yields an Elsevier
+        // candidate (the API 404s rather than errors).
+        let mut cfg = default_cfg();
+        cfg.elsevier_api_key = Some("k".to_string());
+        let c = build_candidates(&paper("10.1002/net.22207"), &cfg);
+        assert!(c.iter().any(|c| c.provider == ProviderId::Elsevier));
+    }
+
+    #[test]
+    fn wiley_candidate_fields_encoding_and_secret_free_url() {
+        let mut cfg = default_cfg();
+        cfg.wiley_tdm_token = Some("WILEY_SECRET_TOKEN".to_string());
+        let c = build_candidates(&paper("10.1002/net.22207"), &cfg);
+        assert_eq!(c.len(), 1);
+        let c = &c[0];
+        assert_eq!(c.provider, ProviderId::Wiley);
+        assert_eq!(
+            c.url,
+            "https://api.wiley.com/onlinelibrary/tdm/v1/articles/10.1002%2Fnet.22207"
+        );
+        assert_eq!(c.format, Format::Pdf);
+        assert_eq!(c.priority, 55);
+        assert_eq!(c.route_cost, RouteCost::RequiresAuth);
+        assert!(!c.url.contains("WILEY_SECRET_TOKEN"));
+    }
+
+    #[test]
+    fn wiley_prefix_gate_rejects_other_publishers() {
+        let mut cfg = default_cfg();
+        cfg.wiley_tdm_token = Some("t".to_string());
+        assert!(build_candidates(&paper("10.1016/j.cell.2020.01.022"), &cfg).is_empty());
+        assert!(
+            build_candidates(&paper("10.1111/j.1467-9508.2009.00593.x"), &cfg)
+                .iter()
+                .any(|c| c.provider == ProviderId::Wiley)
+        );
+    }
+
+    #[test]
+    fn springer_candidate_fields_and_secret_free_url() {
+        let mut cfg = default_cfg();
+        cfg.springer_api_key = Some("SPRINGER_KEY/METRIC".to_string());
+        let c = build_candidates(&paper("10.1007/s10068-006-0556-7"), &cfg);
+        assert_eq!(c.len(), 1);
+        let c = &c[0];
+        assert_eq!(c.provider, ProviderId::Springer);
+        assert_eq!(
+            c.url,
+            "https://api.springernature.com/xmldata/jats?q=doi:10.1007/s10068-006-0556-7"
+        );
+        assert_eq!(c.format, Format::JatsXml);
+        assert_eq!(c.priority, 60);
+        assert_eq!(c.route_cost, RouteCost::RequiresAuth);
+        assert!(!c.url.contains("SPRINGER_KEY"));
+        assert!(!c.url.contains("METRIC"));
+    }
+
+    #[test]
+    fn all_credentials_three_candidates_ordered() {
+        let mut cfg = default_cfg();
+        cfg.elsevier_api_key = Some("a".to_string());
+        cfg.wiley_tdm_token = Some("b".to_string());
+        cfg.springer_api_key = Some("c".to_string());
+        let c = build_candidates(&paper("10.1002/net.22207"), &cfg);
+        assert_eq!(c.len(), 3);
+        assert_eq!(
+            c.iter().map(|c| c.provider).collect::<Vec<_>>(),
+            [
+                ProviderId::Elsevier,
+                ProviderId::Wiley,
+                ProviderId::Springer
+            ]
+        );
+    }
+
+    #[test]
+    fn no_doi_no_candidates() {
+        let mut cfg = default_cfg();
+        cfg.elsevier_api_key = Some("k".to_string());
+        assert!(build_candidates(&PaperRef::default(), &cfg).is_empty());
+    }
+
+    #[test]
+    fn custom_base_urls_honored() {
+        let mut cfg = default_cfg();
+        cfg.elsevier_base = "https://proxy.example/elsevier/".to_string();
+        cfg.wiley_base = "https://proxy.example/wiley/articles".to_string();
+        cfg.springer_base = "https://proxy.example/springer".to_string();
+        cfg.elsevier_api_key = Some("a".to_string());
+        cfg.wiley_tdm_token = Some("b".to_string());
+        cfg.springer_api_key = Some("c".to_string());
+        let c = build_candidates(&paper("10.1002/net.22207"), &cfg);
+        assert_eq!(c[0].url, "https://proxy.example/elsevier/10.1002/net.22207");
+        assert_eq!(
+            c[1].url,
+            "https://proxy.example/wiley/articles/10.1002%2Fnet.22207"
+        );
+        assert_eq!(
+            c[2].url,
+            "https://proxy.example/springer/xmldata/jats?q=doi:10.1002/net.22207"
+        );
+    }
+}

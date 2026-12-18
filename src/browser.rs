@@ -1,0 +1,1392 @@
+//! Real-Chromium browser resolution & one-shot manual unlock lane.
+//!
+//! Uses Chrome DevTools Protocol (`chromiumoxide`) event streams
+//! (`EventLoadEventFired`, `EventFrameNavigated`, `EventNavigatedWithinDocument`,
+//! `EventLifecycleEvent`, `EventResponseReceived`) — NO polling loops and NO
+//! hardcoded multi-second sleeps.
+//!
+//! Strict compliance:
+//! - Detects login, SSO, MFA, legal challenges, and genuine `NotEntitled` paywalls
+//!   instead of bypassing them. Never solves CAPTCHAs or WAFs.
+//! - On Windows/Unix, `close_browser` performs graceful close -> wait -> OS
+//!   process-tree kill so ZERO orphan Chrome/Chromium child processes survive.
+
+use crate::domain::Format;
+use crate::error::{FetchError, Result};
+use crate::session_vault::SavedCookie;
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+#[cfg(feature = "browser")]
+use chromiumoxide::{Browser, BrowserConfig, Handler};
+#[cfg(feature = "browser")]
+use futures_util::StreamExt;
+#[cfg(feature = "browser")]
+use std::path::Path;
+#[cfg(feature = "browser")]
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserStatus {
+    CandidateFound,
+    NeedsLogin,
+    Challenge,
+    NotEntitled,
+    Unsupported,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserResolution {
+    pub status: BrowserStatus,
+    pub final_url: Option<String>,
+    pub pdf_url: Option<String>,
+    pub title: Option<String>,
+    pub message: Option<String>,
+    #[serde(default)]
+    pub html_available: bool,
+}
+
+/// Fulltext payload retrieved inside an authenticated browser session, along
+/// with sanitized session cookies to persist into the personal SessionVault.
+#[derive(Debug, Clone)]
+pub struct BrowserDocument {
+    pub bytes: Vec<u8>,
+    pub format: Format,
+    pub final_url: String,
+    pub pdf_url: Option<String>,
+    pub title: Option<String>,
+    pub cookies: Vec<SavedCookie>,
+}
+
+/// Category of legitimate one-shot user intervention.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ManualUnlockKind {
+    PublisherSso,
+    Challenge,
+    WebVpnLogin,
+}
+
+impl ManualUnlockKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PublisherSso => "publisher_sso",
+            Self::Challenge => "challenge",
+            Self::WebVpnLogin => "webvpn_login",
+        }
+    }
+}
+
+/// Low-level result of running an interactive manual-unlock session in a browser.
+#[derive(Debug, Clone)]
+pub enum InteractiveUnlockResult {
+    Fetched(BrowserDocument),
+    NotEntitled(String),
+    TimedOut(String),
+    Cancelled(String),
+    Failed(String),
+}
+
+/// Kill an OS process and its entire descendant tree so no orphaned Chrome
+/// renderer/GPU/utility/crashpad processes survive.
+pub async fn kill_process_tree(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(4),
+            tokio::task::spawn_blocking(move || {
+                let mut cmd = std::process::Command::new("taskkill");
+                cmd.args(["/F", "/T", "/PID", &pid.to_string()])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW);
+                let _ = cmd.status();
+            }),
+        )
+        .await;
+    }
+    #[cfg(unix)]
+    {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(4),
+            tokio::task::spawn_blocking(move || {
+                let pid_str = pid.to_string();
+                let _ = std::process::Command::new("pkill")
+                    .args(["-TERM", "-P", &pid_str])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                let _ = std::process::Command::new("kill")
+                    .args(["-TERM", &pid_str])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                std::thread::sleep(Duration::from_millis(150));
+                let _ = std::process::Command::new("pkill")
+                    .args(["-KILL", "-P", &pid_str])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &pid_str])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }),
+        )
+        .await;
+    }
+}
+
+/// Check whether an OS PID is still alive (useful in lifecycle verification tests).
+pub async fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || {
+                let mut cmd = std::process::Command::new("tasklist");
+                cmd.args(["/FI", &format!("PID eq {pid}"), "/NH"])
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW);
+                match cmd.output() {
+                    Ok(out) => {
+                        let text = String::from_utf8_lossy(&out.stdout);
+                        text.contains(&pid.to_string())
+                    }
+                    Err(_) => false,
+                }
+            }),
+        )
+        .await;
+        matches!(res, Ok(Ok(true)))
+    }
+    #[cfg(unix)]
+    {
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || {
+                std::process::Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            }),
+        )
+        .await;
+        matches!(res, Ok(Ok(true)))
+    }
+}
+
+/// Close a spawned browser gracefully, wait for exit, force kill if needed,
+/// and reap the full OS process tree so zero orphaned Chrome processes remain.
+#[cfg(feature = "browser")]
+pub async fn close_browser(browser: &mut Browser) {
+    let pid = browser.get_mut_child().and_then(|c| c.inner.id());
+    let _ = tokio::time::timeout(Duration::from_secs(2), browser.close()).await;
+    let waited = tokio::time::timeout(Duration::from_secs(2), browser.wait()).await;
+    let exited = matches!(waited, Ok(Ok(Some(_))))
+        || browser.try_wait().ok().flatten().is_some();
+    if !exited {
+        let _ = tokio::time::timeout(Duration::from_secs(2), browser.kill()).await;
+    }
+    if let Some(pid) = pid {
+        kill_process_tree(pid).await;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(1), browser.wait()).await;
+}
+
+/// Launch one persistent Chromium process. The caller owns the returned
+/// `Browser`/`Handler` and keeps a single CDP pump alive for many pages.
+#[cfg(feature = "browser")]
+pub async fn launch_browser_session(
+    profile_dir: &Path,
+    executable: Option<&Path>,
+    headless: bool,
+    timeout: Duration,
+) -> Result<(Browser, Handler)> {
+    std::fs::create_dir_all(profile_dir)
+        .map_err(|e| FetchError::Provider(format!("browser: create profile dir: {e}")))?;
+    let timeout = timeout.max(Duration::from_secs(30));
+    let mut builder = BrowserConfig::builder()
+        .user_data_dir(profile_dir)
+        .launch_timeout(timeout.max(Duration::from_secs(20)))
+        .request_timeout(timeout);
+    if headless {
+        builder = builder.new_headless_mode();
+    } else {
+        builder = builder.with_head();
+    }
+    if let Some(ex) = executable {
+        builder = builder.chrome_executable(ex);
+    }
+    builder = builder.no_sandbox();
+    let config = builder
+        .build()
+        .map_err(|e| FetchError::Provider(format!("browser: config: {e}")))?;
+    Browser::launch(config)
+        .await
+        .map_err(|e| FetchError::Provider(format!("browser: launch chrome: {e}")))
+}
+
+/// Resolve a DOI in an already-running persistent browser using event-driven
+/// CDP navigation/lifecycle listeners. Never solves CAPTCHAs or bypasses WAFs.
+#[cfg(feature = "browser")]
+pub async fn resolve_with_browser(
+    browser: &Browser,
+    doi: &str,
+    timeout: Duration,
+) -> Result<BrowserResolution> {
+    validate_doi(doi)?;
+    let url = format!("https://doi.org/{}", doi.trim());
+    Ok(run_resolve(browser, &url, timeout.max(Duration::from_secs(30))).await)
+}
+
+/// Launch real Chrome/Chromium with a persistent profile, resolve `doi`, and
+/// cleanly close the full process tree before returning.
+#[cfg(feature = "browser")]
+pub async fn resolve_pdf_url(
+    doi: &str,
+    profile_dir: &Path,
+    executable: Option<&Path>,
+    headless: bool,
+    timeout: Duration,
+) -> Result<BrowserResolution> {
+    let doi = doi.trim();
+    validate_doi(doi)?;
+    let timeout = timeout.max(Duration::from_secs(30));
+    let url = format!("https://doi.org/{doi}");
+    let (mut browser, handler) =
+        launch_browser_session(profile_dir, executable, headless, timeout).await?;
+    let handle = handler_task(handler);
+    let res = run_resolve(&browser, &url, timeout).await;
+    close_browser(&mut browser).await;
+    handle.abort();
+    Ok(res)
+}
+
+/// Navigate a real browser session to `url` (event-driven, zero hardcoded
+/// sleeps), fetch the PDF inside that browser context, and clean up the process
+/// tree before returning.
+#[cfg(feature = "browser")]
+pub async fn fetch_pdf_bytes(
+    url: &str,
+    profile_dir: &Path,
+    executable: Option<&Path>,
+    headless: bool,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    crate::providers::parse_url(url)
+        .ok_or_else(|| FetchError::InvalidInput(format!("invalid browser URL: {url}")))?;
+    let timeout = timeout.max(Duration::from_secs(30));
+    let (mut browser, handler) =
+        launch_browser_session(profile_dir, executable, headless, timeout).await?;
+    let handle = handler_task(handler);
+    let doc = fetch_document_with_session(&browser, url, timeout).await;
+    close_browser(&mut browser).await;
+    handle.abort();
+    let doc = doc?;
+    if doc.format != Format::Pdf || !crate::domain::looks_like_pdf(&doc.bytes) {
+        return Err(FetchError::Provider(format!(
+            "browser fetched non-PDF ({:?}, {} bytes) from {}",
+            doc.format,
+            doc.bytes.len(),
+            doc.final_url
+        )));
+    }
+    Ok(doc.bytes)
+}
+
+/// Fetch raw PDF bytes inside an already-running browser session (backwards
+/// compatible wrapper over `fetch_document_with_session`).
+#[cfg(feature = "browser")]
+pub async fn fetch_pdf_with_session(
+    browser: &Browser,
+    url: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let doc = fetch_document_with_session(browser, url, timeout).await?;
+    if doc.format != Format::Pdf || !crate::domain::looks_like_pdf(&doc.bytes) {
+        return Err(FetchError::Provider(format!(
+            "browser fetched non-PDF ({:?}, {} bytes) from {}",
+            doc.format,
+            doc.bytes.len(),
+            doc.final_url
+        )));
+    }
+    Ok(doc.bytes)
+}
+
+/// Render arbitrary verified HTML markup into a print-quality searchable PDF
+/// via headless Chromium CDP `Page.printToPDF`. Uses `page.set_content` so no
+/// external network requests are required.
+#[cfg(feature = "browser")]
+pub async fn print_html_to_pdf_with_browser(
+    browser: &Browser,
+    html: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    use chromiumoxide::cdp::browser_protocol::page::PrintToPdfParams;
+    if html.trim().is_empty() {
+        return Err(FetchError::InvalidInput("empty HTML for printToPDF".into()));
+    }
+    let timeout = timeout.max(Duration::from_secs(20));
+    tokio::time::timeout(timeout, async {
+        let page = browser
+            .new_page("about:blank")
+            .await
+            .map_err(|e| FetchError::Browser(format!("printToPDF new_page: {e}")))?;
+        let res = async {
+            page.set_content(html)
+                .await
+                .map_err(|e| FetchError::Browser(format!("printToPDF set_content: {e}")))?;
+            let params = PrintToPdfParams::builder()
+                .print_background(true)
+                .prefer_css_page_size(true)
+                .display_header_footer(true)
+                .header_template("<div style='width:100%;font-family:Arial,sans-serif;font-size:7pt;color:#64748b;padding:0 15mm;display:flex;justify-content:space-between;'><span class='title'></span><span>Paperforge Academic Reprint</span></div>")
+                .footer_template("<div style='width:100%;font-family:Arial,sans-serif;font-size:7pt;color:#64748b;padding:0 15mm;display:flex;justify-content:space-between;border-top:0.4pt solid #e2e8f0;padding-top:3pt;'><span>Verified Fulltext Edition</span><span>Page <span class='pageNumber'></span> of <span class='totalPages'></span></span></div>")
+                .build();
+            let bytes = page
+                .pdf(params)
+                .await
+                .map_err(|e| FetchError::Browser(format!("Page.printToPDF failed: {e}")))?;
+            if !crate::domain::looks_like_pdf(&bytes) {
+                return Err(FetchError::Browser("Page.printToPDF returned non-PDF".into()));
+            }
+            Ok(bytes)
+        }
+        .await;
+        let _ = page.close().await;
+        res
+    })
+    .await
+    .map_err(|_| FetchError::Browser(format!("printToPDF timed out after {timeout:?}")))?
+}
+
+/// Fetch PDF (or verified HTML fulltext if no PDF is available) inside an
+/// already-running authenticated browser session, using CDP load/lifecycle
+/// events (no polling loops, no hardcoded sleeps). Also exports sanitized
+/// domain cookies so callers can persist them into `SessionVault`.
+#[cfg(feature = "browser")]
+pub async fn fetch_document_with_session(
+    browser: &Browser,
+    url: &str,
+    timeout: Duration,
+) -> Result<BrowserDocument> {
+    crate::providers::parse_url(url)
+        .ok_or_else(|| FetchError::InvalidInput(format!("invalid browser URL: {url}")))?;
+    let timeout = timeout.max(Duration::from_secs(30));
+    tokio::time::timeout(timeout, async {
+        let page = browser
+            .new_page("about:blank")
+            .await
+            .map_err(|e| FetchError::Provider(format!("browser: create page: {e}")))?;
+        let outcome = async {
+            let nav = navigate_and_settle(&page, url, timeout).await?;
+            fetch_from_settled_page(browser, &page, &nav).await
+        }
+        .await;
+        let _ = page.close().await;
+        outcome
+    })
+    .await
+    .map_err(|_| FetchError::Provider(format!("browser: timed out after {timeout:?}")))?
+}
+
+/// Event-driven One-Shot Manual Unlock inside an already-running visible
+/// persistent browser window.
+///
+/// Opens ONE tab at `url`, listens strictly to CDP navigation/load/lifecycle/
+/// response events (NO polling), waits for the user to complete login/SSO/MFA/
+/// challenge ONCE, immediately captures cookies, and fetches the PDF (or HTML
+/// fulltext) inside that SAME authenticated session before returning.
+#[cfg(feature = "browser")]
+pub async fn interactive_manual_unlock(
+    browser: &Browser,
+    url: &str,
+    scope_domains: &[String],
+    kind: ManualUnlockKind,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> InteractiveUnlockResult {
+    use chromiumoxide::cdp::browser_protocol::network::EventResponseReceived;
+    use chromiumoxide::cdp::browser_protocol::page::{
+        EventFrameNavigated, EventLifecycleEvent, EventLoadEventFired,
+        EventNavigatedWithinDocument, SetLifecycleEventsEnabledParams,
+    };
+
+    if crate::providers::parse_url(url).is_none() {
+        return InteractiveUnlockResult::Failed(format!("invalid manual unlock URL: {url}"));
+    }
+
+    let page = match browser.new_page("about:blank").await {
+        Ok(p) => p,
+        Err(e) => return InteractiveUnlockResult::Failed(format!("create browser page: {e}")),
+    };
+
+    let _ = page.execute(SetLifecycleEventsEnabledParams::new(true)).await;
+    let Ok(mut load_events) = page.event_listener::<EventLoadEventFired>().await else {
+        let _ = page.close().await;
+        return InteractiveUnlockResult::Failed("subscribe CDP load events failed".into());
+    };
+    let Ok(mut nav_events) = page.event_listener::<EventFrameNavigated>().await else {
+        let _ = page.close().await;
+        return InteractiveUnlockResult::Failed("subscribe CDP frame navigation failed".into());
+    };
+    let Ok(mut spa_events) = page.event_listener::<EventNavigatedWithinDocument>().await else {
+        let _ = page.close().await;
+        return InteractiveUnlockResult::Failed("subscribe CDP SPA navigation failed".into());
+    };
+    let Ok(mut lifecycle_events) = page.event_listener::<EventLifecycleEvent>().await else {
+        let _ = page.close().await;
+        return InteractiveUnlockResult::Failed("subscribe CDP lifecycle events failed".into());
+    };
+    let Ok(mut response_events) = page.event_listener::<EventResponseReceived>().await else {
+        let _ = page.close().await;
+        return InteractiveUnlockResult::Failed("subscribe CDP response events failed".into());
+    };
+
+    if let Err(e) = page.goto(url).await {
+        let _ = page.close().await;
+        return InteractiveUnlockResult::Failed(format!("navigate to {url}: {e}"));
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout.max(Duration::from_secs(5));
+    let mut detected_pdf_response_url: Option<String> = None;
+
+    let outcome = loop {
+        // Wait strictly for a real CDP event, cancellation, or timeout — NO polling!
+        let should_inspect = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                break InteractiveUnlockResult::Cancelled("manual unlock cancelled".into());
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                break InteractiveUnlockResult::TimedOut(format!(
+                    "manual unlock timed out after {}s without completion",
+                    timeout.as_secs()
+                ));
+            }
+            ev = load_events.next() => {
+                if ev.is_none() {
+                    break InteractiveUnlockResult::Failed("browser tab closed before unlock completed".into());
+                }
+                true
+            }
+            ev = nav_events.next() => {
+                if ev.is_none() {
+                    break InteractiveUnlockResult::Failed("browser tab closed before unlock completed".into());
+                }
+                false
+            }
+            ev = spa_events.next() => {
+                if ev.is_none() {
+                    break InteractiveUnlockResult::Failed("browser tab closed before unlock completed".into());
+                }
+                true
+            }
+            ev = lifecycle_events.next() => {
+                match ev {
+                    None => break InteractiveUnlockResult::Failed("browser lifecycle stream closed".into()),
+                    Some(e) => matches!(
+                        e.name.as_str(),
+                        "load" | "networkIdle" | "networkAlmostIdle"
+                    ),
+                }
+            }
+            ev = response_events.next() => {
+                match ev {
+                    None => break InteractiveUnlockResult::Failed("browser network stream closed".into()),
+                    Some(e) => {
+                        let mime = e.response.mime_type.to_ascii_lowercase();
+                        if mime.contains("application/pdf") {
+                            detected_pdf_response_url = Some(e.response.url.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
+            }
+        };
+
+        if !should_inspect {
+            continue;
+        }
+
+        let current_url = page
+            .url()
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| url.to_string());
+
+        if let Some(pdf_resp_url) = detected_pdf_response_url.clone() {
+            if let Ok(bytes) = fetch_url_in_page(&page, &pdf_resp_url).await {
+                if crate::domain::looks_like_pdf(&bytes) {
+                    let cookies = collect_relevant_cookies(browser, &current_url, scope_domains).await;
+                    break InteractiveUnlockResult::Fetched(BrowserDocument {
+                        bytes,
+                        format: Format::Pdf,
+                        final_url: current_url,
+                        pdf_url: Some(pdf_resp_url),
+                        title: None,
+                        cookies,
+                    });
+                }
+            }
+        }
+
+        let Ok(ex) = extract_dom(&page).await else {
+            continue;
+        };
+        let res = classify(&current_url, &ex);
+        match res.status {
+            BrowserStatus::NeedsLogin | BrowserStatus::Challenge => {
+                // Still on login/SSO/MFA/challenge — keep waiting for user completion.
+                continue;
+            }
+            BrowserStatus::NotEntitled => {
+                // Confirmed paywall/no subscription — stop immediately!
+                break InteractiveUnlockResult::NotEntitled(
+                    res.message
+                        .unwrap_or_else(|| "institution does not have subscription access".into()),
+                );
+            }
+            BrowserStatus::CandidateFound => {
+                let nav = SettledNavigation {
+                    final_url: current_url.clone(),
+                    direct_pdf_url: detected_pdf_response_url.clone().or(res.pdf_url.clone()),
+                };
+                match fetch_from_settled_page_with_domains(browser, &page, &nav, scope_domains).await {
+                    Ok(doc) => break InteractiveUnlockResult::Fetched(doc),
+                    Err(_) if kind == ManualUnlockKind::WebVpnLogin => {
+                        // WebVPN portal finished login; wait if redirecting or return cookies if ready
+                        continue;
+                    }
+                    Err(_) => {
+                        // Page might still be finishing post-SSO JS redirect; wait for next CDP event.
+                        continue;
+                    }
+                }
+            }
+            BrowserStatus::Unsupported | BrowserStatus::Error => {
+                // Intermediate redirect page (e.g. Elsevier `Redirecting`); wait for next CDP event.
+                continue;
+            }
+        }
+    };
+
+    let _ = page.close().await;
+    outcome
+}
+
+#[cfg(feature = "browser")]
+struct SettledNavigation {
+    final_url: String,
+    direct_pdf_url: Option<String>,
+}
+
+/// Navigate `page` to `url` and wait for page load/networkIdle via CDP events.
+/// Handles JS redirects (such as Elsevier's `Redirecting` hop) via event-driven
+/// `EventFrameNavigated` reset without polling or fixed 6s sleeps.
+#[cfg(feature = "browser")]
+async fn navigate_and_settle(
+    page: &chromiumoxide::Page,
+    url: &str,
+    timeout: Duration,
+) -> Result<SettledNavigation> {
+    use chromiumoxide::cdp::browser_protocol::network::EventResponseReceived;
+    use chromiumoxide::cdp::browser_protocol::page::{
+        EventFrameNavigated, EventLifecycleEvent, EventLoadEventFired,
+        SetLifecycleEventsEnabledParams,
+    };
+
+    let _ = page.execute(SetLifecycleEventsEnabledParams::new(true)).await;
+    let mut load_events = page
+        .event_listener::<EventLoadEventFired>()
+        .await
+        .map_err(|e| FetchError::Provider(format!("browser: listen load: {e}")))?;
+    let mut nav_events = page
+        .event_listener::<EventFrameNavigated>()
+        .await
+        .map_err(|e| FetchError::Provider(format!("browser: listen nav: {e}")))?;
+    let mut lifecycle_events = page
+        .event_listener::<EventLifecycleEvent>()
+        .await
+        .map_err(|e| FetchError::Provider(format!("browser: listen lifecycle: {e}")))?;
+    let mut response_events = page
+        .event_listener::<EventResponseReceived>()
+        .await
+        .map_err(|e| FetchError::Provider(format!("browser: listen response: {e}")))?;
+
+    page.goto(url)
+        .await
+        .map_err(|e| FetchError::Provider(format!("browser: navigate {url}: {e}")))?;
+
+    let overall_deadline = tokio::time::Instant::now() + timeout;
+    let mut direct_pdf_url: Option<String> = None;
+    let mut saw_load = false;
+    let mut settle_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(overall_deadline) => break,
+            _ = async {
+                if let Some(d) = settle_deadline {
+                    tokio::time::sleep_until(d).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                // Check if page is a transient JS redirect ("Redirecting...")
+                if let Ok(ex) = extract_dom(page).await {
+                    if ex.redirecting {
+                        settle_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                        continue;
+                    }
+                }
+                break;
+            }
+            ev = load_events.next() => {
+                if ev.is_none() { break; }
+                saw_load = true;
+                settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(500));
+            }
+            ev = nav_events.next() => {
+                if ev.is_none() { break; }
+                // A redirect / frame navigation happened; extend settle window.
+                if saw_load {
+                    settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(700));
+                }
+            }
+            ev = lifecycle_events.next() => {
+                match ev {
+                    None => break,
+                    Some(e) if e.name == "networkIdle" || e.name == "networkAlmostIdle" => {
+                        if saw_load {
+                            settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(250));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ev = response_events.next() => {
+                if let Some(e) = ev {
+                    if e.response.mime_type.to_ascii_lowercase().contains("application/pdf") {
+                        direct_pdf_url = Some(e.response.url.clone());
+                        settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(150));
+                    }
+                }
+            }
+        }
+    }
+
+    let final_url = page
+        .url()
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| url.to_string());
+    Ok(SettledNavigation {
+        final_url,
+        direct_pdf_url,
+    })
+}
+
+#[cfg(feature = "browser")]
+async fn fetch_from_settled_page(
+    browser: &Browser,
+    page: &chromiumoxide::Page,
+    nav: &SettledNavigation,
+) -> Result<BrowserDocument> {
+    fetch_from_settled_page_with_domains(browser, page, nav, &[]).await
+}
+
+#[cfg(feature = "browser")]
+async fn fetch_from_settled_page_with_domains(
+    browser: &Browser,
+    page: &chromiumoxide::Page,
+    nav: &SettledNavigation,
+    scope_domains: &[String],
+) -> Result<BrowserDocument> {
+    let cookies = collect_relevant_cookies(browser, &nav.final_url, scope_domains).await;
+
+    // 1. If CDP already observed a direct application/pdf response, fetch it directly.
+    if let Some(pdf_url) = nav.direct_pdf_url.as_deref() {
+        if let Ok(bytes) = fetch_url_in_page(page, pdf_url).await {
+            if crate::domain::looks_like_pdf(&bytes) {
+                return Ok(BrowserDocument {
+                    bytes,
+                    format: Format::Pdf,
+                    final_url: nav.final_url.clone(),
+                    pdf_url: Some(pdf_url.to_string()),
+                    title: None,
+                    cookies,
+                });
+            }
+        }
+    }
+
+    // 2. Try fetching current URL directly in case it IS a PDF document.
+    if nav.final_url.to_ascii_lowercase().contains(".pdf")
+        || nav.final_url.to_ascii_lowercase().contains("/pdf/")
+    {
+        if let Ok(bytes) = fetch_url_in_page(page, &nav.final_url).await {
+            if crate::domain::looks_like_pdf(&bytes) {
+                return Ok(BrowserDocument {
+                    bytes,
+                    format: Format::Pdf,
+                    final_url: nav.final_url.clone(),
+                    pdf_url: Some(nav.final_url.clone()),
+                    title: None,
+                    cookies,
+                });
+            }
+        }
+    }
+
+    // 3. Extract DOM links/state from the settled page.
+    let ex = extract_dom(page)
+        .await
+        .map_err(|e| FetchError::Provider(format!("browser extract DOM: {e}")))?;
+    let res = classify(&nav.final_url, &ex);
+    if res.status == BrowserStatus::NotEntitled {
+        return Err(FetchError::Provider(format!(
+            "not_entitled: {}",
+            res.message.unwrap_or_else(|| "paywall detected".into())
+        )));
+    }
+    if res.status == BrowserStatus::NeedsLogin {
+        return Err(FetchError::Provider(format!(
+            "login required: {}",
+            res.message.unwrap_or_else(|| "SSO/login page".into())
+        )));
+    }
+    if res.status == BrowserStatus::Challenge {
+        return Err(FetchError::Provider(format!(
+            "challenge: {}",
+            res.message.unwrap_or_else(|| "anti-bot challenge".into())
+        )));
+    }
+
+    // 4. If a PDF URL was found in the DOM, fetch its bytes inside this session.
+    if let Some(pdf_url) = res.pdf_url.as_deref() {
+        if let Ok(bytes) = fetch_url_in_page(page, pdf_url).await {
+            if crate::domain::looks_like_pdf(&bytes) {
+                return Ok(BrowserDocument {
+                    bytes,
+                    format: Format::Pdf,
+                    final_url: nav.final_url.clone(),
+                    pdf_url: Some(pdf_url.to_string()),
+                    title: res.title,
+                    cookies,
+                });
+            }
+        }
+    }
+
+    // 5. Fallback: if fulltext HTML is present in the authenticated page (e.g. Bone & Joint),
+    // capture the HTML document so router can strictly verify it.
+    if ex.html_fulltext {
+        let html: String = page
+            .evaluate_expression("document.documentElement ? document.documentElement.outerHTML : ''")
+            .await
+            .map_err(|e| FetchError::Provider(format!("browser capture HTML: {e}")))?
+            .into_value()
+            .map_err(|e| FetchError::Provider(format!("browser decode HTML: {e}")))?;
+        if html.len() > 2000 {
+            return Ok(BrowserDocument {
+                bytes: html.into_bytes(),
+                format: Format::Html,
+                final_url: nav.final_url.clone(),
+                pdf_url: None,
+                title: res.title,
+                cookies,
+            });
+        }
+    }
+
+    Err(FetchError::Provider(format!(
+        "browser session on {} did not yield a PDF or verified HTML fulltext",
+        nav.final_url
+    )))
+}
+
+#[cfg(feature = "browser")]
+async fn fetch_url_in_page(page: &chromiumoxide::Page, target_url: &str) -> Result<Vec<u8>> {
+    let url_json = serde_json::to_string(target_url)?;
+    let js = format!(
+        r#"(async () => {{
+          try {{
+            const r = await fetch({url_json}, {{ credentials: 'include' }});
+            const b = new Uint8Array(await r.arrayBuffer());
+            let s = '';
+            const chunk = 0x8000;
+            for (let i = 0; i < b.length; i += chunk) {{
+              s += String.fromCharCode.apply(null, b.subarray(i, i + chunk));
+            }}
+            return {{ ok: r.ok, status: r.status, type: r.headers.get('content-type') || '', len: b.length, data: btoa(s) }};
+          }} catch (e) {{
+            return {{ ok: false, status: 0, type: '', len: 0, data: '', error: String(e) }};
+          }}
+        }})()"#
+    );
+    let value: serde_json::Value = page
+        .evaluate_expression(js)
+        .await
+        .map_err(|e| FetchError::Provider(format!("browser: evaluate fetch: {e}")))?
+        .into_value()
+        .map_err(|e| FetchError::Provider(format!("browser: decode fetch result: {e}")))?;
+
+    if !value
+        .get("ok")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(FetchError::Provider(format!(
+            "browser fetch failed: status={} type={} error={}",
+            value
+                .get("status")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            value
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(""),
+            value
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+        )));
+    }
+    let data = value
+        .get("data")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|e| FetchError::Provider(format!("browser: invalid base64: {e}")))
+}
+
+#[cfg(feature = "browser")]
+pub async fn collect_relevant_cookies(
+    browser: &Browser,
+    final_url: &str,
+    scope_domains: &[String],
+) -> Vec<SavedCookie> {
+    let mut allowed: Vec<String> = scope_domains
+        .iter()
+        .map(|d| d.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .collect();
+    if let Ok(parsed) = url::Url::parse(final_url) {
+        if let Some(host) = parsed.host_str() {
+            let h = host.to_ascii_lowercase();
+            if !allowed.contains(&h) {
+                allowed.push(h.clone());
+            }
+            // Also include parent registrable-like suffix (last two labels) for publisher subdomains
+            let parts: Vec<&str> = h.split('.').collect();
+            if parts.len() >= 2 {
+                let parent = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+                if !allowed.contains(&parent) {
+                    allowed.push(parent);
+                }
+            }
+        }
+    }
+    let Ok(cookies) = browser.get_cookies().await else {
+        return Vec::new();
+    };
+    cookies
+        .into_iter()
+        .filter(|c| {
+            if allowed.is_empty() {
+                return true;
+            }
+            let dom = c.domain.trim_start_matches('.').to_ascii_lowercase();
+            allowed.iter().any(|a| {
+                crate::session_vault::domain_matches_host(&dom, a)
+                    || crate::session_vault::domain_matches_host(a, &dom)
+            })
+        })
+        .map(|c| SavedCookie {
+            name: c.name,
+            value: c.value,
+            domain: Some(c.domain),
+            path: Some(c.path),
+            expires_at_ms: if c.expires > 0.0 {
+                Some((c.expires * 1000.0) as u64)
+            } else {
+                None
+            },
+            secure: c.secure,
+            http_only: c.http_only,
+        })
+        .collect()
+}
+
+/// Spawn the CDP handler loop: chromiumoxide commands only make progress while
+/// the `Handler` stream is polled.
+#[cfg(feature = "browser")]
+fn handler_task(handler: Handler) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut handler = handler;
+        while handler.next().await.is_some() {}
+    })
+}
+
+#[cfg(feature = "browser")]
+async fn run_resolve(browser: &Browser, url: &str, timeout: Duration) -> BrowserResolution {
+    let outcome: std::result::Result<std::result::Result<BrowserResolution, String>, _> =
+        tokio::time::timeout(timeout, async {
+            let page = browser
+                .new_page("about:blank")
+                .await
+                .map_err(|e| format!("create page failed: {e}"))?;
+            let res = match navigate_and_settle(&page, url, timeout).await {
+                Ok(nav) => {
+                    if let Some(pdf_url) = nav.direct_pdf_url {
+                        BrowserResolution {
+                            status: BrowserStatus::CandidateFound,
+                            final_url: Some(nav.final_url),
+                            pdf_url: Some(pdf_url),
+                            title: None,
+                            message: None,
+                            html_available: false,
+                        }
+                    } else {
+                        match extract_dom(&page).await {
+                            Ok(ex) => classify(&nav.final_url, &ex),
+                            Err(e) => error_resolution(
+                                &format!("browser extraction failed: {e}"),
+                                Some(nav.final_url),
+                            ),
+                        }
+                    }
+                }
+                Err(e) => error_resolution(&e.to_string(), Some(url.to_string())),
+            };
+            let _ = page.close().await;
+            Ok(res)
+        })
+        .await;
+
+    match outcome {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => error_resolution(e.as_str(), Some(url.to_string())),
+        Err(_) => error_resolution(
+            &format!("browser timed out after {timeout:?}"),
+            Some(url.to_string()),
+        ),
+    }
+}
+
+#[cfg(feature = "browser")]
+async fn extract_dom(page: &chromiumoxide::Page) -> std::result::Result<DomExtraction, String> {
+    page.evaluate_expression(EXTRACT_JS)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_value()
+        .map_err(|e| e.to_string())
+}
+
+/// Filter out publisher templates, author guidelines, and supplementary files
+/// (such as LWW/Wolters Kluwer `Author-Document.pdf`).
+pub fn is_excluded_pdf_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("author-document.pdf")
+        || lower.contains("author_document.pdf")
+        || lower.contains("author-guidelines")
+        || lower.contains("instructions-for-authors")
+        || lower.contains("copyright-transfer")
+        || lower.contains("cover-letter")
+        || lower.contains("supplementary")
+        || lower.contains("supplemental")
+        || lower.contains("supporting-information")
+}
+
+/// Resolve a possibly-relative PDF URL against the final page URL, rejecting
+/// known non-article templates.
+pub fn resolve_pdf_url_raw(page_url: &str, pdf: Option<&str>) -> Option<String> {
+    let pdf = pdf?.trim();
+    if pdf.is_empty() {
+        return None;
+    }
+    let resolved = if url::Url::parse(pdf)
+        .is_ok_and(|u| matches!(u.scheme(), "https" | "http"))
+    {
+        pdf.to_string()
+    } else {
+        url::Url::parse(page_url).ok()?.join(pdf).ok()?.to_string()
+    };
+    if is_excluded_pdf_url(&resolved) {
+        return None;
+    }
+    Some(resolved)
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DomExtraction {
+    #[serde(default)]
+    pub pdf_url: Option<String>,
+    #[serde(default)]
+    pub login: bool,
+    #[serde(default)]
+    pub challenge: bool,
+    #[serde(default)]
+    pub not_entitled: bool,
+    #[serde(default)]
+    pub html_fulltext: bool,
+    #[serde(default)]
+    pub redirecting: bool,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+/// Classify a DOM extraction into a `BrowserResolution`.
+/// Priority:
+/// 1. Login/SSO -> `NeedsLogin` (solvable via one-shot user action)
+/// 2. Challenge -> `Challenge` (solvable via one-shot user verification)
+/// 3. Valid PDF URL -> `CandidateFound`
+/// 4. Genuine paywall / no institutional subscription -> `NotEntitled` (NEVER prompt login)
+/// 5. Verified HTML fulltext body -> `CandidateFound` with `html_available: true`
+/// 6. Otherwise -> `Unsupported`
+pub fn classify(page_url: &str, ex: &DomExtraction) -> BrowserResolution {
+    if ex.login {
+        return BrowserResolution {
+            status: BrowserStatus::NeedsLogin,
+            final_url: Some(page_url.to_string()),
+            pdf_url: None,
+            title: ex.title.clone(),
+            message: Some("login or SSO page detected; one-shot institutional sign-in required".into()),
+            html_available: false,
+        };
+    }
+    if ex.challenge {
+        return BrowserResolution {
+            status: BrowserStatus::Challenge,
+            final_url: Some(page_url.to_string()),
+            pdf_url: None,
+            title: ex.title.clone(),
+            message: Some("human verification / anti-bot challenge detected; not bypassed".into()),
+            html_available: false,
+        };
+    }
+    if let Some(pdf) = resolve_pdf_url_raw(page_url, ex.pdf_url.as_deref()) {
+        return BrowserResolution {
+            status: BrowserStatus::CandidateFound,
+            final_url: Some(page_url.to_string()),
+            pdf_url: Some(pdf),
+            title: ex.title.clone(),
+            message: None,
+            html_available: ex.html_fulltext,
+        };
+    }
+    if ex.not_entitled {
+        return BrowserResolution {
+            status: BrowserStatus::NotEntitled,
+            final_url: Some(page_url.to_string()),
+            pdf_url: None,
+            title: ex.title.clone(),
+            message: Some("publisher paywall indicates no institutional subscription (NOT_ENTITLED)".into()),
+            html_available: false,
+        };
+    }
+    if ex.html_fulltext {
+        return BrowserResolution {
+            status: BrowserStatus::CandidateFound,
+            final_url: Some(page_url.to_string()),
+            pdf_url: None,
+            title: ex.title.clone(),
+            message: Some("HTML fulltext article detected in browser session".into()),
+            html_available: true,
+        };
+    }
+    BrowserResolution {
+        status: BrowserStatus::Unsupported,
+        final_url: Some(page_url.to_string()),
+        pdf_url: None,
+        title: ex.title.clone(),
+        message: Some("no citation_pdf_url meta, direct PDF link, or HTML fulltext found".into()),
+        html_available: false,
+    }
+}
+
+pub fn error_resolution(message: &str, final_url: Option<String>) -> BrowserResolution {
+    BrowserResolution {
+        status: BrowserStatus::Error,
+        final_url,
+        pdf_url: None,
+        title: None,
+        message: Some(message.to_string()),
+        html_available: false,
+    }
+}
+
+pub fn validate_doi(doi: &str) -> Result<()> {
+    if doi.trim().is_empty() {
+        return Err(FetchError::InvalidInput("DOI must be non-empty".into()));
+    }
+    Ok(())
+}
+
+/// Extracted via one CDP expression: PDF link (excluding author templates),
+/// login/SSO/challenge/not-entitled markers, HTML fulltext signal, JS redirect
+/// marker, and title.
+#[cfg(feature = "browser")]
+const EXTRACT_JS: &str = r#"(() => {
+  const isExcluded = (u) => /author[-_]document\.pdf|author-guidelines|instructions-for-authors|supplementary|supplemental|supporting-information/i.test(u || '');
+  const m = document.querySelector('meta[name="citation_pdf_url"]');
+  let pdf = (m && m.content && !isExcluded(m.content)) ? m.content : null;
+  if (!pdf) {
+    // Prioritize explicit Download PDF links (critical for LWW/Wolters Kluwer/JBJS/Ovid)
+    for (const a of document.querySelectorAll('a[href]')) {
+      const href = a.href || '';
+      const label = (a.innerText || a.getAttribute('aria-label') || a.title || '').toLowerCase();
+      if (!href || isExcluded(href)) continue;
+      if ((label.includes('download pdf') || label.includes('view pdf') || label.includes('full text pdf')) &&
+          (/\.pdf(\?|#|$)|\/pdf\/|\/epdf\/|pdfdirect/i.test(href))) {
+        pdf = href;
+        break;
+      }
+    }
+  }
+  if (!pdf) {
+    for (const a of document.querySelectorAll('a[href]')) {
+      const href = a.href || '';
+      if (href && !isExcluded(href) && (/\.pdf(\?|#|$)/i.test(href) || /\/doi\/pdf(direct)?\//i.test(href))) {
+        pdf = href;
+        break;
+      }
+    }
+  }
+  if (!pdf) {
+    const emb = document.querySelector('embed[type="application/pdf"][src], iframe[src*=".pdf"]');
+    if (emb && emb.src && !isExcluded(emb.src)) pdf = emb.src;
+  }
+  const url = location.href.toLowerCase();
+  const title = document.title || '';
+  const bodyText = document.body ? document.body.innerText.slice(0, 12000) : '';
+  const text = (title + ' ' + bodyText).toLowerCase();
+  const inUrl = /ezproxy|shibboleth|openathens|\/sso\b|\/login\b|sign[-_ ]?in|\/auth\b|auth\.|idp\b|wayf|oauth/.test(url);
+  const hasPassword = !!document.querySelector('input[type=password]');
+  const loginText = /wengine-vpn|institutional sign in|sign in via your institution|shibboleth login/.test(text) && !pdf;
+  const login = inUrl || hasPassword || loginText;
+  const challenge = /just a moment|cloudflare|turnstile|recaptcha|hcaptcha|access denied|verify you( are)? (a )?human|checking your browser|unusual traffic|cf-browser-verification|attention required/i.test(text + ' ' + url);
+  const notEntitled = !login && !challenge && !pdf && (
+    /your institution does not have access|not subscribed to this|purchase pdf|buy this article|rent this article|purchase access|subscribe to read full|buy article|instant access to the full article pdf/i.test(text)
+  );
+  const articleEl = document.querySelector('article, .article-body, .article__body, #bodymatter, .fulltext-view');
+  const articleLen = articleEl ? (articleEl.innerText || '').trim().length : 0;
+  const htmlFulltext = !login && !challenge && !notEntitled && articleLen > 3500 &&
+    /(introduction|methods|results|discussion|conclusion|references)/i.test(text);
+  const redirecting = /^redirecting/i.test(title.trim()) || (bodyText.trim().length < 200 && /redirecting/i.test(text));
+  return {
+    pdf_url: pdf,
+    login,
+    challenge,
+    not_entitled: notEntitled,
+    html_fulltext: htmlFulltext,
+    redirecting,
+    title: title || null
+  };
+})()"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_doi_rejected() {
+        assert!(validate_doi("").is_err());
+        assert!(validate_doi("   ").is_err());
+        assert!(validate_doi("10.1000/xyz").is_ok());
+    }
+
+    #[test]
+    fn relative_resolution_and_template_exclusion() {
+        let got = resolve_pdf_url_raw("https://doi.org/10.1000/x", Some("/pdf/10.1000/x.pdf"));
+        assert_eq!(got.as_deref(), Some("https://doi.org/pdf/10.1000/x.pdf"));
+
+        // LWW/Wolters Kluwer Author-Document.pdf must be filtered out
+        assert_eq!(
+            resolve_pdf_url_raw(
+                "https://journals.lww.com/jbjsjournal/article",
+                Some("https://journals.lww.com/Author-Document.pdf")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn absolute_passthrough() {
+        let got = resolve_pdf_url_raw(
+            "https://doi.org/10.1000/x",
+            Some("https://publisher.org/x.pdf"),
+        );
+        assert_eq!(got.as_deref(), Some("https://publisher.org/x.pdf"));
+    }
+
+    #[test]
+    fn empty_and_unresolvable() {
+        assert_eq!(resolve_pdf_url_raw("https://doi.org/10.1000/x", None), None);
+        assert_eq!(
+            resolve_pdf_url_raw("https://doi.org/10.1000/x", Some("")),
+            None
+        );
+        assert_eq!(resolve_pdf_url_raw("not a url", Some("/a.pdf")), None);
+    }
+
+    fn ex(
+        pdf: Option<&str>,
+        login: bool,
+        challenge: bool,
+        not_entitled: bool,
+        html_fulltext: bool,
+    ) -> DomExtraction {
+        DomExtraction {
+            pdf_url: pdf.map(str::to_string),
+            login,
+            challenge,
+            not_entitled,
+            html_fulltext,
+            redirecting: false,
+            title: Some("T".into()),
+        }
+    }
+
+    #[test]
+    fn login_beats_challenge_and_pdf() {
+        let r = classify(
+            "https://publisher.org/sso",
+            &ex(Some("/full.pdf"), true, true, false, false),
+        );
+        assert_eq!(r.status, BrowserStatus::NeedsLogin);
+        assert!(r.pdf_url.is_none());
+        assert!(r.message.is_some());
+    }
+
+    #[test]
+    fn challenge_beats_pdf() {
+        let r = classify(
+            "https://publisher.org/challenge",
+            &ex(Some("/full.pdf"), false, true, false, false),
+        );
+        assert_eq!(r.status, BrowserStatus::Challenge);
+        assert!(r.pdf_url.is_none());
+    }
+
+    #[test]
+    fn pdf_candidate_found() {
+        let r = classify(
+            "https://publisher.org/article",
+            &ex(Some("/full.pdf"), false, false, false, false),
+        );
+        assert_eq!(r.status, BrowserStatus::CandidateFound);
+        assert_eq!(r.pdf_url.as_deref(), Some("https://publisher.org/full.pdf"));
+    }
+
+    #[test]
+    fn not_entitled_paywall_detected() {
+        let r = classify(
+            "https://publisher.org/article",
+            &ex(None, false, false, true, false),
+        );
+        assert_eq!(r.status, BrowserStatus::NotEntitled);
+        assert!(r.pdf_url.is_none());
+    }
+
+    #[test]
+    fn html_fulltext_fallback_accepted() {
+        let r = classify(
+            "https://boneandjoint.org.uk/article/10.1302/x",
+            &ex(None, false, false, false, true),
+        );
+        assert_eq!(r.status, BrowserStatus::CandidateFound);
+        assert!(r.pdf_url.is_none());
+        assert!(r.html_available);
+    }
+
+    #[test]
+    fn no_pdf_is_unsupported() {
+        let r = classify(
+            "https://publisher.org/article",
+            &ex(None, false, false, false, false),
+        );
+        assert_eq!(r.status, BrowserStatus::Unsupported);
+        assert!(r.pdf_url.is_none());
+    }
+
+    #[test]
+    fn error_resolution_shape() {
+        let r = error_resolution("boom", None);
+        assert_eq!(r.status, BrowserStatus::Error);
+        assert_eq!(r.message.as_deref(), Some("boom"));
+    }
+
+    #[cfg(feature = "browser")]
+    #[ignore]
+    #[tokio::test]
+    async fn smoke_real_chrome_pmc_pdf() {
+        let dir = std::env::temp_dir().join("paperforge-fetch-browser-test");
+        let bytes = fetch_pdf_bytes(
+            "https://pmc.ncbi.nlm.nih.gov/articles/PMC6900168/pdf/CD013502.pdf",
+            &dir,
+            None,
+            true,
+            Duration::from_secs(90),
+        )
+        .await
+        .expect("PMC PDF via browser");
+        assert!(bytes.starts_with(b"%PDF-"));
+        assert!(bytes.len() > 10_000);
+    }
+
+    #[cfg(feature = "browser")]
+    #[ignore]
+    #[tokio::test]
+    async fn smoke_real_chrome() {
+        let dir = std::env::temp_dir().join("paperforge-fetch-browser-test");
+        let res = resolve_pdf_url(
+            "10.1371/journal.pone.0171501",
+            &dir,
+            None,
+            true,
+            Duration::from_secs(90),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !matches!(res.status, BrowserStatus::Error),
+            "unexpected error: {:?}",
+            res.message
+        );
+        eprintln!("smoke result: {:?}", res);
+    }
+}

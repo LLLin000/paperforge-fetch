@@ -1,0 +1,413 @@
+{
+  "generated_at_utc": "2026-12-18T02:48:10Z",
+  "mock_benchmark": {
+    "mode": "deterministic_local_mock",
+    "sample_count": 50,
+    "cold_cli_count": 10,
+    "tiers": {
+      "cold_cli_start_mock_network": {
+        "cache_tier": "cold_network",
+        "p50_ms": 70.09,
+        "p95_ms": 87.999,
+        "mean_ms": 73.847
+      },
+      "warm_daemon_cold_mock_network": {
+        "cache_tier": "warm_daemon",
+        "p50_ms": 22.284,
+        "p95_ms": 59.629,
+        "mean_ms": 26.591
+      },
+      "cold_batch_mock_network_parallel": {
+        "batch_size": 50,
+        "cache_tier": "warm_daemon",
+        "total_ms": 487.931,
+        "papers_per_sec": 102.5
+      },
+      "warm_daemon_local_reuse": {
+        "cache_tier": "local_reuse",
+        "p50_ms": 1.489,
+        "p95_ms": 1.946,
+        "mean_ms": 1.475
+      },
+      "warm_daemon_in_memory_cache_single": {
+        "cache_tier": "warm_cache",
+        "p50_ms": 0.304,
+        "p95_ms": 0.697,
+        "mean_ms": 0.357
+      },
+      "warm_daemon_in_memory_cache_batch": {
+        "batch_size": 50,
+        "p50_ms": 2.832,
+        "p95_ms": 5.961,
+        "papers_per_sec_p50": 17655.4
+      },
+      "daemon_ping_persistent_tcp": {
+        "p50_ms": 0.079,
+        "p95_ms": 0.311
+      }
+    },
+    "daemon_metrics_snapshot": {
+      "cold_network_tasks": 0,
+      "local_reuses": 50,
+      "manual_required_count": 0,
+      "manual_resolved_count": 0,
+      "manual_timeout_count": 0,
+      "not_entitled_tasks": 0,
+      "succeeded_tasks": 650,
+      "total_tasks": 650,
+      "unexpected_events_count": 0,
+      "warm_cache_hits": 550,
+      "warm_daemon_tasks": 50
+    }
+  },
+  "live_benchmark": {
+    "mode": "live_network_cold_cli",
+    "environment": {
+      "os": "win32",
+      "binary": "D:\\L\\AI\\Paperforge-fetch\\target\\release\\paperforge-fetch.exe",
+      "browser_enabled": false,
+      "webvpn_ticket_loaded": false,
+      "api_keys_present": {
+        "OPENALEX_API_KEY": false,
+        "UNPAYWALL_EMAIL": false,
+        "ELSEVIER_API_KEY": false,
+        "WILEY_TDM_TOKEN": false,
+        "SPRINGER_API_KEY": false
+      }
+    },
+    "live_federated_search": {
+      "query": "rotator cuff tendon",
+      "oa_only": true,
+      "wall_ms": 3153.8,
+      "engine_ms": 3124,
+      "hits": 10,
+      "sources_ok": 7,
+      "sources_total": 7
+    },
+    "live_format_synthesis": [
+      {
+        "doi": "10.1002/adhm.201400760",
+        "source_format": "jats_xml",
+        "engine": "lopdf_pure_rust",
+        "pdf_bytes": 257385,
+        "verified_ok": true,
+        "wall_ms": 27.9
+      }
+    ],
+    "tasks": [
+      {
+        "doi": "10.1007/s11914-017-0384-x",
+        "publisher_label": "Springer Nature",
+        "mode": "direct",
+        "status": "FETCHED_INSTITUTION",
+        "source": "institution",
+        "format": "pdf",
+        "bytes": 4308208,
+        "wall_ms": 8632.6,
+        "engine_ms": 8585,
+        "cache_tier": "cold_network",
+        "route_used": "institution:direct",
+        "browser_opens": 0,
+        "manual_interventions": 0,
+        "manual_solvable": false,
+        "unexpected_events": [],
+        "message": null
+      },
+      {
+        "doi": "10.1186/ar2723",
+        "publisher_label": "BMC / Springer",
+        "mode": "direct",
+        "status": "FETCHED_INSTITUTION",
+        "source": "institution",
+        "format": "pdf",
+        "bytes": 310117,
+        "wall_ms": 3972.8,
+        "engine_ms": 3792,
+        "cache_tier": "cold_network",
+        "route_used": "institution:direct",
+        "browser_opens": 0,
+        "manual_interventions": 0,
+        "manual_solvable": false,
+        "unexpected_events": [],
+        "message": null
+      },
+      {
+        "doi": "10.1038/boneres.2015.29",
+        "publisher_label": "Nature / Springer",
+        "mode": "direct",
+        "status": "FETCHED_INSTITUTION",
+        "source": "institution",
+        "format": "pdf",
+        "bytes": 1538397,
+        "wall_ms": 5811.3,
+        "engine_ms": 5715,
+        "cache_tier": "cold_network",
+        "route_used": "institution:direct",
+        "browser_opens": 0,
+        "manual_interventions": 0,
+        "manual_solvable": false,
+        "unexpected_events": [],
+        "message": null
+      },
+      {
+        "doi": "10.1002/jor.24075",
+        "publisher_label": "Wiley (direct)",
+        "mode": "direct",
+        "status": "BLOCKED_BY_HOST",
+        "source": null,
+        "format": null,
+        "bytes": null,
+        "wall_ms": 1507.1,
+        "engine_ms": 1462,
+        "cache_tier": "cold_network",
+        "route_used": null,
+        "browser_opens": 0,
+        "manual_interventions": 0,
+        "manual_solvable": true,
+        "unexpected_events": [
+          "http_403_challenge: onlinelibrary.wiley.com",
+          "host_cooldown_hit: onlinelibrary.wiley.com (86399s)"
+        ],
+        "message": "challenge page instead of PDF from onlinelibrary.wiley.com; challenge page instead of PDF from onlinelibrary.wiley.com; host onlinelibrary.wiley.com blocked for 86399s"
+      },
+      {
+        "doi": "10.1002/adhm.201400760",
+        "publisher_label": "Wiley / PMC (auto OA)",
+        "mode": "auto",
+        "status": "FETCHED_OA",
+        "source": "ncbi_pmc",
+        "format": "jats_xml",
+        "bytes": 310520,
+        "wall_ms": 4123.6,
+        "engine_ms": 4077,
+        "cache_tier": "cold_network",
+        "route_used": "oa:ncbi_pmc",
+        "browser_opens": 0,
+        "manual_interventions": 0,
+        "manual_solvable": false,
+        "unexpected_events": [
+          "http_403_challenge: onlinelibrary.wiley.com",
+          "host_cooldown_hit: onlinelibrary.wiley.com (86399s)",
+          "http_403_challenge: advanced.onlinelibrary.wiley.com",
+          "pmc_pow_interstitial: pmc.ncbi.nlm.nih.gov"
+        ],
+        "message": null
+      },
+      {
+        "doi": "10.1016/j.surge.2017.04.004",
+        "publisher_label": "Elsevier",
+        "mode": "direct",
+        "status": "BLOCKED_BY_HOST",
+        "source": null,
+        "format": null,
+        "bytes": null,
+        "wall_ms": 3298.3,
+        "engine_ms": 3257,
+        "cache_tier": "cold_network",
+        "route_used": null,
+        "browser_opens": 0,
+        "manual_interventions": 0,
+        "manual_solvable": true,
+        "unexpected_events": [
+          "http_403_challenge: www.sciencedirect.com"
+        ],
+        "message": "challenge page instead of PDF from www.sciencedirect.com"
+      },
+      {
+        "doi": "10.1177/1941738112440957",
+        "publisher_label": "SAGE",
+        "mode": "direct",
+        "status": "BLOCKED_BY_HOST",
+        "source": null,
+        "format": null,
+        "bytes": null,
+        "wall_ms": 1412.3,
+        "engine_ms": 1374,
+        "cache_tier": "cold_network",
+        "route_used": null,
+        "browser_opens": 0,
+        "manual_interventions": 0,
+        "manual_solvable": true,
+        "unexpected_events": [
+          "http_403_challenge: journals.sagepub.com"
+        ],
+        "message": "challenge page instead of PDF from journals.sagepub.com; challenge page instead of PDF from journals.sagepub.com"
+      },
+      {
+        "doi": "10.1097/jsa.0b013e3181a3d625",
+        "publisher_label": "LWW / Wolters Kluwer",
+        "mode": "direct",
+        "status": "FETCHED_INSTITUTION",
+        "source": "institution",
+        "format": "pdf",
+        "bytes": 414895,
+        "wall_ms": 6084.8,
+        "engine_ms": 6037,
+        "cache_tier": "cold_network",
+        "route_used": "institution:direct",
+        "browser_opens": 0,
+        "manual_interventions": 0,
+        "manual_solvable": false,
+        "unexpected_events": [],
+        "message": null
+      },
+      {
+        "doi": "10.2106/jbjs.i.00506",
+        "publisher_label": "JBJS / Ovid",
+        "mode": "direct",
+        "status": "FETCHED_INSTITUTION",
+        "source": "institution",
+        "format": "pdf",
+        "bytes": 723065,
+        "wall_ms": 6558.4,
+        "engine_ms": 6482,
+        "cache_tier": "cold_network",
+        "route_used": "institution:direct",
+        "browser_opens": 0,
+        "manual_interventions": 0,
+        "manual_solvable": false,
+        "unexpected_events": [],
+        "message": null
+      },
+      {
+        "doi": "10.1302/0301-620x.91b12.22370",
+        "publisher_label": "Bone & Joint",
+        "mode": "direct",
+        "status": "VERIFY_REJECTED",
+        "source": null,
+        "format": null,
+        "bytes": null,
+        "wall_ms": 5477.9,
+        "engine_ms": 5419,
+        "cache_tier": "cold_network",
+        "route_used": null,
+        "browser_opens": 0,
+        "manual_interventions": 0,
+        "manual_solvable": false,
+        "unexpected_events": [
+          "verify_rejected: HTML does not contain a full article body"
+        ],
+        "message": "HTML does not contain a full article body"
+      },
+      {
+        "doi": "10.1080/09638280701786864",
+        "publisher_label": "Taylor & Francis",
+        "mode": "direct",
+        "status": "BLOCKED_BY_HOST",
+        "source": null,
+        "format": null,
+        "bytes": null,
+        "wall_ms": 2120.6,
+        "engine_ms": 2082,
+        "cache_tier": "cold_network",
+        "route_used": null,
+        "browser_opens": 0,
+        "manual_interventions": 0,
+        "manual_solvable": true,
+        "unexpected_events": [
+          "http_403_challenge: www.tandfonline.com",
+          "host_cooldown_hit: www.tandfonline.com (86399s)"
+        ],
+        "message": "challenge page instead of PDF from www.tandfonline.com; host www.tandfonline.com blocked for 86399s"
+      },
+      {
+        "doi": "10.1136/ard.53.6.367",
+        "publisher_label": "BMJ",
+        "mode": "direct",
+        "status": "BLOCKED_BY_HOST",
+        "source": null,
+        "format": null,
+        "bytes": null,
+        "wall_ms": 3070.0,
+        "engine_ms": 3031,
+        "cache_tier": "cold_network",
+        "route_used": null,
+        "browser_opens": 0,
+        "manual_interventions": 0,
+        "manual_solvable": true,
+        "unexpected_events": [
+          "http_403_challenge: www.sciencedirect.com"
+        ],
+        "message": "challenge page instead of PDF from www.sciencedirect.com"
+      },
+      {
+        "doi": "10.1148/rg.e23",
+        "publisher_label": "RSNA Radiology",
+        "mode": "direct",
+        "status": "BLOCKED_BY_HOST",
+        "source": null,
+        "format": null,
+        "bytes": null,
+        "wall_ms": 1754.4,
+        "engine_ms": 1695,
+        "cache_tier": "cold_network",
+        "route_used": null,
+        "browser_opens": 0,
+        "manual_interventions": 0,
+        "manual_solvable": true,
+        "unexpected_events": [
+          "http_403_challenge: pubs.rsna.org"
+        ],
+        "message": "challenge page instead of PDF from pubs.rsna.org; challenge page instead of PDF from pubs.rsna.org"
+      },
+      {
+        "doi": "10.2519/jospt.2019.0611",
+        "publisher_label": "JOSPT",
+        "mode": "direct",
+        "status": "BLOCKED_BY_HOST",
+        "source": null,
+        "format": null,
+        "bytes": null,
+        "wall_ms": 1494.5,
+        "engine_ms": 1453,
+        "cache_tier": "cold_network",
+        "route_used": null,
+        "browser_opens": 0,
+        "manual_interventions": 0,
+        "manual_solvable": true,
+        "unexpected_events": [
+          "http_403_challenge: www.jospt.org"
+        ],
+        "message": "challenge page instead of PDF from www.jospt.org; challenge page instead of PDF from www.jospt.org"
+      },
+      {
+        "doi": "10.1093/rheumatology/keg448",
+        "publisher_label": "Oxford Academic (auto OA)",
+        "mode": "auto",
+        "status": "FETCHED_OA",
+        "source": "openalex",
+        "format": "pdf",
+        "bytes": 297713,
+        "wall_ms": 2868.3,
+        "engine_ms": 2815,
+        "cache_tier": "cold_network",
+        "route_used": "oa:openalex",
+        "browser_opens": 0,
+        "manual_interventions": 0,
+        "manual_solvable": false,
+        "unexpected_events": [
+          "http_403_challenge: academic.oup.com"
+        ],
+        "message": null
+      },
+      {
+        "doi": "10.3390/ijms19030826",
+        "publisher_label": "MDPI",
+        "mode": "direct",
+        "status": "FETCHED_INSTITUTION",
+        "source": "institution",
+        "format": "pdf",
+        "bytes": 905564,
+        "wall_ms": 3583.6,
+        "engine_ms": 3534,
+        "cache_tier": "cold_network",
+        "route_used": "institution:direct",
+        "browser_opens": 0,
+        "manual_interventions": 0,
+        "manual_solvable": false,
+        "unexpected_events": [],
+        "message": null
+      }
+    ]
+  }
+}

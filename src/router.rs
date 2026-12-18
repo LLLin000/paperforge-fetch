@@ -1,0 +1,4905 @@
+//! Entitlement-aware, fail-fast parallel acquisition router.
+//!
+//! Lane discipline:
+//! 0. Local verified artifact reuse (stat-keyed ledger cache; 0 network).
+//! 1. Concurrent OA discovery (OpenAlex, Unpaywall, EuropePMC) + TDM APIs +
+//!    independent institutional routes (campus direct & WebVPN dual routes),
+//!    guided by the publisher policy registry (`providers::publishers`).
+//! 2. NCBI PMC JATS XML fallback (with sequential HTML reader fallback only
+//!    when `<body>` is missing; PMC PoW HTML never cools down the host).
+//! 3. Optional authenticated browser session lane (reusing a single persistent
+//!    Chromium instance via `BrowserManager`, never triggered on `NOT_ENTITLED`).
+//! 4. One-shot manual unlock (interactive or HUD-deferred `PendingManualAction`)
+//!    for solvable SSO/MFA/WebVPN/legal-challenge states, strictly refusing
+//!    confirmed `NOT_ENTITLED`.
+
+use crate::browser::{BrowserDocument, BrowserStatus, ManualUnlockKind};
+use crate::browser_manager::{
+    BrowserBackend, BrowserManager, ManualUnlockOutcome, ManualUnlockTask,
+};
+use crate::config::Config;
+use crate::domain::*;
+use crate::error::{FetchError, Result};
+use crate::events::EventBus;
+use crate::export::{format_paper_path, PaperNamingMetadata};
+use crate::http::{
+    describe_reqwest_error, extract_pdf_url_with_telemetry, host_from_url, is_pmc_pow_page,
+    is_tls_handshake_eof, looks_like_caj, prewarm_hosts, redact_url,
+};
+use crate::institution::{InstitutionClient, InstitutionMode};
+use crate::ledger::Ledger;
+use crate::providers;
+use crate::providers::publishers::{
+    self, classify_elsevier_els_status, classify_http_failure, classify_publisher,
+    extract_pmcid_from_url, is_confirmed_not_entitled_html, is_js_redirect_page,
+    is_sso_or_login_prompt_html, linkinghub_to_sciencedirect, policy_for, publisher_fast_urls,
+    AccessDecision, ElsevierStatusClass, PublisherId,
+};
+use crate::ratelimit::RateLimiters;
+use crate::search::{resolve_batch_metadata, ResolvedPaperMetadata};
+use crate::session_vault::SessionVault;
+use crate::state_machine::{
+    schedule_by_publisher, JobControlCommand, JobManager, JobSummary as StateJobSummary, LaneMask,
+    PaperLifecycleState,
+};
+use crate::verify;
+use futures_util::stream::{self, FuturesUnordered, StreamExt};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{watch, Semaphore};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+const MAX_RACE_CANDIDATES: usize = 4;
+const VERIFY_CONCURRENCY: usize = 8;
+const RECENT_RESULT_TTL: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CheckResult {
+    pub paper: PaperRef,
+    pub candidates: Vec<Candidate>,
+    pub attempts: Vec<Attempt>,
+    pub next_action: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ManualOpportunity {
+    url: String,
+    publisher: PublisherId,
+    channel: String,
+    kind: ManualUnlockKind,
+    reason: String,
+    scope: String,
+    scope_domains: Vec<String>,
+}
+
+#[derive(Debug)]
+enum DownloadOutcome {
+    Success {
+        artifact: Artifact,
+        unexpected_events: Vec<(String, String)>,
+    },
+    Failure {
+        status: AttemptStatus,
+        outcome: OutcomeStatus,
+        http_status: Option<u16>,
+        reason: String,
+        next_action: Option<String>,
+        unexpected_events: Vec<(String, String)>,
+        confirmed_not_entitled: bool,
+        webvpn_egress_blocked_host: Option<String>,
+        manual_opportunity: Option<ManualOpportunity>,
+    },
+}
+
+impl DownloadOutcome {
+    fn simple_failure(
+        status: AttemptStatus,
+        outcome: OutcomeStatus,
+        http_status: Option<u16>,
+        reason: String,
+        next_action: Option<String>,
+    ) -> Self {
+        Self::Failure {
+            status,
+            outcome,
+            http_status,
+            reason,
+            next_action,
+            unexpected_events: Vec::new(),
+            confirmed_not_entitled: false,
+            webvpn_egress_blocked_host: None,
+            manual_opportunity: None,
+        }
+    }
+}
+
+struct TaskTracker {
+    paper_key: String,
+    doi: Option<String>,
+    publisher: PublisherId,
+    cache_tier: CacheTier,
+    route_used: Option<String>,
+    browser_opens: u32,
+    manual_interventions: u32,
+    unexpected_events: Vec<String>,
+    coalesced: bool,
+    confirmed_not_entitled: Option<String>,
+    manual_opportunity: Option<ManualOpportunity>,
+}
+
+impl TaskTracker {
+    fn new(paper: &PaperRef, options: &FetchOptions) -> Self {
+        let publisher = classify_publisher(paper.doi.as_deref(), None);
+        Self {
+            paper_key: paper.key(),
+            doi: paper.doi.clone(),
+            publisher,
+            cache_tier: options.cache_tier_hint,
+            route_used: None,
+            browser_opens: 0,
+            manual_interventions: 0,
+            unexpected_events: Vec::new(),
+            coalesced: false,
+            confirmed_not_entitled: None,
+            manual_opportunity: None,
+        }
+    }
+
+    fn refine_publisher(&mut self, url: &str) {
+        let detected = classify_publisher(self.doi.as_deref(), Some(url));
+        if detected != PublisherId::Unknown
+            && (self.publisher == PublisherId::Unknown || detected != PublisherId::Pmc)
+        {
+            self.publisher = detected;
+        }
+    }
+
+    fn record_unexpected(&mut self, events: &EventBus, kind: &str, detail: &str) {
+        let tag = if detail.is_empty() {
+            kind.to_string()
+        } else {
+            format!("{kind}: {detail}")
+        };
+        if !self.unexpected_events.iter().any(|e| e == &tag) {
+            self.unexpected_events.push(tag);
+        }
+        events.unexpected_event(
+            &self.paper_key,
+            self.doi.as_deref(),
+            Some(self.publisher.as_str()),
+            kind,
+            detail,
+        );
+    }
+
+    fn note_manual(&mut self, opportunity: ManualOpportunity) {
+        if self.manual_opportunity.is_none() {
+            self.manual_opportunity = Some(opportunity);
+        }
+    }
+
+    fn to_telemetry(&self, latency_ms: u64) -> TaskTelemetry {
+        TaskTelemetry {
+            latency_ms,
+            cache_tier: self.cache_tier,
+            route_used: self.route_used.clone(),
+            publisher: Some(self.publisher.as_str().to_string()),
+            browser_opens: self.browser_opens,
+            manual_interventions: self.manual_interventions,
+            unexpected_events: self.unexpected_events.clone(),
+            coalesced: self.coalesced,
+        }
+    }
+}
+
+struct InflightGuard<'a> {
+    fetcher: &'a Fetcher,
+    key: String,
+    notify: Option<Arc<watch::Sender<bool>>>,
+}
+
+impl<'a> InflightGuard<'a> {
+    fn finish(&mut self) {
+        if let Some(notify) = self.notify.take() {
+            self.fetcher
+                .inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.key);
+            notify.send_replace(true);
+        }
+    }
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+struct TempGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+    fn defuse(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+pub struct Fetcher {
+    config: Arc<Config>,
+    client: reqwest::Client,
+    tdm_client: reqwest::Client,
+    limiter: Arc<RateLimiters>,
+    ledger: Arc<Ledger>,
+    vault: Arc<SessionVault>,
+    institution: Arc<InstitutionClient>,
+    events: Arc<EventBus>,
+    jobs: Arc<JobManager>,
+    browser_manager: Arc<BrowserManager>,
+    verify_sem: Arc<Semaphore>,
+    cost_spent_usd: Arc<std::sync::Mutex<f64>>,
+    inflight: Arc<std::sync::Mutex<HashMap<String, Arc<watch::Sender<bool>>>>>,
+    recent_results: Arc<std::sync::Mutex<HashMap<String, (PaperResult, Instant)>>>,
+}
+
+impl Fetcher {
+    pub fn new(config: Config) -> Result<Self> {
+        let vault = Arc::new(SessionVault::open(config.session_vault_path())?);
+        let events = Arc::new(EventBus::new());
+        let browser_manager = Arc::new(BrowserManager::start_with_vault(
+            &config,
+            events.clone(),
+            vault.clone(),
+        ));
+        Self::build_with_components(config, events, vault, browser_manager)
+    }
+
+    /// Construct a `Fetcher` with an injected `BrowserBackend` (for
+    /// deterministic mock tests without launching a real Chromium binary).
+    pub fn with_browser_backend(
+        config: Config,
+        backend: Arc<dyn BrowserBackend>,
+    ) -> Result<Self> {
+        let vault = Arc::new(SessionVault::open(config.session_vault_path())?);
+        let events = Arc::new(EventBus::new());
+        let browser_manager = Arc::new(BrowserManager::with_backend(
+            &config,
+            events.clone(),
+            vault.clone(),
+            backend,
+        ));
+        Self::build_with_components(config, events, vault, browser_manager)
+    }
+
+    fn build_with_components(
+        config: Config,
+        events: Arc<EventBus>,
+        vault: Arc<SessionVault>,
+        browser_manager: Arc<BrowserManager>,
+    ) -> Result<Self> {
+        let client = crate::http::build_client()?;
+        let tdm_client = crate::http::build_no_redirect_client()?;
+        let limiter = Arc::new(RateLimiters::new(
+            config.max_global_concurrency,
+            config.max_host_concurrency,
+            config.host_min_interval,
+        ));
+        limiter.set_host_interval("pmc.ncbi.nlm.nih.gov", Duration::from_millis(1500));
+        limiter.set_host_interval("eutils.ncbi.nlm.nih.gov", Duration::from_millis(600));
+        limiter.set_host_interval("www.ebi.ac.uk", Duration::from_millis(1000));
+        let ledger = Arc::new(Ledger::open(&config.ledger_path())?);
+        let jobs = Arc::new(JobManager::open(&config.data_dir, Some(events.clone()))?);
+        let institution = Arc::new(InstitutionClient::new_with_vault(
+            &config,
+            Some(events.clone()),
+            vault.clone(),
+        )?);
+        let webvpn_host = institution.webvpn_host().to_string();
+        for (host, until_epoch, reason) in ledger.active_cooldowns(now_epoch_secs())? {
+            // Never restore a global cooldown on the WebVPN gateway host.
+            if host.eq_ignore_ascii_case(&webvpn_host) {
+                continue;
+            }
+            let remaining = until_epoch.saturating_sub(now_epoch_secs()).max(1) as u64;
+            limiter.block_host(&host, Duration::from_secs(remaining), &reason);
+            let until_ms = (until_epoch.max(0) as u64).saturating_mul(1000);
+            events.host_blocked(&host, until_ms, &reason);
+            let pub_id = publishers::classify_publisher_host(&host).map(PublisherId::as_str);
+            events.host_cooldown(&host, pub_id, Some("direct"), until_ms, &reason, true);
+        }
+        if let Ok(summary_val) = serde_json::to_value(vault.summary()) {
+            events.session_vault_status(summary_val);
+        }
+        std::fs::create_dir_all(&config.output_dir)?;
+        std::fs::create_dir_all(config.temp_dir())?;
+        Ok(Self {
+            config: Arc::new(config),
+            client,
+            tdm_client,
+            limiter,
+            ledger,
+            vault,
+            institution,
+            events,
+            jobs,
+            browser_manager,
+            verify_sem: Arc::new(Semaphore::new(VERIFY_CONCURRENCY)),
+            cost_spent_usd: Arc::new(std::sync::Mutex::new(0.0)),
+            inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            recent_results: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        })
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    pub fn institution(&self) -> &InstitutionClient {
+        &self.institution
+    }
+
+    pub fn events(&self) -> &Arc<EventBus> {
+        &self.events
+    }
+
+    pub fn job_manager(&self) -> &Arc<JobManager> {
+        &self.jobs
+    }
+
+    pub fn browser_manager(&self) -> &Arc<BrowserManager> {
+        &self.browser_manager
+    }
+
+    pub fn session_vault(&self) -> &Arc<SessionVault> {
+        &self.vault
+    }
+
+    /// Control a persistent batch job (`Pause` / `Resume` / `Cancel` / `RetryFailed`).
+    pub fn control_job(&self, job_id: &str, cmd: JobControlCommand) -> Result<StateJobSummary> {
+        let summary = self.jobs.control_job(job_id, cmd)?;
+        self.events.job_updated(to_domain_job_summary(&summary));
+        Ok(summary)
+    }
+
+    fn cost_spent_usd(&self) -> f64 {
+        *self
+            .cost_spent_usd
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn add_cost_usd(&self, usd: f64) {
+        if usd.is_finite() && usd > 0.0 {
+            let mut spent = self
+                .cost_spent_usd
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *spent += usd;
+        }
+    }
+
+    fn provider_context(&self) -> ProviderContext {
+        ProviderContext {
+            client: self.client.clone(),
+            config: self.config.clone(),
+            limiter: self.limiter.clone(),
+        }
+    }
+
+    /// Resolve candidates without downloading or writing the ledger.
+    pub async fn check(&self, paper: &PaperRef) -> CheckResult {
+        let ctx = self.provider_context();
+        let (mut candidates, attempts, errors) =
+            resolve_all(paper, &ctx, self.config.route_timeout).await;
+        dedupe_and_sort(&mut candidates);
+        let next_action = if candidates.is_empty() {
+            Some("retry_later".to_string())
+        } else {
+            None
+        };
+        let message = if candidates.is_empty() {
+            Some(if errors.is_empty() {
+                "no OA candidate resolved".to_string()
+            } else {
+                errors.join("; ")
+            })
+        } else {
+            None
+        };
+        CheckResult {
+            paper: paper.clone(),
+            candidates,
+            attempts,
+            next_action,
+            message,
+        }
+    }
+
+    pub fn clear_result_cache(&self) {
+        self.recent_results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub async fn shutdown(&self) {
+        self.browser_manager.shutdown().await;
+    }
+
+    pub async fn reload_auth(&self) -> Result<bool> {
+        self.clear_result_cache();
+        let _ = self.ledger.clear_all_negative();
+        self.browser_manager.reset_auth().await;
+        self.institution.reload_auth().await
+    }
+
+    /// Best-effort non-blocking DNS/TLS/HTTP2 connection pre-warming for
+    /// high-frequency OA & institutional metadata hosts (saves ~150-400ms on
+    /// first cold fetch in daemon mode).
+    pub fn prewarm_connections(&self) {
+        let mut urls = vec![
+            format!("{}/works?per-page=1", self.config.openalex_api_base.trim_end_matches('/')),
+            self.config.unpaywall_base.clone(),
+            "https://doi.org".to_string(),
+            self.config.europepmc_base.clone(),
+            self.config.ncbi_eutils_base.clone(),
+        ];
+        if self.config.institution_enabled && self.institution.webvpn_ready() {
+            urls.push(self.institution.webvpn_base().to_string());
+        }
+        prewarm_hosts(self.client.clone(), urls);
+    }
+
+    /// Aggregate secret-free personal session vault, campus/WebVPN, and browser
+    /// lifecycle health report for CLI, daemon JSONL, and Floating HUD.
+    pub async fn session_status(&self) -> SessionStatusReport {
+        self.institution.session_status_report(
+            self.browser_manager.active_sessions(),
+            self.browser_manager.launch_count(),
+        )
+    }
+
+    /// Confirm/execute a pending manual action by `action_id` (used by HUD & daemon).
+    pub async fn confirm_manual_action(&self, action_id: &str) -> Result<serde_json::Value> {
+        let pending = self.events.get_manual_action(action_id);
+        let req = ManualUnlockRequest {
+            action_id: Some(action_id.to_string()),
+            doi: pending.as_ref().and_then(|a| a.doi.clone()),
+            url: pending.as_ref().map(|a| a.url.clone()),
+            publisher: pending.as_ref().and_then(|a| a.publisher.clone()),
+            channel: pending.as_ref().map(|a| a.channel.clone()),
+            scope: pending.as_ref().and_then(|a| a.scope.clone()),
+            timeout_secs: pending.as_ref().and_then(|a| a.timeout_secs),
+            ..Default::default()
+        };
+        self.trigger_manual_unlock(req).await
+    }
+
+    /// Trigger a one-shot manual unlock from CLI, Daemon JSONL, or Floating HUD.
+    ///
+    /// - For `channel == "webvpn"`, performs single-flight interactive WebVPN
+    ///   login, reloads the vault/jar, and if a paper/DOI is present immediately
+    ///   re-fetches and verifies the paper.
+    /// - For publisher SSO / legal challenge, invokes `BrowserManager`'s
+    ///   one-shot unlock state machine, persists captured cookies into
+    ///   `SessionVault` + `InstitutionClient`, strictly verifies the downloaded
+    ///   document, and returns the resulting `PaperResult` JSON.
+    /// - Refuses confirmed `NOT_ENTITLED` with 0 browser launches.
+    pub async fn trigger_manual_unlock(&self, req: ManualUnlockRequest) -> Result<serde_json::Value> {
+        let pending_task = req
+            .action_id
+            .as_deref()
+            .and_then(|id| self.browser_manager.pending_manual_task(id));
+        let pending_meta = req
+            .action_id
+            .as_deref()
+            .and_then(|id| self.events.get_manual_action(id));
+
+        let channel = req
+            .channel
+            .clone()
+            .or_else(|| pending_task.as_ref().map(|t| t.channel.clone()))
+            .or_else(|| pending_meta.as_ref().map(|a| a.channel.clone()))
+            .unwrap_or_else(|| "browser".to_string());
+
+        let timeout = req
+            .timeout_secs
+            .map(Duration::from_secs)
+            .or_else(|| pending_task.as_ref().map(|t| t.timeout))
+            .unwrap_or(self.config.manual_unlock_timeout);
+
+        // Channel 1: One-shot WebVPN login
+        if channel.eq_ignore_ascii_case("webvpn") {
+            let action_id = req
+                .action_id
+                .clone()
+                .unwrap_or_else(|| format!("webvpn-{}", Uuid::new_v4().simple()));
+            let scope = format!("webvpn:{}", self.institution.school_id());
+            let login_url = self.institution.login_url();
+            self.events.manual_started(
+                &action_id,
+                req.doi.as_deref(),
+                Some(&scope),
+                Some(self.institution.school_name()),
+                Some(&login_url),
+                Some("opening one-shot WebVPN login browser"),
+            );
+            match self.institution.login_webvpn_once(timeout).await {
+                Ok(_path) => {
+                    self.clear_result_cache();
+                    let _ = self.ledger.clear_all_negative();
+                    let probe = self.institution.probe().await;
+                    self.events.manual_resolved(
+                        &action_id,
+                        req.doi.as_deref(),
+                        Some(&scope),
+                        Some(self.institution.school_name()),
+                        Some("WebVPN session unlocked and persisted"),
+                    );
+                    if let Some(paper) = paper_from_manual_request(&req, pending_task.as_ref()) {
+                        let mut opts = FetchOptions::default();
+                        opts.cache_tier_hint = CacheTier::WarmDaemon;
+                        opts.allow_institution = Some(true);
+                        let mut result = self
+                            .fetch_paper_with_options(paper, "manual-webvpn", opts)
+                            .await;
+                        result.telemetry.manual_interventions =
+                            result.telemetry.manual_interventions.saturating_add(1);
+                        return Ok(serde_json::json!({
+                            "ok": result.status.is_success(),
+                            "channel": "webvpn",
+                            "probe": probe,
+                            "result": result,
+                        }));
+                    }
+                    return Ok(serde_json::json!({
+                        "ok": probe.session_valid || probe.ticket_present,
+                        "channel": "webvpn",
+                        "probe": probe,
+                    }));
+                }
+                Err(error) => {
+                    self.events.manual_timeout(
+                        &action_id,
+                        req.doi.as_deref(),
+                        Some(&scope),
+                        Some(&error.to_string()),
+                    );
+                    return Err(error);
+                }
+            }
+        }
+
+        // Guard: NEVER launch browser for confirmed NOT_ENTITLED
+        let doi = req
+            .doi
+            .clone()
+            .or_else(|| req.paper.as_ref().and_then(|p| p.doi.clone()))
+            .or_else(|| pending_task.as_ref().and_then(|t| t.doi.clone()))
+            .or_else(|| pending_meta.as_ref().and_then(|a| a.doi.clone()));
+        if doi
+            .as_deref()
+            .is_some_and(|d| self.browser_manager.is_not_entitled(d))
+        {
+            return Err(FetchError::NotEntitled {
+                publisher: req
+                    .publisher
+                    .clone()
+                    .or_else(|| doi.as_deref().map(|d| classify_publisher(Some(d), None).as_str().to_string())),
+                reason: "confirmed NOT_ENTITLED; manual unlock is suppressed".to_string(),
+            });
+        }
+
+        let started = Instant::now();
+        let paper = paper_from_manual_request(&req, pending_task.as_ref()).unwrap_or_else(|| {
+            PaperRef {
+                doi: doi.clone(),
+                input: doi.clone().or_else(|| req.url.clone()),
+                ..Default::default()
+            }
+        });
+        let mut tracker = TaskTracker::new(&paper, &FetchOptions {
+            cache_tier_hint: CacheTier::WarmDaemon,
+            ..Default::default()
+        });
+        if let Some(url) = req.url.as_deref() {
+            tracker.refine_publisher(url);
+        }
+
+        let outcome = self.browser_manager.manual_unlock_from_request(&req).await;
+        let unlocked_scope = req
+            .scope
+            .clone()
+            .or_else(|| pending_task.as_ref().map(|t| t.scope.clone()))
+            .or_else(|| pending_meta.as_ref().and_then(|a| a.scope.clone()))
+            .unwrap_or_else(|| format!("publisher:{}", tracker.publisher.as_str()));
+        let succeeded = matches!(outcome, ManualUnlockOutcome::Fetched { .. });
+        let result = self
+            .finalize_manual_outcome(&paper, "manual-unlock", outcome, &mut tracker, started)
+            .await;
+
+        // Publisher-Grouped Unlock Cascade: when 1 unlock succeeds for `scope`,
+        // immediately sync the representative unlocked paper into matching active
+        // jobs (so it transitions to Ready) and drain + cascade ALL remaining
+        // waiting papers in that publisher group in parallel using the freshly
+        // persisted SessionVault cookies (0 extra browser opens, 0 extra manual
+        // interventions)!
+        if succeeded {
+            let cascaded = self
+                .cascade_unlocked_scope(&unlocked_scope, &paper, &result)
+                .await;
+            if !cascaded.is_empty() {
+                return Ok(serde_json::json!({
+                    "ok": result.status.is_success(),
+                    "result": result,
+                    "scope": unlocked_scope,
+                    "cascaded_count": cascaded.len(),
+                    "cascaded_results": cascaded,
+                }));
+            }
+        } else {
+            let rep_key = paper.key();
+            for job_summary in self.jobs.list_summaries() {
+                if self
+                    .jobs
+                    .get_job(&job_summary.job_id)
+                    .is_some_and(|j| j.papers.contains_key(&rep_key))
+                {
+                    let _ = self.sync_job_paper_result(&job_summary.job_id, &paper, &result);
+                }
+            }
+        }
+        Ok(serde_json::to_value(result)?)
+    }
+
+    async fn cascade_unlocked_scope(
+        &self,
+        scope: &str,
+        representative_paper: &PaperRef,
+        representative_result: &PaperResult,
+    ) -> Vec<PaperResult> {
+        let exclude_paper_key = representative_paper.key();
+        let mut waiting: Vec<(String, PaperRef)> = Vec::new();
+        for job_summary in self.jobs.list_summaries() {
+            if let Ok(papers) = self.jobs.drain_waiting_for_scope(&job_summary.job_id, scope) {
+                let mut touched_rep = false;
+                for p in papers {
+                    if p.key() == exclude_paper_key {
+                        touched_rep = true;
+                    } else {
+                        waiting.push((job_summary.job_id.clone(), p));
+                    }
+                }
+                if touched_rep
+                    || self
+                        .jobs
+                        .get_job(&job_summary.job_id)
+                        .is_some_and(|j| j.papers.contains_key(&exclude_paper_key))
+                {
+                    let _ = self.sync_job_paper_result(
+                        &job_summary.job_id,
+                        representative_paper,
+                        representative_result,
+                    );
+                }
+            }
+        }
+        if waiting.is_empty() {
+            return Vec::new();
+        }
+        self.institution.sync_vault_into_jar();
+        let concurrency = self.config.max_batch_concurrency.max(1);
+        stream::iter(waiting)
+            .map(|(job_id, paper)| async move {
+                let opts = FetchOptions {
+                    interactive_manual: false,
+                    cache_tier_hint: CacheTier::WarmDaemon,
+                    allow_institution: None,
+                    allow_browser: None,
+                    ..Default::default()
+                };
+                let res = self.fetch_paper_with_options(paper.clone(), &job_id, opts).await;
+                let _ = self.sync_job_paper_result(&job_id, &paper, &res);
+                res
+            })
+            .buffer_unordered(concurrency)
+            .collect()
+            .await
+    }
+
+    fn recent_result(&self, key: &str) -> Option<PaperResult> {
+        let mut recent = self
+            .recent_results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((result, at)) = recent.get(key) {
+            if at.elapsed() <= RECENT_RESULT_TTL {
+                return Some(result.clone());
+            }
+            recent.remove(key);
+        }
+        None
+    }
+
+    fn remember_result(&self, key: &str, result: PaperResult) {
+        if result.artifact.is_some() {
+            return;
+        }
+        let mut recent = self
+            .recent_results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if recent.len() > 512 {
+            recent.retain(|_, (_, at)| at.elapsed() <= RECENT_RESULT_TTL);
+        }
+        recent.insert(key.to_string(), (result, Instant::now()));
+    }
+
+    pub async fn fetch_paper(&self, paper: PaperRef, job_id: &str) -> PaperResult {
+        self.fetch_paper_with_options(paper, job_id, FetchOptions::default())
+            .await
+    }
+
+    pub async fn fetch_paper_with_options(
+        &self,
+        paper: PaperRef,
+        job_id: &str,
+        options: FetchOptions,
+    ) -> PaperResult {
+        if self.institution.sync_auth_if_changed() {
+            self.clear_result_cache();
+            let _ = self.ledger.clear_all_negative();
+        }
+        let key = paper.key();
+        // Do not serve cached negative results when the caller explicitly asks
+        // for interactive manual unlock!
+        if !options.interactive_manual {
+            if let Some(mut result) = self.recent_result(&key) {
+                result.telemetry.cache_tier = CacheTier::WarmCache;
+                result.telemetry.latency_ms = 0;
+                result.elapsed_ms = 0;
+                return result;
+            }
+        }
+        let waiter = {
+            let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(notify) = inflight.get(&key) {
+                Some(notify.clone())
+            } else {
+                let (tx, _) = watch::channel(false);
+                inflight.insert(key.clone(), Arc::new(tx));
+                None
+            }
+        };
+        if let Some(notify) = waiter {
+            let mut rx = notify.subscribe();
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            if let Some(mut result) = self.recent_result(&key) {
+                result.telemetry.cache_tier = CacheTier::WarmCache;
+                result.telemetry.coalesced = true;
+                return result;
+            }
+            let mut result = Box::pin(self.fetch_paper_with_options(paper, job_id, options)).await;
+            result.telemetry.coalesced = true;
+            return result;
+        }
+        let mut guard = InflightGuard {
+            fetcher: self,
+            key: key.clone(),
+            notify: Some(
+                self.inflight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let (tx, _) = watch::channel(false);
+                        Arc::new(tx)
+                    }),
+            ),
+        };
+        let result = self.fetch_paper_inner(paper, job_id, options, None).await;
+        self.remember_result(&key, result.clone());
+        guard.finish();
+        result
+    }
+
+    pub async fn fetch_many(&self, papers: Vec<PaperRef>, job_id: &str) -> Vec<PaperResult> {
+        self.fetch_many_with_options(papers, job_id, FetchOptions::default())
+            .await
+    }
+
+    pub async fn fetch_many_with_options(
+        &self,
+        papers: Vec<PaperRef>,
+        job_id: &str,
+        options: FetchOptions,
+    ) -> Vec<PaperResult> {
+        if papers.is_empty() {
+            return Vec::new();
+        }
+        let total = papers.len();
+        let institution_enabled = options
+            .allow_institution
+            .unwrap_or(self.config.institution_enabled);
+        let explicit_institution = institution_enabled
+            && self.institution.requested_mode() != InstitutionMode::Auto;
+
+        // Bulk Metadata Prefetch (Performance Blueprint B2): resolve up to 50
+        // DOIs per OpenAlex filter request before racing so cold batches avoid
+        // N*3 individual metadata API round-trips!
+        let prefetch_map: Arc<HashMap<String, ResolvedPaperMetadata>> =
+            if total >= 2 && !explicit_institution {
+                let ctx = self.provider_context();
+                match resolve_batch_metadata(&papers, &ctx).await {
+                    Ok(items) => {
+                        let mut map = HashMap::with_capacity(items.len());
+                        for item in items {
+                            if let Some(ref doi) = item.doi {
+                                map.insert(format!("doi:{}", doi.to_ascii_lowercase()), item.clone());
+                            }
+                            map.insert(item.query_key.clone(), item);
+                        }
+                        Arc::new(map)
+                    }
+                    Err(_) => Arc::new(HashMap::new()),
+                }
+            } else {
+                Arc::new(HashMap::new())
+            };
+
+        let concurrency = self.config.max_batch_concurrency.max(1);
+        let mut indexed: Vec<(usize, PaperResult)> = stream::iter(papers.into_iter().enumerate())
+            .map(|(idx, mut paper)| {
+                let opts = options.clone();
+                let prefetch = prefetch_map.get(&paper.key()).cloned();
+                if let Some(ref meta) = prefetch {
+                    enrich_paper_from_metadata(&mut paper, meta);
+                }
+                async move {
+                    let res = self
+                        .fetch_paper_with_prefetch(paper, job_id, opts, prefetch)
+                        .await;
+                    (idx, res)
+                }
+            })
+            .buffer_unordered(concurrency)
+            .collect()
+            .await;
+        indexed.sort_by_key(|(idx, _)| *idx);
+        let mut results = Vec::with_capacity(total);
+        for (_, res) in indexed {
+            results.push(res);
+        }
+        results
+    }
+
+    /// Execute a persistent, publisher-scheduled, pause/resume/cancel-capable
+    /// batch job backed by `JobManager` (`state_machine.rs`) with bulk metadata
+    /// prefetch and publisher-grouped one-shot unlock coalescing.
+    pub async fn fetch_batch_job(
+        &self,
+        job_id: Option<String>,
+        name: Option<String>,
+        papers: Vec<PaperRef>,
+        options: FetchOptions,
+    ) -> Result<(StateJobSummary, Vec<PaperResult>)> {
+        let scheduled = schedule_by_publisher(papers);
+        let record = self.jobs.create_job(job_id, name, scheduled.clone(), None)?;
+        let actual_job_id = record.job_id.clone();
+        if let Some(sum) = self.jobs.get_summary(&actual_job_id) {
+            self.events.job_updated(to_domain_job_summary(&sum));
+        }
+
+        let institution_enabled = options
+            .allow_institution
+            .unwrap_or(self.config.institution_enabled);
+        let explicit_institution = institution_enabled
+            && self.institution.requested_mode() != InstitutionMode::Auto;
+
+        let prefetch_map: Arc<HashMap<String, ResolvedPaperMetadata>> =
+            if scheduled.len() >= 2 && !explicit_institution {
+                let ctx = self.provider_context();
+                match resolve_batch_metadata(&scheduled, &ctx).await {
+                    Ok(items) => {
+                        let mut map = HashMap::with_capacity(items.len());
+                        for item in items {
+                            if let Some(ref doi) = item.doi {
+                                map.insert(format!("doi:{}", doi.to_ascii_lowercase()), item.clone());
+                            }
+                            map.insert(item.query_key.clone(), item);
+                        }
+                        Arc::new(map)
+                    }
+                    Err(_) => Arc::new(HashMap::new()),
+                }
+            } else {
+                Arc::new(HashMap::new())
+            };
+
+        let cancel = self
+            .jobs
+            .cancellation_token(&actual_job_id)
+            .unwrap_or_default();
+        let concurrency = self.config.max_batch_concurrency.max(1);
+        let job_id_ref = actual_job_id.clone();
+
+        let mut indexed: Vec<(usize, PaperResult)> = stream::iter(scheduled.into_iter().enumerate())
+            .map(|(idx, mut paper)| {
+                let opts = options.clone();
+                let jid = job_id_ref.clone();
+                let cancel_tok = cancel.clone();
+                let prefetch = prefetch_map.get(&paper.key()).cloned();
+                if let Some(ref meta) = prefetch {
+                    enrich_paper_from_metadata(&mut paper, meta);
+                }
+                async move {
+                    let key = paper.key();
+                    if !self.jobs.wait_if_paused(&jid).await || cancel_tok.is_cancelled() {
+                        let _ = self.jobs.transition_paper(
+                            &jid,
+                            &key,
+                            PaperLifecycleState::Cancelled,
+                            None,
+                            Some("job cancelled".to_string()),
+                            None,
+                            None,
+                        );
+                        self.events.paper_lifecycle(
+                            &key,
+                            paper.doi.as_deref(),
+                            "cancelled",
+                            Some(&jid),
+                            Some("job cancelled"),
+                        );
+                        let mut cancelled = PaperResult::new(&paper);
+                        cancelled.status = OutcomeStatus::Timeout;
+                        cancelled.message = Some("job cancelled".to_string());
+                        return (idx, cancelled);
+                    }
+                    let _ = self.jobs.transition_paper(
+                        &jid,
+                        &key,
+                        PaperLifecycleState::ResolvingMetadata,
+                        Some(LaneMask::OPENALEX),
+                        None,
+                        None,
+                        None,
+                    );
+                    self.events.paper_lifecycle(
+                        &key,
+                        paper.doi.as_deref(),
+                        "resolving_metadata",
+                        Some(&jid),
+                        None,
+                    );
+                    let res = self
+                        .fetch_paper_with_prefetch(paper.clone(), &jid, opts, prefetch)
+                        .await;
+                    let _ = self.sync_job_paper_result(&jid, &paper, &res);
+                    (idx, res)
+                }
+            })
+            .buffer_unordered(concurrency)
+            .collect()
+            .await;
+
+        indexed.sort_by_key(|(idx, _)| *idx);
+        let results: Vec<PaperResult> = indexed.into_iter().map(|(_, r)| r).collect();
+        let summary = self
+            .jobs
+            .get_summary(&actual_job_id)
+            .unwrap_or_else(|| record.summary(crate::events::now_ms()));
+        self.events.job_updated(to_domain_job_summary(&summary));
+        Ok((summary, results))
+    }
+
+    fn sync_job_paper_result(
+        &self,
+        job_id: &str,
+        paper: &PaperRef,
+        result: &PaperResult,
+    ) -> Result<()> {
+        let key = paper.key();
+        if result.status.is_success() {
+            let artifact_path = result
+                .artifact
+                .as_ref()
+                .map(|a| a.path.display().to_string());
+            let _ = self.jobs.transition_paper_with_artifact(
+                job_id,
+                &key,
+                PaperLifecycleState::Ready,
+                None,
+                None,
+                None,
+                None,
+                artifact_path,
+            );
+            self.events.paper_lifecycle(
+                &key,
+                paper.doi.as_deref(),
+                "ready",
+                Some(job_id),
+                result.source.map(|s| s.as_str()),
+            );
+        } else if result.status.is_not_entitled() {
+            let _ = self.jobs.transition_paper(
+                job_id,
+                &key,
+                PaperLifecycleState::NotEntitled,
+                None,
+                result.message.clone(),
+                Some("not_entitled".to_string()),
+                result.next_action.clone(),
+            );
+            self.events.paper_lifecycle(
+                &key,
+                paper.doi.as_deref(),
+                "not_entitled",
+                Some(job_id),
+                result.message.as_deref(),
+            );
+        } else if let Some(ref action) = result.manual_action {
+            if let Ok(enq) = self.jobs.register_manual_required(
+                job_id,
+                &key,
+                action.scope.as_deref(),
+                &action.channel,
+                &action.reason,
+                &action.url,
+            ) {
+                self.events.manual_group_updated(
+                    &action.action_id,
+                    &enq.group.scope,
+                    Some(&enq.group.publisher),
+                    &enq.group.representative_url,
+                    enq.group.waiting_dois.clone(),
+                );
+            }
+            self.events.paper_lifecycle(
+                &key,
+                paper.doi.as_deref(),
+                "manual_required",
+                Some(job_id),
+                Some(&action.reason),
+            );
+        } else {
+            let _ = self.jobs.transition_paper(
+                job_id,
+                &key,
+                PaperLifecycleState::Failed,
+                None,
+                result.message.clone(),
+                Some(result.status.as_str().to_ascii_lowercase()),
+                result.next_action.clone(),
+            );
+            self.events.paper_lifecycle(
+                &key,
+                paper.doi.as_deref(),
+                "failed",
+                Some(job_id),
+                result.message.as_deref(),
+            );
+        }
+        if let Some(sum) = self.jobs.get_summary(job_id) {
+            self.events.job_updated(to_domain_job_summary(&sum));
+        }
+        Ok(())
+    }
+
+    async fn fetch_paper_with_prefetch(
+        &self,
+        paper: PaperRef,
+        job_id: &str,
+        options: FetchOptions,
+        prefetch: Option<ResolvedPaperMetadata>,
+    ) -> PaperResult {
+        if self.institution.sync_auth_if_changed() {
+            self.clear_result_cache();
+            let _ = self.ledger.clear_all_negative();
+        }
+        let key = paper.key();
+        if !options.interactive_manual {
+            if let Some(mut result) = self.recent_result(&key) {
+                result.telemetry.cache_tier = CacheTier::WarmCache;
+                result.telemetry.latency_ms = 0;
+                result.elapsed_ms = 0;
+                return result;
+            }
+        }
+        let waiter = {
+            let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(notify) = inflight.get(&key) {
+                Some(notify.clone())
+            } else {
+                let (tx, _) = watch::channel(false);
+                inflight.insert(key.clone(), Arc::new(tx));
+                None
+            }
+        };
+        if let Some(notify) = waiter {
+            let mut rx = notify.subscribe();
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            if let Some(mut result) = self.recent_result(&key) {
+                result.telemetry.cache_tier = CacheTier::WarmCache;
+                result.telemetry.coalesced = true;
+                return result;
+            }
+            let mut result = Box::pin(self.fetch_paper_with_options(paper, job_id, options)).await;
+            result.telemetry.coalesced = true;
+            return result;
+        }
+        let mut guard = InflightGuard {
+            fetcher: self,
+            key: key.clone(),
+            notify: Some(
+                self.inflight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let (tx, _) = watch::channel(false);
+                        Arc::new(tx)
+                    }),
+            ),
+        };
+        let result = self
+            .fetch_paper_inner(paper, job_id, options, prefetch)
+            .await;
+        self.remember_result(&key, result.clone());
+        guard.finish();
+        result
+    }
+
+    async fn fetch_paper_inner(
+        &self,
+        paper: PaperRef,
+        job_id: &str,
+        options: FetchOptions,
+        prefetch: Option<ResolvedPaperMetadata>,
+    ) -> PaperResult {
+        let started = Instant::now();
+        let mut result = PaperResult::new(&paper);
+        let mut tracker = TaskTracker::new(&paper, &options);
+        self.events.paper_status(
+            paper.key(),
+            paper.doi.clone(),
+            "resolving",
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        // Lane 0: Local verified artifact wins with 0 network and 0 browser opens.
+        if let Some(artifact) = self.local_artifact(&paper).await {
+            tracker.cache_tier = CacheTier::LocalReuse;
+            tracker.route_used = Some("local".to_string());
+            result.status = OutcomeStatus::FoundLocal;
+            result.source = Some(ProviderId::Local);
+            result.format_info = Some(FormatAdaptationInfo {
+                original_format: Some(artifact.format),
+                pdf_origin: (artifact.format == Format::Pdf)
+                    .then(|| "native_publisher_pdf".to_string()),
+                synthesized_pdf_path: None,
+                canonical_json_path: None,
+                fulltext_md_path: None,
+                paperforge_ready: artifact.format == Format::Pdf,
+                si_paths: Vec::new(),
+            });
+            result.artifact = Some(artifact);
+            result.elapsed_ms = started.elapsed().as_millis() as u64;
+            result.telemetry = tracker.to_telemetry(result.elapsed_ms);
+            self.record_result(job_id, &paper, &result);
+            return result;
+        }
+
+        let institution_enabled = options
+            .allow_institution
+            .unwrap_or(self.config.institution_enabled);
+        let browser_enabled = options.allow_browser.unwrap_or(self.config.browser_enabled);
+        let interactive_manual = options.interactive_manual || self.config.manual_unlock_enabled;
+
+        // Lane 1: Resolve OA fast providers, TDM APIs, and institutional routes concurrently.
+        let ctx = self.provider_context();
+        let deadline = tokio::time::Instant::now() + self.config.automated_deadline;
+        let mut errors: Vec<String> = Vec::new();
+        let mut terminal: Vec<OutcomeStatus> = Vec::new();
+        let mut next_action: Option<String> = None;
+        let mut failure_messages: Vec<String> = Vec::new();
+        let mut tried_urls: HashSet<String> = HashSet::new();
+        let mut webvpn_to_direct: HashMap<String, String> = HashMap::new();
+        let explicit_institution = institution_enabled
+            && paper.doi.is_some()
+            && self.institution.requested_mode() != InstitutionMode::Auto;
+        let mut fast_has_ncbi_pmc = false;
+        let mut combined_candidates: Vec<Candidate> = Vec::new();
+
+        if explicit_institution {
+            self.collect_institution_candidates(
+                &paper,
+                &mut combined_candidates,
+                &mut webvpn_to_direct,
+                &mut terminal,
+                &mut next_action,
+                &mut failure_messages,
+                &mut tracker,
+            )
+            .await;
+        } else {
+            let prefetch_has_candidates = prefetch
+                .as_ref()
+                .is_some_and(|m| !m.candidates.is_empty());
+            let (mut fast_candidates, fast_attempts, fast_errors, institution_result) =
+                if prefetch_has_candidates {
+                    // Bulk prefetch already returned OpenAlex/Crossref OA & PMC
+                    // candidates — skip redundant per-DOI OpenAlex API call!
+                    let mut seeded = prefetch
+                        .as_ref()
+                        .map(|m| m.candidates.clone())
+                        .unwrap_or_default();
+                    let (tdm_res, inst_res) = tokio::join!(
+                        run_provider(
+                            ProviderId::Elsevier,
+                            providers::tdm::resolve(&paper, &ctx),
+                            self.config.route_timeout,
+                        ),
+                        async {
+                            if institution_enabled && paper.doi.is_some() {
+                                Some(self.institution.candidates(&paper, &self.client).await)
+                            } else {
+                                None
+                            }
+                        }
+                    );
+                    let (tdm_cands, tdm_attempts, tdm_errors) =
+                        collect_provider_outputs(vec![tdm_res]);
+                    seeded.extend(tdm_cands);
+                    (seeded, tdm_attempts, tdm_errors, inst_res)
+                } else {
+                    let fast_future = resolve_fast(&paper, &ctx, self.config.route_timeout);
+                    let institution_future = async {
+                        if institution_enabled && paper.doi.is_some() {
+                            Some(self.institution.candidates(&paper, &self.client).await)
+                        } else {
+                            None
+                        }
+                    };
+                    let ((fc, fa, fe), ir) = tokio::join!(fast_future, institution_future);
+                    (fc, fa, fe, ir)
+                };
+            for attempt in &fast_attempts {
+                result.attempts.push(attempt.clone());
+                self.record_attempt(job_id, &paper, attempt);
+            }
+            errors.extend(fast_errors);
+            // Zero-network direct preprint routes (arXiv, bioRxiv/medRxiv)
+            fast_candidates.extend(providers::preprints::resolve_fast_preprints(&paper));
+            adjust_tdm_priorities(&mut fast_candidates, tracker.publisher);
+            dedupe_and_sort(&mut fast_candidates);
+            fast_has_ncbi_pmc = fast_candidates
+                .iter()
+                .any(|candidate| candidate.provider == ProviderId::NcbiPmc);
+            combined_candidates.extend(fast_candidates);
+            if let Some(inst_res) = institution_result {
+                self.apply_institution_result(
+                    &paper,
+                    inst_res,
+                    &mut combined_candidates,
+                    &mut webvpn_to_direct,
+                    &mut terminal,
+                    &mut next_action,
+                    &mut failure_messages,
+                    &mut tracker,
+                );
+            }
+        }
+        dedupe_and_sort(&mut combined_candidates);
+        if let Some(artifact) = self
+            .race_candidates(
+                &paper,
+                job_id,
+                &mut result,
+                combined_candidates,
+                deadline,
+                &mut tried_urls,
+                &webvpn_to_direct,
+                &mut terminal,
+                &mut next_action,
+                &mut failure_messages,
+                &mut tracker,
+            )
+            .await
+        {
+            return self
+                .finish_success(job_id, &paper, result, artifact, started, &mut tracker)
+                .await;
+        }
+
+        // Lane 2: NCBI PMC JATS XML fallback (OA/auto mode only, when not already checked).
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !explicit_institution && !remaining.is_zero() && !fast_has_ncbi_pmc {
+            let timeout = self.config.route_timeout.min(remaining);
+            let (mut epmc_candidates, epmc_attempts, epmc_errors) =
+                resolve_ncbi_pmc(&paper, &ctx, timeout).await;
+            for attempt in &epmc_attempts {
+                result.attempts.push(attempt.clone());
+                self.record_attempt(job_id, &paper, attempt);
+            }
+            errors.extend(epmc_errors);
+            dedupe_and_sort(&mut epmc_candidates);
+            if let Some(artifact) = self
+                .race_candidates(
+                    &paper,
+                    job_id,
+                    &mut result,
+                    epmc_candidates,
+                    deadline,
+                    &mut tried_urls,
+                    &webvpn_to_direct,
+                    &mut terminal,
+                    &mut next_action,
+                    &mut failure_messages,
+                    &mut tracker,
+                )
+                .await
+            {
+                return self
+                    .finish_success(
+                        job_id,
+                        &paper,
+                        result,
+                        artifact,
+                        started,
+                        &mut tracker,
+                    )
+                    .await;
+            }
+        }
+
+        // Guard: if genuine institutional non-entitlement is already confirmed,
+        // NEVER invoke browser lane or one-shot manual unlock!
+        let confirmed_not_entitled = tracker.confirmed_not_entitled.is_some()
+            || paper
+                .doi
+                .as_deref()
+                .is_some_and(|d| self.browser_manager.is_not_entitled(d));
+
+        // Lane 3: Authenticated persistent browser session lane (opt-in, never on NOT_ENTITLED).
+        if browser_enabled && !confirmed_not_entitled {
+            if let Some(doi) = paper.doi.as_deref() {
+                self.events.route_decision(
+                    &paper.key(),
+                    "browser_session",
+                    Some("browser"),
+                    "attempting authenticated persistent browser session",
+                );
+                let launches_before = self.browser_manager.launch_count();
+                let resolution = self.browser_manager.resolve(doi).await;
+                let launches_delta = self
+                    .browser_manager
+                    .launch_count()
+                    .saturating_sub(launches_before) as u32;
+                tracker.browser_opens = tracker.browser_opens.saturating_add(launches_delta);
+
+                match resolution {
+                    Ok(res) => {
+                        if let Some(ref url) = res.final_url {
+                            tracker.refine_publisher(url);
+                        }
+                        let attempt_status = match res.status {
+                            BrowserStatus::Challenge => AttemptStatus::Blocked,
+                            BrowserStatus::NotEntitled => AttemptStatus::Rejected,
+                            BrowserStatus::Error => AttemptStatus::NetworkError,
+                            _ => AttemptStatus::Skipped,
+                        };
+                        let attempt = Attempt {
+                            provider: ProviderId::Browser,
+                            url: redact_url(res.final_url.as_deref().unwrap_or("")),
+                            status: attempt_status,
+                            http_status: None,
+                            elapsed_ms: 0,
+                            bytes: 0,
+                            reason: res.message.clone().unwrap_or_default(),
+                        };
+                        result.attempts.push(attempt.clone());
+                        self.record_attempt(job_id, &paper, &attempt);
+
+                        match res.status {
+                            BrowserStatus::CandidateFound => {
+                                let target_url = res
+                                    .pdf_url
+                                    .clone()
+                                    .or_else(|| res.html_available.then(|| res.final_url.clone()).flatten());
+                                if let Some(target_url) = target_url {
+                                    match self
+                                        .browser_manager
+                                        .fetch_document_with_opens(&target_url)
+                                        .await
+                                    {
+                                        Ok((doc, opens)) => {
+                                            tracker.browser_opens =
+                                                tracker.browser_opens.saturating_add(opens);
+                                            self.institution.sync_vault_into_jar();
+                                            let outcome = self
+                                                .verify_and_save_browser_document(
+                                                    &paper,
+                                                    doc,
+                                                    ProviderId::Browser,
+                                                )
+                                                .await;
+                                            match outcome {
+                                                DownloadOutcome::Success { artifact, .. } => {
+                                                    tracker.route_used =
+                                                        Some("browser:session".to_string());
+                                                    return self
+                                                        .finish_success(
+                                                            job_id,
+                                                            &paper,
+                                                            result,
+                                                            artifact,
+                                                            started,
+                                                            &mut tracker,
+                                                        )
+                                                        .await;
+                                                }
+                                                DownloadOutcome::Failure {
+                                                    status,
+                                                    outcome,
+                                                    reason,
+                                                    ..
+                                                } => {
+                                                    let a = Attempt {
+                                                        provider: ProviderId::Browser,
+                                                        url: redact_url(&target_url),
+                                                        status,
+                                                        http_status: Some(200),
+                                                        elapsed_ms: 0,
+                                                        bytes: 0,
+                                                        reason: reason.clone(),
+                                                    };
+                                                    result.attempts.push(a.clone());
+                                                    self.record_attempt(job_id, &paper, &a);
+                                                    terminal.push(outcome);
+                                                    failure_messages.push(reason);
+                                                }
+                                            }
+                                        }
+                                        Err(error) => {
+                                            let msg = error.to_string();
+                                            tracker.record_unexpected(
+                                                &self.events,
+                                                "browser_fetch_error",
+                                                &msg,
+                                            );
+                                            failure_messages.push(format!("browser fetch: {msg}"));
+                                        }
+                                    }
+                                }
+                            }
+                            BrowserStatus::NotEntitled => {
+                                let msg = res.message.unwrap_or_else(|| {
+                                    "browser confirmed institution lacks subscription".to_string()
+                                });
+                                self.browser_manager.mark_not_entitled(doi);
+                                tracker.confirmed_not_entitled = Some(msg.clone());
+                                tracker.manual_opportunity = None;
+                                terminal.push(OutcomeStatus::NotEntitled);
+                                failure_messages.push(msg);
+                                next_action = Some("request_author".to_string());
+                            }
+                            BrowserStatus::NeedsLogin => {
+                                let target_url = res
+                                    .final_url
+                                    .clone()
+                                    .unwrap_or_else(|| format!("https://doi.org/{doi}"));
+                                let target_url = linkinghub_to_sciencedirect(&target_url)
+                                    .unwrap_or(target_url);
+                                let msg = res
+                                    .message
+                                    .clone()
+                                    .unwrap_or_else(|| "browser session requires institutional login".to_string());
+                                tracker.note_manual(build_manual_opportunity(
+                                    &target_url,
+                                    tracker.publisher,
+                                    "publisher_sso",
+                                    ManualUnlockKind::PublisherSso,
+                                    &msg,
+                                ));
+                                terminal.push(OutcomeStatus::NeedsLogin);
+                                failure_messages.push(msg);
+                                if next_action.is_none() {
+                                    next_action = Some("login".to_string());
+                                }
+                            }
+                            BrowserStatus::Challenge => {
+                                let target_url = res
+                                    .final_url
+                                    .clone()
+                                    .unwrap_or_else(|| format!("https://doi.org/{doi}"));
+                                let msg = res
+                                    .message
+                                    .clone()
+                                    .unwrap_or_else(|| "browser verification challenge requires one-time human action".to_string());
+                                tracker.record_unexpected(&self.events, "browser_challenge", &msg);
+                                tracker.note_manual(build_manual_opportunity(
+                                    &target_url,
+                                    tracker.publisher,
+                                    "challenge",
+                                    ManualUnlockKind::Challenge,
+                                    &msg,
+                                ));
+                                terminal.push(OutcomeStatus::Challenge);
+                                failure_messages.push(msg);
+                                if next_action.is_none() {
+                                    next_action = Some("login".to_string());
+                                }
+                            }
+                            BrowserStatus::Unsupported => {
+                                if let Some(message) = res.message {
+                                    failure_messages.push(message);
+                                }
+                                terminal.push(OutcomeStatus::NoOaVersion);
+                            }
+                            BrowserStatus::Error => {
+                                if let Some(message) = res.message {
+                                    tracker.record_unexpected(
+                                        &self.events,
+                                        "browser_error",
+                                        &message,
+                                    );
+                                    failure_messages.push(format!("browser: {message}"));
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let msg = error.to_string();
+                        tracker.record_unexpected(&self.events, "browser_error", &msg);
+                        failure_messages.push(format!("browser: {msg}"));
+                    }
+                }
+            }
+        }
+
+        // Lane 4: One-Shot Manual Unlock (ONLY for solvable conditions; NEVER for confirmed NOT_ENTITLED).
+        let still_not_entitled = tracker.confirmed_not_entitled.is_some()
+            || paper
+                .doi
+                .as_deref()
+                .is_some_and(|d| self.browser_manager.is_not_entitled(d));
+
+        if !still_not_entitled {
+            if let Some(opp) = tracker.manual_opportunity.clone() {
+                let manual_timeout = options
+                    .manual_timeout_secs
+                    .map(Duration::from_secs)
+                    .unwrap_or(self.config.manual_unlock_timeout);
+
+                if interactive_manual {
+                    // One-shot WebVPN login integrated directly into fetch!
+                    if opp.kind == ManualUnlockKind::WebVpnLogin && institution_enabled {
+                        tracker.manual_interventions =
+                            tracker.manual_interventions.saturating_add(1);
+                        self.events.route_decision(
+                            &paper.key(),
+                            "manual_webvpn_login",
+                            Some("institution_webvpn"),
+                            "invoking one-shot WebVPN login",
+                        );
+                        match self.institution.login_webvpn_once(manual_timeout).await {
+                            Ok(_) => {
+                                let mut retry_candidates = Vec::new();
+                                let mut retry_map = HashMap::new();
+                                self.collect_institution_candidates(
+                                    &paper,
+                                    &mut retry_candidates,
+                                    &mut retry_map,
+                                    &mut terminal,
+                                    &mut next_action,
+                                    &mut failure_messages,
+                                    &mut tracker,
+                                )
+                                .await;
+                                let retry_deadline = tokio::time::Instant::now()
+                                    + self.config.automated_deadline;
+                                let mut retry_tried = HashSet::new();
+                                if let Some(artifact) = self
+                                    .race_candidates(
+                                        &paper,
+                                        job_id,
+                                        &mut result,
+                                        retry_candidates,
+                                        retry_deadline,
+                                        &mut retry_tried,
+                                        &retry_map,
+                                        &mut terminal,
+                                        &mut next_action,
+                                        &mut failure_messages,
+                                        &mut tracker,
+                                    )
+                                    .await
+                                {
+                                    return self
+                                        .finish_success(
+                                            job_id,
+                                            &paper,
+                                            result,
+                                            artifact,
+                                            started,
+                                            &mut tracker,
+                                        )
+                                        .await;
+                                }
+                            }
+                            Err(error) => {
+                                terminal.push(OutcomeStatus::ManualTimeout);
+                                failure_messages.push(format!("WebVPN one-shot login failed: {error}"));
+                                next_action = Some("login".to_string());
+                            }
+                        }
+                    } else {
+                        // One-shot Publisher SSO / Legal Challenge unlock in single persistent browser
+                        self.events.route_decision(
+                            &paper.key(),
+                            "manual_unlock",
+                            Some("browser"),
+                            &opp.reason,
+                        );
+                        let task = ManualUnlockTask {
+                            action_id: None,
+                            paper_key: paper.key(),
+                            doi: paper.doi.clone(),
+                            url: opp.url.clone(),
+                            publisher: Some(opp.publisher.as_str().to_string()),
+                            channel: opp.channel.clone(),
+                            scope: opp.scope.clone(),
+                            scope_domains: opp.scope_domains.clone(),
+                            kind: opp.kind,
+                            reason: opp.reason.clone(),
+                            timeout: manual_timeout,
+                        };
+                        let outcome = self.browser_manager.manual_unlock_and_fetch(task).await;
+                        return self
+                            .finalize_manual_outcome_into(
+                                &paper,
+                                job_id,
+                                result,
+                                outcome,
+                                &mut tracker,
+                                started,
+                            )
+                            .await;
+                    }
+                } else {
+                    // Non-interactive / HUD mode: NEVER pop a browser uninvited;
+                    // register a single deduplicated PendingManualAction card!
+                    let task = ManualUnlockTask {
+                        action_id: None,
+                        paper_key: paper.key(),
+                        doi: paper.doi.clone(),
+                        url: opp.url.clone(),
+                        publisher: Some(opp.publisher.as_str().to_string()),
+                        channel: opp.channel.clone(),
+                        scope: opp.scope.clone(),
+                        scope_domains: opp.scope_domains.clone(),
+                        kind: opp.kind,
+                        reason: opp.reason.clone(),
+                        timeout: manual_timeout,
+                    };
+                    let pending = self.browser_manager.register_pending_manual(task);
+                    result.manual_action = Some(pending);
+                }
+            }
+        }
+
+        let status = choose_terminal_status(
+            &terminal,
+            &result.attempts,
+            &paper,
+            still_not_entitled,
+        );
+        result.status = status;
+        if status.is_not_entitled() {
+            result.manual_action = None;
+        }
+        result.next_action =
+            next_action.or_else(|| default_next_action(status, &paper).map(str::to_string));
+        result.message = Some(if failure_messages.is_empty() {
+            if errors.is_empty() {
+                "no lawful open-access candidate found".to_string()
+            } else {
+                errors.join("; ")
+            }
+        } else if errors.is_empty() {
+            failure_messages.join("; ")
+        } else {
+            format!(
+                "{}; providers: {}",
+                failure_messages.join("; "),
+                errors.join("; ")
+            )
+        });
+        result.elapsed_ms = started.elapsed().as_millis() as u64;
+        result.telemetry = tracker.to_telemetry(result.elapsed_ms);
+        populate_failure_diagnostics(&mut result);
+        self.record_result(job_id, &paper, &result);
+        result
+    }
+
+    async fn finalize_manual_outcome(
+        &self,
+        paper: &PaperRef,
+        job_id: &str,
+        outcome: ManualUnlockOutcome,
+        tracker: &mut TaskTracker,
+        started: Instant,
+    ) -> PaperResult {
+        let result = PaperResult::new(paper);
+        self.finalize_manual_outcome_into(paper, job_id, result, outcome, tracker, started)
+            .await
+    }
+
+    async fn finalize_manual_outcome_into(
+        &self,
+        paper: &PaperRef,
+        job_id: &str,
+        mut result: PaperResult,
+        outcome: ManualUnlockOutcome,
+        tracker: &mut TaskTracker,
+        started: Instant,
+    ) -> PaperResult {
+        match outcome {
+            ManualUnlockOutcome::Fetched {
+                document,
+                browser_opens,
+                manual_interventions,
+                reused_session,
+                ..
+            } => {
+                tracker.browser_opens = tracker.browser_opens.saturating_add(browser_opens);
+                tracker.manual_interventions =
+                    tracker.manual_interventions.saturating_add(manual_interventions);
+                self.institution.sync_vault_into_jar();
+                if let Some(host) = host_from_url(&document.final_url) {
+                    if self.limiter.unblock_host(&host) {
+                        let _ = self.ledger.clear_cooldown(&host);
+                        self.events.host_cooldown(
+                            &host,
+                            Some(tracker.publisher.as_str()),
+                            Some("direct"),
+                            0,
+                            "unlocked via one-shot manual action",
+                            false,
+                        );
+                    }
+                }
+                self.clear_result_cache();
+                let _ = self.ledger.clear_negative_for_paper(&paper.key());
+
+                let final_url = document.final_url.clone();
+                let verified = self
+                    .verify_and_save_browser_document(paper, document, ProviderId::Browser)
+                    .await;
+                match verified {
+                    DownloadOutcome::Success { artifact, .. } => {
+                        let attempt = Attempt {
+                            provider: ProviderId::Browser,
+                            url: redact_url(&final_url),
+                            status: AttemptStatus::Success,
+                            http_status: Some(200),
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            bytes: artifact.bytes,
+                            reason: if reused_session {
+                                "verified via reused browser session".to_string()
+                            } else {
+                                "verified via one-shot manual unlock".to_string()
+                            },
+                        };
+                        result.attempts.push(attempt.clone());
+                        self.record_attempt(job_id, paper, &attempt);
+                        tracker.route_used = Some(
+                            if reused_session {
+                                "browser:session_reuse"
+                            } else {
+                                "browser:manual_unlock"
+                            }
+                            .to_string(),
+                        );
+                        self.finish_success(job_id, paper, result, artifact, started, tracker)
+                            .await
+                    }
+                    DownloadOutcome::Failure {
+                        status,
+                        outcome,
+                        reason,
+                        ..
+                    } => {
+                        let attempt = Attempt {
+                            provider: ProviderId::Browser,
+                            url: redact_url(&final_url),
+                            status,
+                            http_status: Some(200),
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            bytes: 0,
+                            reason: reason.clone(),
+                        };
+                        result.attempts.push(attempt.clone());
+                        self.record_attempt(job_id, paper, &attempt);
+                        result.status = outcome;
+                        result.message = Some(reason);
+                        result.next_action = default_next_action(outcome, paper).map(str::to_string);
+                        result.elapsed_ms = started.elapsed().as_millis() as u64;
+                        result.telemetry = tracker.to_telemetry(result.elapsed_ms);
+                        self.record_result(job_id, paper, &result);
+                        result
+                    }
+                }
+            }
+            ManualUnlockOutcome::NotEntitled {
+                reason,
+                browser_opens,
+            } => {
+                tracker.browser_opens = tracker.browser_opens.saturating_add(browser_opens);
+                if let Some(doi) = paper.doi.as_deref() {
+                    self.browser_manager.mark_not_entitled(doi);
+                }
+                result.status = OutcomeStatus::NotEntitled;
+                result.manual_action = None;
+                result.next_action = Some("request_author".to_string());
+                result.message = Some(reason);
+                result.elapsed_ms = started.elapsed().as_millis() as u64;
+                result.telemetry = tracker.to_telemetry(result.elapsed_ms);
+                self.record_result(job_id, paper, &result);
+                result
+            }
+            ManualUnlockOutcome::TimedOut {
+                reason,
+                browser_opens,
+                manual_interventions,
+                ..
+            } => {
+                tracker.browser_opens = tracker.browser_opens.saturating_add(browser_opens);
+                tracker.manual_interventions =
+                    tracker.manual_interventions.saturating_add(manual_interventions);
+                result.status = OutcomeStatus::ManualTimeout;
+                result.next_action = Some("login".to_string());
+                result.message = Some(reason);
+                result.elapsed_ms = started.elapsed().as_millis() as u64;
+                result.telemetry = tracker.to_telemetry(result.elapsed_ms);
+                self.record_result(job_id, paper, &result);
+                result
+            }
+            ManualUnlockOutcome::Failed {
+                reason,
+                browser_opens,
+                ..
+            } => {
+                tracker.browser_opens = tracker.browser_opens.saturating_add(browser_opens);
+                result.status = OutcomeStatus::NeedsLogin;
+                result.next_action = Some("login".to_string());
+                result.message = Some(reason);
+                result.elapsed_ms = started.elapsed().as_millis() as u64;
+                result.telemetry = tracker.to_telemetry(result.elapsed_ms);
+                self.record_result(job_id, paper, &result);
+                result
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn collect_institution_candidates(
+        &self,
+        paper: &PaperRef,
+        combined_candidates: &mut Vec<Candidate>,
+        webvpn_to_direct: &mut HashMap<String, String>,
+        terminal: &mut Vec<OutcomeStatus>,
+        next_action: &mut Option<String>,
+        failure_messages: &mut Vec<String>,
+        tracker: &mut TaskTracker,
+    ) {
+        let res = self.institution.candidates(paper, &self.client).await;
+        self.apply_institution_result(
+            paper,
+            res,
+            combined_candidates,
+            webvpn_to_direct,
+            terminal,
+            next_action,
+            failure_messages,
+            tracker,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_institution_result(
+        &self,
+        paper: &PaperRef,
+        inst_res: Result<Vec<Candidate>>,
+        combined_candidates: &mut Vec<Candidate>,
+        webvpn_to_direct: &mut HashMap<String, String>,
+        terminal: &mut Vec<OutcomeStatus>,
+        next_action: &mut Option<String>,
+        failure_messages: &mut Vec<String>,
+        tracker: &mut TaskTracker,
+    ) {
+        match inst_res {
+            Ok(mut candidates) => {
+                // Enrich candidates with publisher policy fast paths (Elsevier
+                // LinkingHub -> ScienceDirect, Nature/Springer, SAGE, RSNA, JOSPT, MDPI).
+                if let Some(doi) = paper.doi.as_deref() {
+                    let landing_url = candidates
+                        .iter()
+                        .find(|c| c.provider == ProviderId::Institution)
+                        .map(|c| c.url.clone());
+                    if let Some(ref url) = landing_url {
+                        tracker.refine_publisher(url);
+                    }
+                    let pub_id = tracker.publisher;
+                    let policy = policy_for(pub_id);
+                    let include_direct = matches!(
+                        self.institution.requested_mode(),
+                        InstitutionMode::Auto | InstitutionMode::Direct
+                    );
+                    let include_webvpn = matches!(
+                        self.institution.requested_mode(),
+                        InstitutionMode::Auto | InstitutionMode::WebVpn
+                    ) && self.institution.webvpn_ready();
+
+                    let extras = publisher_fast_urls(pub_id, doi, landing_url.as_deref());
+                    for (url, format, priority) in extras {
+                        let url_host = host_from_url(&url).unwrap_or_default();
+                        if include_direct {
+                            candidates.push(Candidate {
+                                provider: ProviderId::Institution,
+                                url: url.clone(),
+                                version: Some(Version::Published),
+                                format,
+                                priority,
+                                route_cost: RouteCost::RequiresAuth,
+                            });
+                        }
+                        if include_webvpn && !self.institution.is_publisher_webvpn_blocked(&url_host)
+                        {
+                            if let Ok(wrapped) = self.institution.rewrite_url(&url) {
+                                webvpn_to_direct.insert(wrapped.clone(), url.clone());
+                                candidates.push(Candidate {
+                                    provider: ProviderId::InstitutionWebVpn,
+                                    url: wrapped,
+                                    version: Some(Version::Published),
+                                    format,
+                                    priority: if policy.prefer_direct_over_webvpn {
+                                        priority.saturating_add(4)
+                                    } else {
+                                        priority.saturating_add(1)
+                                    },
+                                    route_cost: RouteCost::RequiresAuth,
+                                });
+                            }
+                        }
+                    }
+
+                    // Also record direct fallback URLs for every WebVPN candidate emitted
+                    // by InstitutionClient so a WebVPN 406 can immediately fall back to
+                    // campus direct even when only WebVPN was originally attempted.
+                    let direct_urls: Vec<String> = candidates
+                        .iter()
+                        .filter(|c| c.provider == ProviderId::Institution)
+                        .map(|c| c.url.clone())
+                        .collect();
+                    for cand in &candidates {
+                        if cand.provider == ProviderId::InstitutionWebVpn
+                            && !webvpn_to_direct.contains_key(&cand.url)
+                        {
+                            if let Some(matching_direct) = direct_urls.iter().find(|d| {
+                                self.institution
+                                    .rewrite_url(d)
+                                    .is_ok_and(|w| w == cand.url)
+                            }) {
+                                webvpn_to_direct.insert(cand.url.clone(), matching_direct.clone());
+                            } else {
+                                webvpn_to_direct.insert(
+                                    cand.url.clone(),
+                                    landing_url
+                                        .clone()
+                                        .unwrap_or_else(|| format!("https://doi.org/{doi}")),
+                                );
+                            }
+                        }
+                    }
+
+                    // Apply publisher preference for direct over WebVPN (e.g., Springer)
+                    if policy.prefer_direct_over_webvpn {
+                        for cand in &mut candidates {
+                            if cand.provider == ProviderId::InstitutionWebVpn {
+                                cand.priority = cand.priority.saturating_add(5);
+                            }
+                        }
+                    }
+                }
+
+                if self.emit_institution_route_decisions(paper, &mut candidates) {
+                    terminal.push(OutcomeStatus::NeedsLogin);
+                    if next_action.is_none() {
+                        *next_action = Some("login".to_string());
+                    }
+                    tracker.note_manual(ManualOpportunity {
+                        url: self.institution.login_url(),
+                        publisher: tracker.publisher,
+                        channel: "webvpn".to_string(),
+                        kind: ManualUnlockKind::WebVpnLogin,
+                        reason: "WebVPN session expired or missing; complete one-shot login"
+                            .to_string(),
+                        scope: format!("webvpn:{}", self.institution.school_id()),
+                        scope_domains: vec![self.institution.webvpn_host().to_string()],
+                    });
+                }
+                combined_candidates.extend(candidates);
+            }
+            Err(error) => {
+                failure_messages.push(format!("institution: {error}"));
+                if self.institution.needs_login() {
+                    terminal.push(OutcomeStatus::NeedsLogin);
+                    if next_action.is_none() {
+                        *next_action = Some("login".to_string());
+                    }
+                    tracker.note_manual(ManualOpportunity {
+                        url: self.institution.login_url(),
+                        publisher: tracker.publisher,
+                        channel: "webvpn".to_string(),
+                        kind: ManualUnlockKind::WebVpnLogin,
+                        reason: error.to_string(),
+                        scope: format!("webvpn:{}", self.institution.school_id()),
+                        scope_domains: vec![self.institution.webvpn_host().to_string()],
+                    });
+                } else if next_action.is_none() {
+                    *next_action = Some("library_access".to_string());
+                }
+            }
+        }
+    }
+
+    fn emit_institution_route_decisions(
+        &self,
+        paper: &PaperRef,
+        candidates: &mut Vec<Candidate>,
+    ) -> bool {
+        let webvpn_invalid = self.events.webvpn_session_valid() == Some(false)
+            || self.institution.session_valid() == Some(false);
+        for candidate in candidates.iter() {
+            let route = if candidate.provider == ProviderId::InstitutionWebVpn {
+                "institution_webvpn"
+            } else {
+                "institution_direct"
+            };
+            self.events.route_decision(
+                &paper.key(),
+                route,
+                Some(candidate.provider.as_str()),
+                if candidate.provider == ProviderId::InstitutionWebVpn && webvpn_invalid {
+                    "skipped: WebVPN session marked expired"
+                } else {
+                    "selected for institutional access"
+                },
+            );
+        }
+        if webvpn_invalid {
+            candidates.retain(|c| c.provider != ProviderId::InstitutionWebVpn);
+        }
+        candidates.is_empty() && (self.institution.needs_login() || webvpn_invalid)
+    }
+
+    async fn finish_success(
+        &self,
+        job_id: &str,
+        paper: &PaperRef,
+        mut result: PaperResult,
+        artifact: Artifact,
+        started: Instant,
+        tracker: &mut TaskTracker,
+    ) -> PaperResult {
+        if artifact.source == ProviderId::InstitutionWebVpn {
+            self.institution
+                .mark_session_valid("WebVPN route succeeded");
+        }
+        result.status = match artifact.source {
+            ProviderId::Elsevier | ProviderId::Wiley | ProviderId::Springer => {
+                OutcomeStatus::FetchedTdm
+            }
+            ProviderId::Institution | ProviderId::InstitutionWebVpn => {
+                OutcomeStatus::FetchedInstitution
+            }
+            ProviderId::Browser | ProviderId::Obscura => OutcomeStatus::FetchedBrowser,
+            _ => OutcomeStatus::FetchedOa,
+        };
+        if tracker.route_used.is_none() {
+            tracker.route_used = Some(route_label_for_provider(artifact.source));
+        }
+        let original_format = artifact.format;
+        result.source = Some(artifact.source);
+        result.format_info = Some(FormatAdaptationInfo {
+            original_format: Some(original_format),
+            pdf_origin: (original_format == Format::Pdf)
+                .then(|| "native_publisher_pdf".to_string()),
+            synthesized_pdf_path: None,
+            canonical_json_path: None,
+            fulltext_md_path: None,
+            paperforge_ready: original_format == Format::Pdf,
+            si_paths: Vec::new(),
+        });
+        result.artifact = Some(artifact);
+
+        if original_format != Format::Pdf || self.config.ensure_pdf {
+            let res_snapshot = result.clone();
+            let adapted = tokio::task::spawn_blocking(move || {
+                crate::format_adapter::adapt_result_for_paperforge(&res_snapshot, None, false)
+            })
+            .await;
+            match adapted {
+                Ok(Ok(info)) => {
+                    let orig_fmt_str = match info.original_format.unwrap_or(original_format) {
+                        Format::Pdf => "pdf",
+                        Format::JatsXml => "jats_xml",
+                        Format::Html => "html",
+                    };
+                    let synth_str = info
+                        .synthesized_pdf_path
+                        .as_ref()
+                        .map(|p| p.display().to_string());
+                    let canon_str = info
+                        .canonical_json_path
+                        .as_ref()
+                        .map(|p| p.display().to_string());
+                    let md_str = info
+                        .fulltext_md_path
+                        .as_ref()
+                        .map(|p| p.display().to_string());
+                    self.events.format_adapted(
+                        &paper.key(),
+                        paper.doi.as_deref(),
+                        orig_fmt_str,
+                        info.pdf_origin.as_deref(),
+                        synth_str.as_deref(),
+                        canon_str.as_deref(),
+                        md_str.as_deref(),
+                        info.paperforge_ready,
+                    );
+                    result.format_info = Some(info);
+                }
+                Ok(Err(err)) => {
+                    tracker.record_unexpected(
+                        &self.events,
+                        "format_adapt_failed",
+                        &err.to_string(),
+                    );
+                }
+                Err(err) => {
+                    tracker.record_unexpected(
+                        &self.events,
+                        "format_adapt_join_error",
+                        &err.to_string(),
+                    );
+                }
+            }
+        }
+
+        result.manual_action = None;
+        result.elapsed_ms = started.elapsed().as_millis() as u64;
+        result.telemetry = tracker.to_telemetry(result.elapsed_ms);
+        self.record_result(job_id, paper, &result);
+        result
+    }
+
+    fn resolve_output_path(&self, paper: &PaperRef, format: Format) -> PathBuf {
+        let ext = match format {
+            Format::Pdf => "pdf",
+            Format::JatsXml => "xml",
+            Format::Html => "html",
+        };
+        if let Some(template) = self.config.filename_template.as_deref() {
+            let trimmed = template.trim();
+            if !trimmed.is_empty() {
+                let meta = PaperNamingMetadata::from(paper);
+                return format_paper_path(&self.config.output_dir, Some(trimmed), &meta, ext);
+            }
+        }
+        let mut path = self.config.output_path(paper);
+        if ext != "pdf" {
+            path.set_extension(ext);
+        }
+        path
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn race_candidates(
+        &self,
+        paper: &PaperRef,
+        job_id: &str,
+        result: &mut PaperResult,
+        candidates: Vec<Candidate>,
+        deadline: tokio::time::Instant,
+        tried_urls: &mut HashSet<String>,
+        webvpn_to_direct: &HashMap<String, String>,
+        terminal: &mut Vec<OutcomeStatus>,
+        next_action: &mut Option<String>,
+        failure_messages: &mut Vec<String>,
+        tracker: &mut TaskTracker,
+    ) -> Option<Artifact> {
+        let mut queue: Vec<Candidate> = candidates
+            .into_iter()
+            .filter(|candidate| tried_urls.insert(candidate.url.clone()))
+            .collect();
+        if queue.is_empty() {
+            return None;
+        }
+        let cancel = CancellationToken::new();
+        let mut in_flight: FuturesUnordered<
+            Pin<Box<dyn Future<Output = (Candidate, Attempt, DownloadOutcome)> + Send + '_>>,
+        > = FuturesUnordered::new();
+        let mut next_index = 0usize;
+
+        while next_index < queue.len() && in_flight.len() < MAX_RACE_CANDIDATES {
+            let candidate = queue[next_index].clone();
+            next_index += 1;
+            in_flight.push(self.spawn_download(candidate, paper.clone(), &cancel));
+        }
+
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                terminal.push(OutcomeStatus::Timeout);
+                failure_messages.push("automated deadline exceeded".to_string());
+                tracker.record_unexpected(
+                    &self.events,
+                    "automated_deadline_exceeded",
+                    "deadline reached while racing candidates",
+                );
+                cancel.cancel();
+                break;
+            }
+            let next = tokio::time::timeout(remaining, in_flight.next()).await;
+            let Some((candidate, attempt, outcome)) = (match next {
+                Ok(v) => v,
+                Err(_) => {
+                    terminal.push(OutcomeStatus::Timeout);
+                    failure_messages.push("automated deadline exceeded".to_string());
+                    tracker.record_unexpected(
+                        &self.events,
+                        "automated_deadline_exceeded",
+                        "deadline reached while racing candidates",
+                    );
+                    cancel.cancel();
+                    break;
+                }
+            }) else {
+                break;
+            };
+
+            result.attempts.push(attempt.clone());
+            self.record_attempt(job_id, paper, &attempt);
+
+            match outcome {
+                DownloadOutcome::Success {
+                    artifact,
+                    unexpected_events,
+                } => {
+                    for (kind, detail) in unexpected_events {
+                        tracker.record_unexpected(&self.events, &kind, &detail);
+                    }
+                    cancel.cancel();
+                    return Some(artifact);
+                }
+                DownloadOutcome::Failure {
+                    outcome,
+                    http_status: _,
+                    reason,
+                    next_action: action,
+                    unexpected_events,
+                    confirmed_not_entitled,
+                    webvpn_egress_blocked_host,
+                    manual_opportunity,
+                    ..
+                } => {
+                    for (kind, detail) in unexpected_events {
+                        tracker.record_unexpected(&self.events, &kind, &detail);
+                    }
+                    if confirmed_not_entitled {
+                        tracker.confirmed_not_entitled = Some(reason.clone());
+                    }
+                    if let Some(opp) = manual_opportunity {
+                        tracker.note_manual(opp);
+                    }
+
+                    // Springer / publisher WebVPN 406 egress block: NEVER poison
+                    // WebVPN globally; record per-publisher host block and
+                    // immediately enqueue campus-direct fallback!
+                    if let Some(blocked_upstream_host) = webvpn_egress_blocked_host {
+                        let direct_fallback = webvpn_to_direct.get(&candidate.url).cloned().or_else(
+                            || paper.doi.as_deref().map(|d| format!("https://doi.org/{d}")),
+                        );
+                        if let Some(ref direct_url) = direct_fallback {
+                            if let Some(direct_host) = host_from_url(direct_url) {
+                                self.institution
+                                    .mark_publisher_webvpn_blocked(&direct_host, &reason);
+                            }
+                        }
+                        self.institution
+                            .mark_publisher_webvpn_blocked(&blocked_upstream_host, &reason);
+                        if let Some(direct_url) = direct_fallback {
+                            if tried_urls.insert(direct_url.clone()) {
+                                self.events.route_decision(
+                                    &paper.key(),
+                                    "institution_direct_fallback",
+                                    Some("institution"),
+                                    "WebVPN egress returned HTTP 406; falling back to campus direct",
+                                );
+                                queue.push(Candidate {
+                                    provider: ProviderId::Institution,
+                                    url: direct_url,
+                                    version: candidate.version,
+                                    format: candidate.format,
+                                    priority: candidate.priority.saturating_sub(1),
+                                    route_cost: RouteCost::RequiresAuth,
+                                });
+                            }
+                        }
+                    }
+
+                    // PMC JATS XML missing <body> -> sequential reader HTML fallback
+                    let needs_pmc_html = candidate.provider == ProviderId::NcbiPmc
+                        && candidate.format == Format::JatsXml
+                        && reason.contains("missing <body>");
+                    if needs_pmc_html {
+                        if let Some(pmcid) = pmcid_from_efetch_url(&candidate.url) {
+                            let ctx = self.provider_context();
+                            if let Some(html) =
+                                crate::providers::ncbi_pmc::html_candidate_for_pmcid(&pmcid, &ctx)
+                            {
+                                if tried_urls.insert(html.url.clone()) {
+                                    queue.push(html);
+                                }
+                            }
+                        }
+                    }
+
+                    // PMC PDF returned PoW HTML -> enqueue eutils JATS XML if we know PMCID
+                    if reason.contains("PMC proof-of-work") {
+                        if let Some(pmcid) = extract_pmcid_from_url(&candidate.url) {
+                            let ctx = self.provider_context();
+                            if let Some(xml_cand) =
+                                crate::providers::ncbi_pmc::candidate_for_pmcid(&pmcid, &ctx)
+                            {
+                                if tried_urls.insert(xml_cand.url.clone()) {
+                                    queue.push(xml_cand);
+                                }
+                            }
+                        }
+                    }
+
+                    terminal.push(outcome);
+                    failure_messages.push(reason);
+                    if next_action.is_none() {
+                        *next_action = action;
+                    }
+                    while next_index < queue.len() && in_flight.len() < MAX_RACE_CANDIDATES {
+                        let next_cand = queue[next_index].clone();
+                        next_index += 1;
+                        in_flight.push(self.spawn_download(next_cand, paper.clone(), &cancel));
+                    }
+                }
+            }
+        }
+        cancel.cancel();
+        None
+    }
+
+    fn spawn_download<'a>(
+        &'a self,
+        candidate: Candidate,
+        paper: PaperRef,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = (Candidate, Attempt, DownloadOutcome)> + Send + 'a>> {
+        let cancel = cancel.clone();
+        Box::pin(async move {
+            let (attempt, outcome) = self
+                .download_candidate(candidate.clone(), paper, cancel)
+                .await;
+            (candidate, attempt, outcome)
+        })
+    }
+
+    async fn download_candidate(
+        &self,
+        candidate: Candidate,
+        paper: PaperRef,
+        cancel: CancellationToken,
+    ) -> (Attempt, DownloadOutcome) {
+        let started = Instant::now();
+        let redacted = redact_url(&candidate.url);
+        let host = host_from_url(&candidate.url).unwrap_or_else(|| "unknown".to_string());
+        let pub_id = classify_publisher(paper.doi.as_deref(), Some(&candidate.url));
+        let policy = policy_for(pub_id);
+        let interval = match candidate.provider {
+            ProviderId::Wiley | ProviderId::Springer => Duration::from_millis(400),
+            ProviderId::Elsevier => Duration::from_millis(500),
+            ProviderId::NcbiPmc => Duration::from_millis(350),
+            _ => self
+                .config
+                .host_min_interval
+                .max(Duration::from_millis(policy.min_request_interval_ms)),
+        };
+        let interval = if host == "pmc.ncbi.nlm.nih.gov" {
+            interval.max(Duration::from_millis(1500))
+        } else if host.ends_with("ncbi.nlm.nih.gov") {
+            interval.max(Duration::from_millis(350))
+        } else if host.eq_ignore_ascii_case(self.institution.webvpn_host()) {
+            interval.max(Duration::from_millis(300))
+        } else {
+            interval
+        };
+
+        let permit = match self.limiter.acquire_with_interval(&host, interval).await {
+            Ok(p) => p,
+            Err(FetchError::HostBlocked { secs, reason, .. }) => {
+                let attempt = Attempt {
+                    provider: candidate.provider,
+                    url: redacted,
+                    status: AttemptStatus::Blocked,
+                    http_status: None,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    bytes: 0,
+                    reason: format!("host blocked {}s: {}", secs, reason),
+                };
+                let opp = policy.supports_one_shot_browser_unlock.then(|| {
+                    build_manual_opportunity(
+                        &candidate.url,
+                        pub_id,
+                        "challenge",
+                        ManualUnlockKind::Challenge,
+                        &format!("host {host} is in challenge cooldown ({secs}s remaining)"),
+                    )
+                });
+                return (
+                    attempt,
+                    DownloadOutcome::Failure {
+                        status: AttemptStatus::Blocked,
+                        outcome: OutcomeStatus::BlockedByHost,
+                        http_status: None,
+                        reason: format!("host {host} blocked for {secs}s"),
+                        next_action: Some("retry_later".to_string()),
+                        unexpected_events: vec![(
+                            "host_cooldown_hit".to_string(),
+                            format!("{host} ({secs}s)"),
+                        )],
+                        confirmed_not_entitled: false,
+                        webvpn_egress_blocked_host: None,
+                        manual_opportunity: opp,
+                    },
+                );
+            }
+            Err(FetchError::RateLimited(reason)) => {
+                let attempt = Attempt {
+                    provider: candidate.provider,
+                    url: redacted,
+                    status: AttemptStatus::RateLimited,
+                    http_status: None,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    bytes: 0,
+                    reason: reason.clone(),
+                };
+                return (
+                    attempt,
+                    DownloadOutcome::simple_failure(
+                        AttemptStatus::RateLimited,
+                        OutcomeStatus::RateLimited,
+                        None,
+                        reason,
+                        Some("retry_later".to_string()),
+                    ),
+                );
+            }
+            Err(error) => {
+                let attempt = Attempt {
+                    provider: candidate.provider,
+                    url: redacted,
+                    status: AttemptStatus::NetworkError,
+                    http_status: None,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    bytes: 0,
+                    reason: error.to_string(),
+                };
+                return (
+                    attempt,
+                    DownloadOutcome::simple_failure(
+                        AttemptStatus::NetworkError,
+                        OutcomeStatus::NetworkError,
+                        None,
+                        error.to_string(),
+                        Some("retry_later".to_string()),
+                    ),
+                );
+            }
+        };
+
+        let outcome = tokio::select! {
+            _ = cancel.cancelled() => DownloadOutcome::simple_failure(
+                AttemptStatus::Cancelled,
+                OutcomeStatus::Timeout,
+                None,
+                "cancelled after another candidate succeeded".to_string(),
+                None,
+            ),
+            result = tokio::time::timeout(
+                if candidate.provider == ProviderId::Browser {
+                    self.config.browser_timeout.max(self.config.route_timeout)
+                } else {
+                    self.config.route_timeout
+                },
+                self.download_inner(&candidate, &paper),
+            ) => {
+                match result {
+                    Ok(outcome) => outcome,
+                    Err(_) => DownloadOutcome::Failure {
+                        status: AttemptStatus::Timeout,
+                        outcome: OutcomeStatus::Timeout,
+                        http_status: None,
+                        reason: format!("route timed out after {}s", self.config.route_timeout.as_secs()),
+                        next_action: Some("retry_later".to_string()),
+                        unexpected_events: vec![(
+                            "route_timeout".to_string(),
+                            format!("{host} after {}s", self.config.route_timeout.as_secs()),
+                        )],
+                        confirmed_not_entitled: false,
+                        webvpn_egress_blocked_host: None,
+                        manual_opportunity: None,
+                    },
+                }
+            }
+        };
+        drop(permit);
+
+        let attempt = match &outcome {
+            DownloadOutcome::Success { artifact, .. } => Attempt {
+                provider: candidate.provider,
+                url: redacted,
+                status: AttemptStatus::Success,
+                http_status: Some(200),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                bytes: artifact.bytes,
+                reason: format!("verified via {}", artifact.source.as_str()),
+            },
+            DownloadOutcome::Failure {
+                status,
+                http_status,
+                reason,
+                ..
+            } => Attempt {
+                provider: candidate.provider,
+                url: redacted,
+                status: *status,
+                http_status: *http_status,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                bytes: 0,
+                reason: reason.clone(),
+            },
+        };
+        (attempt, outcome)
+    }
+
+    async fn send_download_request(
+        &self,
+        candidate: &Candidate,
+        initial_url: &str,
+    ) -> Result<reqwest::Response> {
+        self.send_download_request_with_referer(candidate, initial_url, None)
+            .await
+    }
+
+    async fn send_download_request_with_referer(
+        &self,
+        candidate: &Candidate,
+        initial_url: &str,
+        referer: Option<&str>,
+    ) -> Result<reqwest::Response> {
+        let accept = match candidate.format {
+            Format::Pdf => "application/pdf,*/*",
+            Format::JatsXml => "application/xml,text/xml,*/*",
+            Format::Html => "text/html,application/xhtml+xml,*/*",
+        };
+        let is_tdm = matches!(
+            candidate.provider,
+            ProviderId::Elsevier | ProviderId::Wiley | ProviderId::Springer
+        );
+        let mut url = initial_url.to_string();
+        if candidate.provider == ProviderId::InstitutionWebVpn {
+            url = self.institution.prepare_url(&url)?;
+        }
+        if candidate.provider == ProviderId::Springer {
+            let key =
+                self.config.springer_api_key.as_deref().ok_or_else(|| {
+                    FetchError::Config("SPRINGER_API_KEY is not configured".into())
+                })?;
+            let mut parsed = url::Url::parse(&url)?;
+            parsed.query_pairs_mut().append_pair("api_key", key);
+            url = parsed.to_string();
+        }
+
+        let mut request = if is_tdm {
+            self.tdm_client.get(&url)
+        } else if is_institution_provider(candidate.provider) {
+            self.institution.http_for_downloads().get(&url)
+        } else {
+            self.client.get(&url)
+        }
+        .header("Accept", accept);
+        if let Some(referer) = referer {
+            request = request.header(reqwest::header::REFERER, referer);
+        }
+        match candidate.provider {
+            ProviderId::Elsevier => {
+                let key = self.config.elsevier_api_key.as_deref().ok_or_else(|| {
+                    FetchError::Config("ELSEVIER_API_KEY is not configured".into())
+                })?;
+                request = request.header("X-ELS-APIKey", key);
+                if let Some(token) = &self.config.elsevier_insttoken {
+                    request = request.header("X-ELS-Insttoken", token);
+                }
+            }
+            ProviderId::Wiley => {
+                let token = self.config.wiley_tdm_token.as_deref().ok_or_else(|| {
+                    FetchError::Config("WILEY_TDM_TOKEN is not configured".into())
+                })?;
+                request = request.header("Wiley-TDM-Client-Token", token);
+            }
+            _ => {}
+        }
+        let response = request.send().await?;
+        if is_tdm && response.status().is_redirection() {
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| FetchError::Provider("TDM redirect without Location".into()))?;
+            let next_url = url::Url::parse(&url)?.join(location)?.to_string();
+            drop(response);
+            return self
+                .client
+                .get(&next_url)
+                .header("Accept", accept)
+                .send()
+                .await
+                .map_err(FetchError::Http);
+        }
+        Ok(response)
+    }
+
+    async fn download_inner(&self, candidate: &Candidate, paper: &PaperRef) -> DownloadOutcome {
+        if candidate.provider == ProviderId::Browser {
+            return self.download_browser_inner(candidate, paper).await;
+        }
+        let mut unexpected_events: Vec<(String, String)> = Vec::new();
+        let host = host_from_url(&candidate.url).unwrap_or_else(|| "unknown".to_string());
+        let pub_id = classify_publisher(paper.doi.as_deref(), Some(&candidate.url));
+
+        if candidate.route_cost == RouteCost::Metered
+            && self.cost_spent_usd() >= self.config.max_cost_usd
+        {
+            return DownloadOutcome::simple_failure(
+                AttemptStatus::Skipped,
+                OutcomeStatus::RateLimited,
+                None,
+                "configured OpenAlex/content cost budget reached".to_string(),
+                Some("raise_budget".to_string()),
+            );
+        }
+
+        let mut response = match self.send_download_request(candidate, &candidate.url).await {
+            Ok(r) => r,
+            Err(FetchError::Http(error)) => {
+                let is_timeout = error.is_timeout();
+                let desc = describe_reqwest_error(error);
+                let kind = if is_timeout {
+                    "request_timeout"
+                } else if is_tls_handshake_eof(&desc) {
+                    "tls_handshake_eof"
+                } else {
+                    "network_connect_error"
+                };
+                unexpected_events.push((kind.to_string(), format!("{host}: {desc}")));
+                let opp = (!is_timeout && is_tls_handshake_eof(&desc)).then(|| {
+                    build_manual_opportunity(
+                        &candidate.url,
+                        pub_id,
+                        "publisher_sso",
+                        ManualUnlockKind::PublisherSso,
+                        &format!("{} TLS handshake failed; try authenticated browser route", pub_id.display_name()),
+                    )
+                });
+                return DownloadOutcome::Failure {
+                    status: if is_timeout {
+                        AttemptStatus::Timeout
+                    } else {
+                        AttemptStatus::NetworkError
+                    },
+                    outcome: if is_timeout {
+                        OutcomeStatus::Timeout
+                    } else {
+                        OutcomeStatus::NetworkError
+                    },
+                    http_status: None,
+                    reason: format!("request failed: {desc}"),
+                    next_action: Some("retry_later".to_string()),
+                    unexpected_events,
+                    confirmed_not_entitled: false,
+                    webvpn_egress_blocked_host: None,
+                    manual_opportunity: opp,
+                };
+            }
+            Err(error) => {
+                return DownloadOutcome::simple_failure(
+                    AttemptStatus::NetworkError,
+                    OutcomeStatus::NetworkError,
+                    None,
+                    error.to_string(),
+                    Some("configure_tdm_key".to_string()),
+                );
+            }
+        };
+
+        let status = response.status();
+        if status.is_success() {
+            if let Some(resp_host) = host_from_url(response.url().as_str()) {
+                self.limiter.record_success(&resp_host);
+            }
+        }
+        let els_status_header = response
+            .headers()
+            .get("x-els-status")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+
+        // Explicit Elsevier X-ELS-Status parsing even on HTTP 200 (limited to first page).
+        if status.is_success() && candidate.provider == ProviderId::Elsevier {
+            if let Some(ref els_status) = els_status_header {
+                match classify_elsevier_els_status(els_status) {
+                    ElsevierStatusClass::NotEntitled => {
+                        unexpected_events.push((
+                            "elsevier_x_els_not_entitled".to_string(),
+                            els_status.clone(),
+                        ));
+                        return DownloadOutcome::Failure {
+                            status: AttemptStatus::Rejected,
+                            outcome: OutcomeStatus::NotEntitled,
+                            http_status: Some(status.as_u16()),
+                            reason: format!("Elsevier entitlement: {els_status}"),
+                            next_action: Some("library_access".to_string()),
+                            unexpected_events,
+                            confirmed_not_entitled: true,
+                            webvpn_egress_blocked_host: None,
+                            manual_opportunity: None,
+                        };
+                    }
+                    ElsevierStatusClass::AuthError => {
+                        return DownloadOutcome::Failure {
+                            status: AttemptStatus::HttpError,
+                            outcome: OutcomeStatus::NotEntitled,
+                            http_status: Some(status.as_u16()),
+                            reason: format!("Elsevier TDM auth error: {els_status}"),
+                            next_action: Some("configure_tdm_key".to_string()),
+                            unexpected_events,
+                            confirmed_not_entitled: false,
+                            webvpn_egress_blocked_host: None,
+                            manual_opportunity: None,
+                        };
+                    }
+                    ElsevierStatusClass::RateLimited => {
+                        return DownloadOutcome::simple_failure(
+                            AttemptStatus::RateLimited,
+                            OutcomeStatus::RateLimited,
+                            Some(status.as_u16()),
+                            format!("Elsevier TDM rate limit: {els_status}"),
+                            Some("retry_later".to_string()),
+                        );
+                    }
+                    ElsevierStatusClass::Entitled | ElsevierStatusClass::NotFound => {}
+                }
+            }
+        }
+
+        if status.is_success() && candidate.route_cost == RouteCost::Metered {
+            let header_cost = response
+                .headers()
+                .get("x-ratelimit-cost-usd")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .or_else(|| {
+                    response
+                        .headers()
+                        .get("x-credits-cost")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .map(|credits| credits as f64 / 10_000.0)
+                })
+                .unwrap_or(0.01);
+            self.add_cost_usd(header_cost);
+        }
+
+        // Handle HTML landing pages returned for PDF candidates
+        if status.is_success() && candidate.format == Format::Pdf && is_html_response(&response) {
+            let final_base = response.url().as_str().to_string();
+            let final_pub = classify_publisher(paper.doi.as_deref(), Some(&final_base));
+            let max_html = 4 * 1024 * 1024u64;
+            if response.content_length().is_some_and(|len| len > max_html) {
+                return DownloadOutcome::simple_failure(
+                    AttemptStatus::Rejected,
+                    OutcomeStatus::VerifyRejected,
+                    Some(status.as_u16()),
+                    "HTML landing page exceeds 4MB".to_string(),
+                    None,
+                );
+            }
+            let html = match response.bytes().await {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    let desc = describe_reqwest_error(error);
+                    unexpected_events.push(("network_read_error".to_string(), desc.clone()));
+                    return DownloadOutcome::Failure {
+                        status: AttemptStatus::NetworkError,
+                        outcome: OutcomeStatus::NetworkError,
+                        http_status: Some(status.as_u16()),
+                        reason: format!("HTML landing page read failed: {desc}"),
+                        next_action: Some("retry_later".to_string()),
+                        unexpected_events,
+                        confirmed_not_entitled: false,
+                        webvpn_egress_blocked_host: None,
+                        manual_opportunity: None,
+                    };
+                }
+            };
+            if is_pmc_pow_page(&html) {
+                unexpected_events.push((
+                    "pmc_pow_interstitial".to_string(),
+                    host_from_url(&final_base).unwrap_or_else(|| host.clone()),
+                ));
+                return DownloadOutcome::Failure {
+                    status: AttemptStatus::Rejected,
+                    outcome: OutcomeStatus::VerifyRejected,
+                    http_status: Some(status.as_u16()),
+                    reason: "PMC proof-of-work download page instead of PDF".to_string(),
+                    next_action: Some("retry_later".to_string()),
+                    unexpected_events,
+                    confirmed_not_entitled: false,
+                    webvpn_egress_blocked_host: None,
+                    manual_opportunity: None,
+                };
+            }
+
+            // Detect WebVPN gateway login redirect vs publisher SSO login vs JS Redirecting
+            let final_host = host_from_url(&final_base).unwrap_or_else(|| host.clone());
+            if is_institution_provider(candidate.provider)
+                && (final_base.to_ascii_lowercase().contains("/login")
+                    || crate::institution::looks_like_login_page(&html))
+            {
+                if candidate.provider == ProviderId::InstitutionWebVpn
+                    && final_host.eq_ignore_ascii_case(self.institution.webvpn_host())
+                {
+                    self.institution.mark_session_expired(
+                        paper.doi.as_deref(),
+                        "WebVPN login required; complete one-shot WebVPN login",
+                    );
+                    return DownloadOutcome::Failure {
+                        status: AttemptStatus::HttpError,
+                        outcome: OutcomeStatus::NeedsLogin,
+                        http_status: Some(status.as_u16()),
+                        reason: "WebVPN session expired; one-shot WebVPN login required"
+                            .to_string(),
+                        next_action: Some("login".to_string()),
+                        unexpected_events: vec![(
+                            "webvpn_session_expired".to_string(),
+                            final_host,
+                        )],
+                        confirmed_not_entitled: false,
+                        webvpn_egress_blocked_host: None,
+                        manual_opportunity: Some(ManualOpportunity {
+                            url: self.institution.login_url(),
+                            publisher: final_pub,
+                            channel: "webvpn".to_string(),
+                            kind: ManualUnlockKind::WebVpnLogin,
+                            reason: "WebVPN session expired".to_string(),
+                            scope: format!("webvpn:{}", self.institution.school_id()),
+                            scope_domains: vec![self.institution.webvpn_host().to_string()],
+                        }),
+                    };
+                }
+                self.events.login_required(
+                    "institution",
+                    Some(&final_base),
+                    paper.doi.as_deref(),
+                    "institutional login required",
+                );
+                let unlock_url =
+                    linkinghub_to_sciencedirect(&final_base).unwrap_or_else(|| final_base.clone());
+                return DownloadOutcome::Failure {
+                    status: AttemptStatus::HttpError,
+                    outcome: OutcomeStatus::NeedsLogin,
+                    http_status: Some(status.as_u16()),
+                    reason: "institutional login or SSO session required".to_string(),
+                    next_action: Some("login".to_string()),
+                    unexpected_events,
+                    confirmed_not_entitled: false,
+                    webvpn_egress_blocked_host: None,
+                    manual_opportunity: Some(build_manual_opportunity(
+                        &unlock_url,
+                        final_pub,
+                        policy_for(final_pub).manual_channel,
+                        ManualUnlockKind::PublisherSso,
+                        "institutional SSO login required",
+                    )),
+                };
+            }
+
+            // Detect ScienceDirect / Elsevier JS `Redirecting` interstitial
+            if is_js_redirect_page(&html) {
+                unexpected_events.push((
+                    "js_redirect_detected".to_string(),
+                    redact_url(&final_base),
+                ));
+                let unlock_url =
+                    linkinghub_to_sciencedirect(&final_base).unwrap_or_else(|| final_base.clone());
+                return DownloadOutcome::Failure {
+                    status: AttemptStatus::HttpError,
+                    outcome: OutcomeStatus::NeedsLogin,
+                    http_status: Some(status.as_u16()),
+                    reason: format!(
+                        "{} returned JS redirect/OAuth page; one-shot browser unlock required",
+                        final_pub.display_name()
+                    ),
+                    next_action: Some("login".to_string()),
+                    unexpected_events,
+                    confirmed_not_entitled: false,
+                    webvpn_egress_blocked_host: None,
+                    manual_opportunity: Some(build_manual_opportunity(
+                        &unlock_url,
+                        final_pub,
+                        "publisher_sso",
+                        ManualUnlockKind::PublisherSso,
+                        "ScienceDirect/publisher JS redirect requires browser session",
+                    )),
+                };
+            }
+
+            let html_text = String::from_utf8_lossy(&html);
+            let extracted = extract_pdf_url_with_telemetry(&html_text, &final_base);
+            for tmpl in &extracted.filtered_templates {
+                unexpected_events.push(("template_pdf_filtered".to_string(), tmpl.clone()));
+            }
+            let Some(next_url) = extracted.url.filter(|u| u != &final_base) else {
+                if challenge_markers(&html) {
+                    return self.challenge_failure(
+                        &final_host,
+                        &final_base,
+                        final_pub,
+                        candidate.provider,
+                        Some(status.as_u16()),
+                        "challenge page",
+                        unexpected_events,
+                    );
+                }
+                if is_confirmed_not_entitled_html(&html) {
+                    return DownloadOutcome::Failure {
+                        status: AttemptStatus::Rejected,
+                        outcome: OutcomeStatus::NotEntitled,
+                        http_status: Some(status.as_u16()),
+                        reason: format!(
+                            "{} page confirms no institutional subscription",
+                            final_pub.display_name()
+                        ),
+                        next_action: Some("request_author".to_string()),
+                        unexpected_events,
+                        confirmed_not_entitled: true,
+                        webvpn_egress_blocked_host: None,
+                        manual_opportunity: None,
+                    };
+                }
+                if is_institution_provider(candidate.provider)
+                    && is_sso_or_login_prompt_html(&final_base, &html)
+                {
+                    let html_attempt = self
+                        .save_html_artifact(
+                            paper,
+                            html.to_vec(),
+                            candidate.provider,
+                            candidate.version,
+                            status.as_u16(),
+                            unexpected_events.clone(),
+                        )
+                        .await;
+                    if matches!(html_attempt, DownloadOutcome::Success { .. }) {
+                        return html_attempt;
+                    }
+                    let unlock_url = linkinghub_to_sciencedirect(&final_base)
+                        .unwrap_or_else(|| final_base.clone());
+                    return DownloadOutcome::Failure {
+                        status: AttemptStatus::HttpError,
+                        outcome: OutcomeStatus::NeedsLogin,
+                        http_status: Some(status.as_u16()),
+                        reason: format!(
+                            "{} requires institutional SSO login",
+                            final_pub.display_name()
+                        ),
+                        next_action: Some("login".to_string()),
+                        unexpected_events,
+                        confirmed_not_entitled: false,
+                        webvpn_egress_blocked_host: None,
+                        manual_opportunity: Some(build_manual_opportunity(
+                            &unlock_url,
+                            final_pub,
+                            policy_for(final_pub).manual_channel,
+                            ManualUnlockKind::PublisherSso,
+                            "institutional SSO login required",
+                        )),
+                    };
+                }
+                // Accept verified HTML fulltext (e.g., Bone & Joint) when PDF is unavailable!
+                return self
+                    .save_html_artifact(
+                        paper,
+                        html.to_vec(),
+                        candidate.provider,
+                        candidate.version,
+                        status.as_u16(),
+                        unexpected_events,
+                    )
+                    .await;
+            };
+
+            let followed = Candidate {
+                url: next_url.clone(),
+                ..candidate.clone()
+            };
+            response = match self
+                .send_download_request_with_referer(&followed, &next_url, Some(&final_base))
+                .await
+            {
+                Ok(r) => r,
+                Err(FetchError::Http(error)) => {
+                    let is_timeout = error.is_timeout();
+                    let desc = describe_reqwest_error(error);
+                    unexpected_events.push((
+                        if is_tls_handshake_eof(&desc) {
+                            "tls_handshake_eof"
+                        } else {
+                            "network_followup_error"
+                        }
+                        .to_string(),
+                        desc.clone(),
+                    ));
+                    return DownloadOutcome::Failure {
+                        status: if is_timeout {
+                            AttemptStatus::Timeout
+                        } else {
+                            AttemptStatus::NetworkError
+                        },
+                        outcome: if is_timeout {
+                            OutcomeStatus::Timeout
+                        } else {
+                            OutcomeStatus::NetworkError
+                        },
+                        http_status: None,
+                        reason: format!("PDF follow-up request failed: {desc}"),
+                        next_action: Some("retry_later".to_string()),
+                        unexpected_events,
+                        confirmed_not_entitled: false,
+                        webvpn_egress_blocked_host: None,
+                        manual_opportunity: None,
+                    };
+                }
+                Err(error) => {
+                    return DownloadOutcome::Failure {
+                        status: AttemptStatus::NetworkError,
+                        outcome: OutcomeStatus::NetworkError,
+                        http_status: None,
+                        reason: format!("PDF follow-up request failed: {error}"),
+                        next_action: Some("retry_later".to_string()),
+                        unexpected_events,
+                        confirmed_not_entitled: false,
+                        webvpn_egress_blocked_host: None,
+                        manual_opportunity: None,
+                    };
+                }
+            };
+            let follow_status = response.status();
+            if !follow_status.is_success() {
+                let code = follow_status.as_u16();
+                let follow_final = response.url().as_str().to_string();
+                let cf_chal = has_cf_mitigated_challenge(&response);
+                let retry_after = response.headers().get("retry-after").cloned();
+                let body = response.bytes().await.unwrap_or_default();
+                return self.handle_non_success_response(
+                    candidate,
+                    paper,
+                    code,
+                    &follow_final,
+                    None,
+                    cf_chal,
+                    retry_after.as_ref(),
+                    &body,
+                    unexpected_events,
+                );
+            }
+            if is_html_response(&response) {
+                let follow_final_url = response.url().as_str().to_string();
+                let follow_actual_host = host_from_url(&follow_final_url)
+                    .or_else(|| host_from_url(&next_url))
+                    .unwrap_or_else(|| "unknown".to_string());
+                let follow_pub = classify_publisher(paper.doi.as_deref(), Some(&follow_final_url));
+                let bytes = response.bytes().await.unwrap_or_default();
+                if is_pmc_pow_page(&bytes) {
+                    unexpected_events.push((
+                        "pmc_pow_interstitial".to_string(),
+                        follow_actual_host,
+                    ));
+                    return DownloadOutcome::Failure {
+                        status: AttemptStatus::Rejected,
+                        outcome: OutcomeStatus::VerifyRejected,
+                        http_status: Some(follow_status.as_u16()),
+                        reason: "PMC proof-of-work download page instead of PDF".to_string(),
+                        next_action: Some("retry_later".to_string()),
+                        unexpected_events,
+                        confirmed_not_entitled: false,
+                        webvpn_egress_blocked_host: None,
+                        manual_opportunity: None,
+                    };
+                }
+                if challenge_markers(&bytes) {
+                    return self.challenge_failure(
+                        &follow_actual_host,
+                        &follow_final_url,
+                        follow_pub,
+                        candidate.provider,
+                        Some(follow_status.as_u16()),
+                        "challenge page",
+                        unexpected_events,
+                    );
+                }
+                let follow_base = follow_final_url;
+                let bytes_text = String::from_utf8_lossy(&bytes);
+                let extracted2 = extract_pdf_url_with_telemetry(&bytes_text, &follow_base);
+                for tmpl in &extracted2.filtered_templates {
+                    unexpected_events.push(("template_pdf_filtered".to_string(), tmpl.clone()));
+                }
+                if let Some(next2) = extracted2.url.filter(|u| u != &follow_base) {
+                    let follow_host =
+                        host_from_url(&next2).unwrap_or_else(|| "unknown".to_string());
+                    if let Ok(_permit) = self.limiter.acquire(&follow_host).await {
+                        let candidate2 = Candidate {
+                            url: next2.clone(),
+                            ..followed.clone()
+                        };
+                        match self
+                            .send_download_request_with_referer(
+                                &candidate2,
+                                &next2,
+                                Some(&follow_base),
+                            )
+                            .await
+                        {
+                            Ok(resp2)
+                                if resp2.status().is_success() && !is_html_response(&resp2) =>
+                            {
+                                response = resp2;
+                            }
+                            Ok(resp2) if resp2.status().is_success() => {
+                                let status2 = resp2.status().as_u16();
+                                let bytes2 = resp2.bytes().await.unwrap_or_default();
+                                return self
+                                    .save_html_artifact(
+                                        paper,
+                                        bytes2.to_vec(),
+                                        candidate.provider,
+                                        candidate.version,
+                                        status2,
+                                        unexpected_events,
+                                    )
+                                    .await;
+                            }
+                            Ok(resp2) => {
+                                let code2 = resp2.status().as_u16();
+                                let final2 = resp2.url().as_str().to_string();
+                                let cf2 = has_cf_mitigated_challenge(&resp2);
+                                let ra2 = resp2.headers().get("retry-after").cloned();
+                                let body2 = resp2.bytes().await.unwrap_or_default();
+                                return self.handle_non_success_response(
+                                    &candidate2,
+                                    paper,
+                                    code2,
+                                    &final2,
+                                    None,
+                                    cf2,
+                                    ra2.as_ref(),
+                                    &body2,
+                                    unexpected_events,
+                                );
+                            }
+                            Err(error) => {
+                                return DownloadOutcome::Failure {
+                                    status: AttemptStatus::NetworkError,
+                                    outcome: OutcomeStatus::NetworkError,
+                                    http_status: Some(follow_status.as_u16()),
+                                    reason: format!("PDF secondary follow-up failed: {error}"),
+                                    next_action: Some("retry_later".to_string()),
+                                    unexpected_events,
+                                    confirmed_not_entitled: false,
+                                    webvpn_egress_blocked_host: None,
+                                    manual_opportunity: None,
+                                };
+                            }
+                        }
+                    } else {
+                        return DownloadOutcome::simple_failure(
+                            AttemptStatus::Blocked,
+                            OutcomeStatus::BlockedByHost,
+                            Some(follow_status.as_u16()),
+                            format!("host {follow_host} blocked for secondary PDF follow-up"),
+                            Some("retry_later".to_string()),
+                        );
+                    }
+                } else {
+                    return self
+                        .save_html_artifact(
+                            paper,
+                            bytes.to_vec(),
+                            candidate.provider,
+                            candidate.version,
+                            follow_status.as_u16(),
+                            unexpected_events,
+                        )
+                        .await;
+                }
+            }
+        }
+
+        if !status.is_success() {
+            let code = status.as_u16();
+            let final_url = response.url().as_str().to_string();
+            let cf_chal = has_cf_mitigated_challenge(&response);
+            let retry_after = response.headers().get("retry-after").cloned();
+            let body = response.bytes().await.unwrap_or_default();
+            return self.handle_non_success_response(
+                candidate,
+                paper,
+                code,
+                &final_url,
+                els_status_header.as_deref(),
+                cf_chal,
+                retry_after.as_ref(),
+                &body,
+                unexpected_events,
+            );
+        }
+
+        if let Some(len) = response.content_length() {
+            if len > self.config.max_download_bytes {
+                return DownloadOutcome::simple_failure(
+                    AttemptStatus::Rejected,
+                    OutcomeStatus::VerifyRejected,
+                    Some(200),
+                    format!("content-length {len} exceeds limit"),
+                    None,
+                );
+            }
+        }
+
+        let temp_dir = self.config.temp_dir();
+        if let Err(error) = tokio::fs::create_dir_all(&temp_dir).await {
+            return DownloadOutcome::simple_failure(
+                AttemptStatus::NetworkError,
+                OutcomeStatus::NetworkError,
+                Some(200),
+                format!("cannot create temp directory: {error}"),
+                None,
+            );
+        }
+        let temp_path = temp_dir.join(format!("{}.part", Uuid::new_v4()));
+        let mut guard = TempGuard::new(temp_path.clone());
+        let mut file = match tokio::fs::File::create(&temp_path).await {
+            Ok(f) => f,
+            Err(error) => {
+                return DownloadOutcome::simple_failure(
+                    AttemptStatus::NetworkError,
+                    OutcomeStatus::NetworkError,
+                    Some(200),
+                    format!("cannot create temp file: {error}"),
+                    None,
+                );
+            }
+        };
+
+        let response_url = response.url().as_str().to_string();
+        let content_disposition = response
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        let mut stream = response.bytes_stream();
+        let mut hasher = Sha256::new();
+        let mut total = 0u64;
+        let mut prefix: Vec<u8> = Vec::new();
+        let mut header_checked = false;
+
+        while let Some(chunk) = stream.next().await {
+            let chunk = match chunk {
+                Ok(c) => c,
+                Err(error) => {
+                    let is_timeout = error.is_timeout();
+                    let desc = describe_reqwest_error(error);
+                    unexpected_events.push(("stream_read_error".to_string(), desc.clone()));
+                    return DownloadOutcome::Failure {
+                        status: if is_timeout {
+                            AttemptStatus::Timeout
+                        } else {
+                            AttemptStatus::NetworkError
+                        },
+                        outcome: if is_timeout {
+                            OutcomeStatus::Timeout
+                        } else {
+                            OutcomeStatus::NetworkError
+                        },
+                        http_status: Some(200),
+                        reason: format!("stream error: {desc}"),
+                        next_action: Some("retry_later".to_string()),
+                        unexpected_events,
+                        confirmed_not_entitled: false,
+                        webvpn_egress_blocked_host: None,
+                        manual_opportunity: None,
+                    };
+                }
+            };
+            total = total.saturating_add(chunk.len() as u64);
+            if total > self.config.max_download_bytes {
+                return DownloadOutcome::simple_failure(
+                    AttemptStatus::Rejected,
+                    OutcomeStatus::VerifyRejected,
+                    Some(200),
+                    "download exceeded size limit".to_string(),
+                    None,
+                );
+            }
+            if prefix.len() < 4096 {
+                let want = 4096 - prefix.len();
+                prefix.extend_from_slice(&chunk[..chunk.len().min(want)]);
+            }
+            if !header_checked && candidate.format == Format::Pdf && prefix.len() >= 5 {
+                if !looks_like_pdf(&prefix) {
+                    if looks_like_caj(&response_url, content_disposition.as_deref(), &prefix) {
+                        unexpected_events.push((
+                            "caj_format_detected".to_string(),
+                            format!("{host} returned CAJ format (never renamed to PDF)"),
+                        ));
+                        return DownloadOutcome::Failure {
+                            status: AttemptStatus::Rejected,
+                            outcome: OutcomeStatus::Unsupported,
+                            http_status: Some(200),
+                            reason: "CNKI CAJ format returned; keeping .caj boundary (never renamed to .pdf)".to_string(),
+                            next_action: Some("select_pdf_version".to_string()),
+                            unexpected_events,
+                            confirmed_not_entitled: false,
+                            webvpn_egress_blocked_host: None,
+                            manual_opportunity: None,
+                        };
+                    }
+                    if is_pmc_pow_page(&prefix) {
+                        unexpected_events
+                            .push(("pmc_pow_interstitial".to_string(), host.clone()));
+                        return DownloadOutcome::Failure {
+                            status: AttemptStatus::Rejected,
+                            outcome: OutcomeStatus::VerifyRejected,
+                            http_status: Some(200),
+                            reason: "PMC proof-of-work download page instead of PDF".to_string(),
+                            next_action: Some("retry_later".to_string()),
+                            unexpected_events,
+                            confirmed_not_entitled: false,
+                            webvpn_egress_blocked_host: None,
+                            manual_opportunity: None,
+                        };
+                    }
+                    if challenge_markers(&prefix) {
+                        return self.challenge_failure(
+                            &host,
+                            &response_url,
+                            pub_id,
+                            candidate.provider,
+                            Some(200),
+                            "challenge page",
+                            unexpected_events,
+                        );
+                    }
+                    unexpected_events.push((
+                        "unexpected_non_pdf".to_string(),
+                        format!("{host} returned non-PDF payload"),
+                    ));
+                    return DownloadOutcome::Failure {
+                        status: AttemptStatus::Rejected,
+                        outcome: OutcomeStatus::VerifyRejected,
+                        http_status: Some(200),
+                        reason: "response is not a PDF (missing %PDF- magic)".to_string(),
+                        next_action: None,
+                        unexpected_events,
+                        confirmed_not_entitled: false,
+                        webvpn_egress_blocked_host: None,
+                        manual_opportunity: None,
+                    };
+                }
+                header_checked = true;
+            }
+            if let Err(error) = file.write_all(&chunk).await {
+                return DownloadOutcome::simple_failure(
+                    AttemptStatus::NetworkError,
+                    OutcomeStatus::NetworkError,
+                    Some(200),
+                    format!("write failed: {error}"),
+                    None,
+                );
+            }
+            hasher.update(&chunk);
+        }
+
+        if let Err(error) = file.flush().await {
+            return DownloadOutcome::simple_failure(
+                AttemptStatus::NetworkError,
+                OutcomeStatus::NetworkError,
+                Some(200),
+                format!("flush failed: {error}"),
+                None,
+            );
+        }
+        drop(file);
+
+        if total == 0 {
+            return DownloadOutcome::simple_failure(
+                AttemptStatus::Rejected,
+                OutcomeStatus::VerifyRejected,
+                Some(200),
+                "empty response".to_string(),
+                None,
+            );
+        }
+        if candidate.format == Format::Pdf && !looks_like_pdf(&prefix) {
+            return DownloadOutcome::simple_failure(
+                AttemptStatus::Rejected,
+                OutcomeStatus::VerifyRejected,
+                Some(200),
+                "response is not a PDF".to_string(),
+                None,
+            );
+        }
+
+        let verify_path = temp_path.clone();
+        let verify_paper = paper.clone();
+        let format = candidate.format;
+        let _verify_permit = self.verify_sem.acquire().await;
+        let verification = tokio::task::spawn_blocking(move || match format {
+            Format::Pdf => verify::verify_pdf(&verify_path, &verify_paper),
+            Format::JatsXml => verify::verify_jats_xml(&verify_path, &verify_paper),
+            Format::Html => verify::verify_html(&verify_path, &verify_paper),
+        })
+        .await
+        .unwrap_or_else(|error| Verification {
+            ok: false,
+            reason: format!("verification task failed: {error}"),
+            pages: 0,
+            title_match: None,
+            has_text: false,
+        });
+
+        if !verification.ok {
+            unexpected_events.push((
+                "verify_rejected".to_string(),
+                verification.reason.clone(),
+            ));
+            return DownloadOutcome::Failure {
+                status: AttemptStatus::Rejected,
+                outcome: OutcomeStatus::VerifyRejected,
+                http_status: Some(200),
+                reason: verification.reason.clone(),
+                next_action: None,
+                unexpected_events,
+                confirmed_not_entitled: false,
+                webvpn_egress_blocked_host: None,
+                manual_opportunity: None,
+            };
+        }
+
+        let final_path = self.resolve_output_path(paper, candidate.format);
+        if let Some(parent) = final_path.parent() {
+            if let Err(error) = tokio::fs::create_dir_all(parent).await {
+                return DownloadOutcome::simple_failure(
+                    AttemptStatus::NetworkError,
+                    OutcomeStatus::NetworkError,
+                    Some(200),
+                    format!("cannot create output directory: {error}"),
+                    None,
+                );
+            }
+        }
+        if let Err(error) = tokio::fs::rename(&temp_path, &final_path).await {
+            return DownloadOutcome::simple_failure(
+                AttemptStatus::NetworkError,
+                OutcomeStatus::NetworkError,
+                Some(200),
+                format!("cannot finalize output file: {error}"),
+                None,
+            );
+        }
+        guard.defuse();
+
+        let sha256 = hex::encode(hasher.finalize());
+        let mtime_ns = tokio::fs::metadata(&final_path)
+            .await
+            .ok()
+            .and_then(|meta| modified_ns(&meta))
+            .unwrap_or(0);
+        let _ = self.ledger.put_local_cache(
+            &paper.key(),
+            candidate.format,
+            &final_path,
+            total,
+            mtime_ns,
+            &sha256,
+            &verification,
+        );
+        let artifact = Artifact {
+            path: final_path,
+            sha256,
+            bytes: total,
+            format: candidate.format,
+            version: candidate.version,
+            source: candidate.provider,
+            verification,
+        };
+        DownloadOutcome::Success {
+            artifact,
+            unexpected_events,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_non_success_response(
+        &self,
+        candidate: &Candidate,
+        paper: &PaperRef,
+        code: u16,
+        final_url: &str,
+        els_status_header: Option<&str>,
+        cf_mitigated_challenge: bool,
+        retry_after: Option<&reqwest::header::HeaderValue>,
+        body: &[u8],
+        mut unexpected_events: Vec<(String, String)>,
+    ) -> DownloadOutcome {
+        let response_host =
+            host_from_url(final_url).unwrap_or_else(|| "unknown".to_string());
+        let pub_id = classify_publisher(paper.doi.as_deref(), Some(final_url));
+        let webvpn_host = self.institution.webvpn_host();
+
+        let decision = classify_http_failure(
+            candidate.provider,
+            pub_id,
+            code,
+            final_url,
+            els_status_header,
+            cf_mitigated_challenge,
+            body,
+            Some(webvpn_host),
+        );
+
+        match decision {
+            AccessDecision::PmcPowInterstitial => {
+                unexpected_events.push(("pmc_pow_interstitial".to_string(), response_host));
+                DownloadOutcome::Failure {
+                    status: AttemptStatus::Rejected,
+                    outcome: OutcomeStatus::VerifyRejected,
+                    http_status: Some(code),
+                    reason: "PMC proof-of-work download page instead of PDF".to_string(),
+                    next_action: Some("retry_later".to_string()),
+                    unexpected_events,
+                    confirmed_not_entitled: false,
+                    webvpn_egress_blocked_host: None,
+                    manual_opportunity: None,
+                }
+            }
+            AccessDecision::WebVpnEgressBlocked { reason } => {
+                // CRITICAL: NEVER poison the WebVPN gateway host or mark WebVPN expired!
+                unexpected_events.push((
+                    "http_406_webvpn_egress_blocked".to_string(),
+                    format!("{} ({})", pub_id.as_str(), code),
+                ));
+                self.institution
+                    .mark_session_valid("publisher blocked WebVPN egress IP (HTTP 406)");
+                let upstream_host = paper
+                    .doi
+                    .as_deref()
+                    .map(|d| classify_publisher(Some(d), Some(final_url)).as_str().to_string())
+                    .unwrap_or_else(|| response_host.clone());
+                DownloadOutcome::Failure {
+                    status: AttemptStatus::Blocked,
+                    outcome: OutcomeStatus::BlockedByHost,
+                    http_status: Some(code),
+                    reason,
+                    next_action: Some("direct_or_login".to_string()),
+                    unexpected_events,
+                    confirmed_not_entitled: false,
+                    webvpn_egress_blocked_host: Some(upstream_host),
+                    manual_opportunity: None,
+                }
+            }
+            AccessDecision::EgressNotInstitutional { reason } => {
+                unexpected_events.push((
+                    "egress_not_institutional".to_string(),
+                    format!("{} ({})", pub_id.as_str(), code),
+                ));
+                let unlock_url = linkinghub_to_sciencedirect(final_url)
+                    .unwrap_or_else(|| final_url.to_string());
+                DownloadOutcome::Failure {
+                    status: AttemptStatus::HttpError,
+                    outcome: OutcomeStatus::NeedsLogin,
+                    http_status: Some(code),
+                    reason,
+                    next_action: Some("check_campus_network".to_string()),
+                    unexpected_events,
+                    confirmed_not_entitled: false,
+                    webvpn_egress_blocked_host: None,
+                    manual_opportunity: Some(build_manual_opportunity(
+                        &unlock_url,
+                        pub_id,
+                        "publisher_sso",
+                        ManualUnlockKind::PublisherSso,
+                        "egress IP is off-campus; check proxy/VPN or unlock via campus WebVPN/CARSI",
+                    )),
+                }
+            }
+            AccessDecision::RateLimited { reason } => {
+                let wait = parse_retry_after(retry_after);
+                let cooldown = Duration::from_secs(wait.unwrap_or(60).clamp(1, 3600));
+                let block_reason = format!("HTTP {code}");
+                if !response_host.eq_ignore_ascii_case(webvpn_host) {
+                    self.limiter
+                        .record_rate_limit(&response_host, wait.map(Duration::from_secs));
+                    let tripped = self.limiter.record_host_block(&response_host, &block_reason);
+                    if tripped {
+                        unexpected_events.push((
+                            "host_circuit_breaker_tripped".to_string(),
+                            response_host.clone(),
+                        ));
+                    }
+                    self.block_host_with_events(&response_host, pub_id, cooldown, &block_reason);
+                    let _ = self.ledger.set_cooldown(
+                        &response_host,
+                        cooldown_deadline_secs(cooldown.as_secs()),
+                        &block_reason,
+                    );
+                }
+                unexpected_events.push((format!("http_{code}_rate_limited"), response_host));
+                DownloadOutcome::Failure {
+                    status: AttemptStatus::RateLimited,
+                    outcome: OutcomeStatus::RateLimited,
+                    http_status: Some(code),
+                    reason,
+                    next_action: Some("retry_later".to_string()),
+                    unexpected_events,
+                    confirmed_not_entitled: false,
+                    webvpn_egress_blocked_host: None,
+                    manual_opportunity: None,
+                }
+            }
+            AccessDecision::Challenge {
+                reason,
+                solvable_manually,
+            } => {
+                let mut out = self.challenge_failure(
+                    &response_host,
+                    final_url,
+                    pub_id,
+                    candidate.provider,
+                    Some(code),
+                    &reason,
+                    unexpected_events,
+                );
+                if let DownloadOutcome::Failure {
+                    ref mut manual_opportunity,
+                    ..
+                } = out
+                {
+                    if !solvable_manually {
+                        *manual_opportunity = None;
+                    }
+                }
+                out
+            }
+            AccessDecision::NeedsLogin {
+                channel,
+                reason,
+                solvable_manually,
+                is_js_redirect,
+            } => {
+                if channel == "webvpn" {
+                    self.institution
+                        .mark_session_expired(paper.doi.as_deref(), &reason);
+                }
+                if is_js_redirect {
+                    unexpected_events.push(("js_redirect_detected".to_string(), response_host));
+                } else {
+                    unexpected_events.push((format!("http_{code}_needs_login"), response_host));
+                }
+                let unlock_url = if channel == "webvpn" {
+                    self.institution.login_url()
+                } else {
+                    linkinghub_to_sciencedirect(final_url).unwrap_or_else(|| final_url.to_string())
+                };
+                let opp = solvable_manually.then(|| {
+                    if channel == "webvpn" {
+                        ManualOpportunity {
+                            url: unlock_url,
+                            publisher: pub_id,
+                            channel: "webvpn".to_string(),
+                            kind: ManualUnlockKind::WebVpnLogin,
+                            reason: reason.clone(),
+                            scope: format!("webvpn:{}", self.institution.school_id()),
+                            scope_domains: vec![webvpn_host.to_string()],
+                        }
+                    } else {
+                        build_manual_opportunity(
+                            &unlock_url,
+                            pub_id,
+                            &channel,
+                            ManualUnlockKind::PublisherSso,
+                            &reason,
+                        )
+                    }
+                });
+                DownloadOutcome::Failure {
+                    status: AttemptStatus::HttpError,
+                    outcome: OutcomeStatus::NeedsLogin,
+                    http_status: Some(code),
+                    reason,
+                    next_action: Some("login".to_string()),
+                    unexpected_events,
+                    confirmed_not_entitled: false,
+                    webvpn_egress_blocked_host: None,
+                    manual_opportunity: opp,
+                }
+            }
+            AccessDecision::NotEntitled {
+                reason,
+                next_action,
+            } => {
+                let confirmed = next_action != "configure_tdm_key";
+                if confirmed {
+                    unexpected_events.push((
+                        "confirmed_not_entitled".to_string(),
+                        format!("{}: HTTP {code}", pub_id.as_str()),
+                    ));
+                }
+                DownloadOutcome::Failure {
+                    status: AttemptStatus::HttpError,
+                    outcome: OutcomeStatus::NotEntitled,
+                    http_status: Some(code),
+                    reason,
+                    next_action: Some(next_action.to_string()),
+                    unexpected_events,
+                    confirmed_not_entitled: confirmed,
+                    webvpn_egress_blocked_host: None,
+                    manual_opportunity: None,
+                }
+            }
+            AccessDecision::NotFound { reason } => DownloadOutcome::Failure {
+                status: AttemptStatus::HttpError,
+                outcome: OutcomeStatus::NoOaVersion,
+                http_status: Some(code),
+                reason,
+                next_action: Some("retry_later".to_string()),
+                unexpected_events,
+                confirmed_not_entitled: false,
+                webvpn_egress_blocked_host: None,
+                manual_opportunity: None,
+            },
+            AccessDecision::OtherHttpError { reason } => {
+                unexpected_events.push((format!("http_{code}_error"), response_host));
+                DownloadOutcome::Failure {
+                    status: AttemptStatus::HttpError,
+                    outcome: if code == 403 {
+                        OutcomeStatus::NoOaVersion
+                    } else {
+                        OutcomeStatus::VerifyRejected
+                    },
+                    http_status: Some(code),
+                    reason,
+                    next_action: Some("retry_later".to_string()),
+                    unexpected_events,
+                    confirmed_not_entitled: false,
+                    webvpn_egress_blocked_host: None,
+                    manual_opportunity: None,
+                }
+            }
+        }
+    }
+
+    async fn download_browser_inner(
+        &self,
+        candidate: &Candidate,
+        paper: &PaperRef,
+    ) -> DownloadOutcome {
+        match self
+            .browser_manager
+            .fetch_document_with_opens(&candidate.url)
+            .await
+        {
+            Ok((doc, _opens)) => {
+                self.institution.sync_vault_into_jar();
+                self.verify_and_save_browser_document(paper, doc, candidate.provider)
+                    .await
+            }
+            Err(error) => {
+                let message = error.to_string();
+                let lower = message.to_ascii_lowercase();
+                let (status, outcome, next_action) = if lower.contains("not entitled") {
+                    (
+                        AttemptStatus::Rejected,
+                        OutcomeStatus::NotEntitled,
+                        Some("request_author".to_string()),
+                    )
+                } else if lower.contains("login")
+                    || lower.contains("401")
+                    || lower.contains("403")
+                    || lower.contains("sso")
+                {
+                    (
+                        AttemptStatus::HttpError,
+                        OutcomeStatus::NeedsLogin,
+                        Some("login".to_string()),
+                    )
+                } else if lower.contains("challenge") || lower.contains("captcha") {
+                    (
+                        AttemptStatus::Blocked,
+                        OutcomeStatus::BlockedByHost,
+                        Some("retry_later".to_string()),
+                    )
+                } else {
+                    (
+                        AttemptStatus::NetworkError,
+                        OutcomeStatus::NetworkError,
+                        Some("retry_later".to_string()),
+                    )
+                };
+                DownloadOutcome::Failure {
+                    status,
+                    outcome,
+                    http_status: Some(200),
+                    reason: format!("browser fetch: {message}"),
+                    next_action,
+                    unexpected_events: vec![("browser_fetch_error".to_string(), message)],
+                    confirmed_not_entitled: outcome == OutcomeStatus::NotEntitled,
+                    webvpn_egress_blocked_host: None,
+                    manual_opportunity: None,
+                }
+            }
+        }
+    }
+
+    async fn verify_and_save_browser_document(
+        &self,
+        paper: &PaperRef,
+        doc: BrowserDocument,
+        source: ProviderId,
+    ) -> DownloadOutcome {
+        if doc.bytes.len() as u64 > self.config.max_download_bytes {
+            return DownloadOutcome::simple_failure(
+                AttemptStatus::Rejected,
+                OutcomeStatus::VerifyRejected,
+                Some(200),
+                "browser document exceeds download size limit".into(),
+                None,
+            );
+        }
+        match doc.format {
+            Format::Pdf => {
+                if !looks_like_pdf(&doc.bytes) {
+                    return DownloadOutcome::simple_failure(
+                        AttemptStatus::Rejected,
+                        OutcomeStatus::VerifyRejected,
+                        Some(200),
+                        "browser response is not a PDF".into(),
+                        None,
+                    );
+                }
+                self.save_verified_bytes(paper, doc.bytes, Format::Pdf, source, None, 200, Vec::new())
+                    .await
+            }
+            Format::Html => {
+                self.save_html_artifact(paper, doc.bytes, source, None, 200, Vec::new())
+                    .await
+            }
+            Format::JatsXml => {
+                self.save_verified_bytes(
+                    paper,
+                    doc.bytes,
+                    Format::JatsXml,
+                    source,
+                    None,
+                    200,
+                    Vec::new(),
+                )
+                .await
+            }
+        }
+    }
+
+    async fn save_html_artifact(
+        &self,
+        paper: &PaperRef,
+        html: Vec<u8>,
+        source: ProviderId,
+        version: Option<Version>,
+        http_status: u16,
+        unexpected_events: Vec<(String, String)>,
+    ) -> DownloadOutcome {
+        self.save_verified_bytes(
+            paper,
+            html,
+            Format::Html,
+            source,
+            version,
+            http_status,
+            unexpected_events,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn save_verified_bytes(
+        &self,
+        paper: &PaperRef,
+        bytes: Vec<u8>,
+        format: Format,
+        source: ProviderId,
+        version: Option<Version>,
+        http_status: u16,
+        mut unexpected_events: Vec<(String, String)>,
+    ) -> DownloadOutcome {
+        let temp_dir = self.config.temp_dir();
+        if let Err(error) = tokio::fs::create_dir_all(&temp_dir).await {
+            return DownloadOutcome::simple_failure(
+                AttemptStatus::NetworkError,
+                OutcomeStatus::NetworkError,
+                Some(http_status),
+                format!("cannot create temp directory: {error}"),
+                None,
+            );
+        }
+        let temp_path = temp_dir.join(format!("{}.part", Uuid::new_v4()));
+        let mut guard = TempGuard::new(temp_path.clone());
+        if let Err(error) = tokio::fs::write(&temp_path, &bytes).await {
+            return DownloadOutcome::simple_failure(
+                AttemptStatus::NetworkError,
+                OutcomeStatus::NetworkError,
+                Some(http_status),
+                format!("cannot write temp file: {error}"),
+                None,
+            );
+        }
+        let verify_path = temp_path.clone();
+        let verify_paper = paper.clone();
+        let _verify_permit = self.verify_sem.acquire().await;
+        let verification = tokio::task::spawn_blocking(move || match format {
+            Format::Pdf => verify::verify_pdf(&verify_path, &verify_paper),
+            Format::JatsXml => verify::verify_jats_xml(&verify_path, &verify_paper),
+            Format::Html => verify::verify_html(&verify_path, &verify_paper),
+        })
+        .await
+        .unwrap_or_else(|error| Verification {
+            ok: false,
+            reason: format!("verification task failed: {error}"),
+            pages: 0,
+            title_match: None,
+            has_text: false,
+        });
+        if !verification.ok {
+            unexpected_events.push(("verify_rejected".to_string(), verification.reason.clone()));
+            return DownloadOutcome::Failure {
+                status: AttemptStatus::Rejected,
+                outcome: OutcomeStatus::VerifyRejected,
+                http_status: Some(http_status),
+                reason: verification.reason.clone(),
+                next_action: None,
+                unexpected_events,
+                confirmed_not_entitled: false,
+                webvpn_egress_blocked_host: None,
+                manual_opportunity: None,
+            };
+        }
+
+        let final_path = self.resolve_output_path(paper, format);
+        if let Some(parent) = final_path.parent() {
+            if let Err(error) = tokio::fs::create_dir_all(parent).await {
+                return DownloadOutcome::simple_failure(
+                    AttemptStatus::NetworkError,
+                    OutcomeStatus::NetworkError,
+                    Some(http_status),
+                    format!("cannot create output directory: {error}"),
+                    None,
+                );
+            }
+        }
+        if let Err(error) = tokio::fs::rename(&temp_path, &final_path).await {
+            return DownloadOutcome::simple_failure(
+                AttemptStatus::NetworkError,
+                OutcomeStatus::NetworkError,
+                Some(http_status),
+                format!("cannot finalize output: {error}"),
+                None,
+            );
+        }
+        guard.defuse();
+
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let sha256 = hex::encode(hasher.finalize());
+        let bytes_len = bytes.len() as u64;
+        let mtime_ns = tokio::fs::metadata(&final_path)
+            .await
+            .ok()
+            .and_then(|meta| modified_ns(&meta))
+            .unwrap_or(0);
+        let _ = self.ledger.put_local_cache(
+            &paper.key(),
+            format,
+            &final_path,
+            bytes_len,
+            mtime_ns,
+            &sha256,
+            &verification,
+        );
+        DownloadOutcome::Success {
+            artifact: Artifact {
+                path: final_path,
+                sha256,
+                bytes: bytes_len,
+                format,
+                version,
+                source,
+                verification,
+            },
+            unexpected_events,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn challenge_failure(
+        &self,
+        host: &str,
+        url: &str,
+        pub_id: PublisherId,
+        provider: ProviderId,
+        http_status: Option<u16>,
+        context: &str,
+        mut unexpected_events: Vec<(String, String)>,
+    ) -> DownloadOutcome {
+        if host.ends_with("ncbi.nlm.nih.gov") {
+            unexpected_events.push(("ncbi_challenge_page".to_string(), host.to_string()));
+            return DownloadOutcome::Failure {
+                status: AttemptStatus::Rejected,
+                outcome: OutcomeStatus::VerifyRejected,
+                http_status,
+                reason: format!("NCBI challenge page instead of PDF from {host} ({context})"),
+                next_action: Some("retry_later".to_string()),
+                unexpected_events,
+                confirmed_not_entitled: false,
+                webvpn_egress_blocked_host: None,
+                manual_opportunity: None,
+            };
+        }
+        if host == "hdl.handle.net" || host == "doi.org" || host == "dx.doi.org" {
+            unexpected_events.push(("redirector_challenge".to_string(), host.to_string()));
+            return DownloadOutcome::Failure {
+                status: AttemptStatus::Rejected,
+                outcome: OutcomeStatus::VerifyRejected,
+                http_status,
+                reason: format!("redirector challenge page from {host} ({context})"),
+                next_action: Some("retry_later".to_string()),
+                unexpected_events,
+                confirmed_not_entitled: false,
+                webvpn_egress_blocked_host: None,
+                manual_opportunity: None,
+            };
+        }
+
+        // CRITICAL: Never poison the WebVPN gateway host when one publisher challenges!
+        let is_webvpn_gateway = host.eq_ignore_ascii_case(self.institution.webvpn_host())
+            || provider == ProviderId::InstitutionWebVpn;
+        let policy = policy_for(pub_id);
+        if !is_webvpn_gateway && policy.host_cooldown_on_challenge_secs > 0 {
+            let tripped = self
+                .limiter
+                .record_host_block(host, "challenge page returned");
+            if tripped {
+                unexpected_events.push((
+                    "host_circuit_breaker_tripped".to_string(),
+                    host.to_string(),
+                ));
+            }
+            let cooldown = Duration::from_secs(policy.host_cooldown_on_challenge_secs);
+            self.block_host_with_events(host, pub_id, cooldown, "challenge page returned");
+            let _ = self.ledger.set_cooldown(
+                host,
+                cooldown_deadline_secs(cooldown.as_secs()),
+                "challenge page returned",
+            );
+        }
+        unexpected_events.push((
+            match http_status {
+                Some(code) => format!("http_{code}_challenge"),
+                None => "challenge_interstitial".to_string(),
+            },
+            host.to_string(),
+        ));
+        let opp = policy.supports_one_shot_browser_unlock.then(|| {
+            build_manual_opportunity(
+                url,
+                pub_id,
+                "challenge",
+                ManualUnlockKind::Challenge,
+                &format!("{} returned verification challenge on {host}", pub_id.display_name()),
+            )
+        });
+        DownloadOutcome::Failure {
+            status: AttemptStatus::Blocked,
+            outcome: OutcomeStatus::BlockedByHost,
+            http_status,
+            reason: format!("challenge page instead of PDF from {host}"),
+            next_action: Some("retry_later".to_string()),
+            unexpected_events,
+            confirmed_not_entitled: false,
+            webvpn_egress_blocked_host: None,
+            manual_opportunity: opp,
+        }
+    }
+
+    async fn local_artifact(&self, paper: &PaperRef) -> Option<Artifact> {
+        let key = paper.key();
+        for (format, extension) in [
+            (Format::Pdf, "pdf"),
+            (Format::JatsXml, "xml"),
+            (Format::Html, "html"),
+        ] {
+            let mut path = self.config.output_path(paper);
+            if extension != "pdf" {
+                path.set_extension(extension);
+            }
+            let metadata = match tokio::fs::metadata(&path).await {
+                Ok(meta) if meta.is_file() => meta,
+                _ => continue,
+            };
+            let size = metadata.len();
+            let mtime_ns = modified_ns(&metadata).unwrap_or(0);
+            let path_string = path.to_string_lossy().to_string();
+            if let Ok(Some(entry)) = self.ledger.get_local_cache(&key, format) {
+                if entry.path == path_string
+                    && entry.size == size
+                    && entry.mtime_ns == mtime_ns
+                    && entry.verification.ok
+                {
+                    return Some(Artifact {
+                        path,
+                        sha256: entry.sha256,
+                        bytes: size,
+                        format,
+                        version: None,
+                        source: ProviderId::Local,
+                        verification: entry.verification,
+                    });
+                }
+            }
+            let bytes = match tokio::fs::read(&path).await {
+                Ok(bytes) => bytes,
+                Err(_) => continue,
+            };
+            let verify_paper = paper.clone();
+            let computed = tokio::task::spawn_blocking(move || {
+                let mut hasher = Sha256::new();
+                hasher.update(&bytes);
+                let verification = match format {
+                    Format::Pdf => verify::verify_pdf_bytes(&bytes, &verify_paper),
+                    Format::JatsXml => verify::verify_jats_xml_bytes(&bytes, &verify_paper),
+                    Format::Html => verify::verify_html_bytes(&bytes, &verify_paper),
+                };
+                (
+                    verification,
+                    hex::encode(hasher.finalize()),
+                    bytes.len() as u64,
+                )
+            })
+            .await
+            .ok()?;
+            let (verification, sha256, bytes_len) = computed;
+            if !verification.ok {
+                continue;
+            }
+            let _ = self.ledger.put_local_cache(
+                &key,
+                format,
+                &path,
+                size,
+                mtime_ns,
+                &sha256,
+                &verification,
+            );
+            return Some(Artifact {
+                path,
+                sha256,
+                bytes: bytes_len,
+                format,
+                version: None,
+                source: ProviderId::Local,
+                verification,
+            });
+        }
+        None
+    }
+
+    fn record_attempt(&self, job_id: &str, paper: &PaperRef, attempt: &Attempt) {
+        if let Err(error) = self.ledger.record_attempt(job_id, &paper.key(), attempt) {
+            tracing::warn!(%error, "ledger record_attempt failed");
+        }
+    }
+
+    fn record_result(&self, job_id: &str, paper: &PaperRef, result: &PaperResult) {
+        if let Err(error) = self.ledger.record_result(job_id, paper, result) {
+            tracing::warn!(%error, "ledger record_result failed");
+        }
+        let status_str = Some(result.status.as_str().to_string());
+        self.events.paper_status(
+            paper.key(),
+            paper.doi.clone(),
+            "done",
+            status_str,
+            result.source.map(|p| p.as_str().to_string()),
+            result
+                .artifact
+                .as_ref()
+                .map(|a| a.path.display().to_string()),
+            result.message.clone(),
+            Some(result.elapsed_ms),
+        );
+        self.events.task_completed(
+            &paper.key(),
+            paper.doi.as_deref(),
+            result.status,
+            result.telemetry.clone(),
+        );
+    }
+
+    fn block_host_with_events(
+        &self,
+        host: &str,
+        pub_id: PublisherId,
+        cooldown: Duration,
+        reason: &str,
+    ) {
+        self.limiter.block_host(host, cooldown, reason);
+        let until_secs = cooldown_deadline_secs(cooldown.as_secs()).max(0) as u64;
+        let until_ms = until_secs.saturating_mul(1000);
+        self.events.host_blocked(host, until_ms, reason);
+        self.events.host_cooldown(
+            host,
+            Some(pub_id.as_str()),
+            Some("direct"),
+            until_ms,
+            reason,
+            true,
+        );
+        let events = self.events.clone();
+        let host = host.to_string();
+        let pub_str = pub_id.as_str().to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(cooldown).await;
+            events.host_unblocked(&host, until_ms);
+            events.host_cooldown(&host, Some(&pub_str), Some("direct"), until_ms, "expired", false);
+        });
+    }
+}
+
+fn build_manual_opportunity(
+    url: &str,
+    publisher: PublisherId,
+    channel: &str,
+    kind: ManualUnlockKind,
+    reason: &str,
+) -> ManualOpportunity {
+    let host = host_from_url(url);
+    let scope = format!("publisher:{}", publisher.as_str());
+    ManualOpportunity {
+        url: url.to_string(),
+        publisher,
+        channel: channel.to_string(),
+        kind,
+        reason: reason.to_string(),
+        scope,
+        scope_domains: host.into_iter().collect(),
+    }
+}
+
+fn enrich_paper_from_metadata(paper: &mut PaperRef, meta: &ResolvedPaperMetadata) {
+    if paper.doi.is_none() {
+        paper.doi = meta.doi.clone();
+    }
+    if paper.pmid.is_none() {
+        paper.pmid = meta.pmid.clone();
+    }
+    if paper.pmcid.is_none() {
+        paper.pmcid = meta.pmcid.clone();
+    }
+    if paper.arxiv_id.is_none() {
+        paper.arxiv_id = meta.arxiv_id.clone();
+    }
+    if paper.title.is_none() {
+        paper.title = meta.title.clone();
+    }
+    if paper.year.is_none() {
+        paper.year = meta.year;
+    }
+}
+
+fn to_domain_job_summary(s: &StateJobSummary) -> JobSummary {
+    JobSummary {
+        job_id: s.job_id.clone(),
+        name: Some(s.name.clone()),
+        state: s.state.as_str().to_string(),
+        total: s.total,
+        counts: s.counts.clone(),
+        completed: s.completed_count,
+        failed: s.failed_count,
+        papers_per_sec: s.papers_per_sec,
+        eta_ms: s.eta_ms,
+        updated_at_ms: s.updated_at_ms,
+    }
+}
+
+fn populate_failure_diagnostics(result: &mut PaperResult) {
+    if result.status.is_success() {
+        return;
+    }
+    result.source_failures = result
+        .attempts
+        .iter()
+        .filter(|a| a.status != AttemptStatus::Success && a.status != AttemptStatus::Cancelled)
+        .map(|a| SourceFailure {
+            provider: a.provider.as_str().to_string(),
+            stage: Some("download".to_string()),
+            error_type: format!("{:?}", a.status).to_ascii_lowercase(),
+            http_status: a.http_status,
+            reason: a.reason.clone(),
+            next_action: result.next_action.clone(),
+        })
+        .collect();
+    result.agent_hint = Some(match result.status {
+        OutcomeStatus::NotEntitled => {
+            "Confirmed NOT_ENTITLED: do NOT retry or trigger manual login; suggest ILL or author request."
+                .to_string()
+        }
+        OutcomeStatus::NeedsLogin | OutcomeStatus::ManualRequired | OutcomeStatus::Challenge => {
+            "Solvable via one-shot manual unlock (trigger_manual_unlock) using the user's real browser."
+                .to_string()
+        }
+        OutcomeStatus::ManualTimeout => {
+            "One-shot manual unlock timed out; user may retry unlock when ready.".to_string()
+        }
+        OutcomeStatus::NetworkError | OutcomeStatus::Timeout | OutcomeStatus::RateLimited => {
+            "Transient network/rate-limit issue; retry later or try alternate campus/WebVPN route."
+                .to_string()
+        }
+        OutcomeStatus::BlockedByHost => {
+            "Host is in challenge cooldown; use one-shot manual unlock or OA/PMC fallback."
+                .to_string()
+        }
+        _ => "Check DOI/title metadata or try institutional access / OA search.".to_string(),
+    });
+}
+
+fn paper_from_manual_request(
+    req: &ManualUnlockRequest,
+    pending_task: Option<&ManualUnlockTask>,
+) -> Option<PaperRef> {
+    if let Some(paper) = &req.paper {
+        return Some(paper.clone());
+    }
+    let doi = req
+        .doi
+        .clone()
+        .or_else(|| pending_task.and_then(|t| t.doi.clone()));
+    doi.and_then(|d| PaperRef::parse_input(&d).ok())
+}
+
+fn route_label_for_provider(provider: ProviderId) -> String {
+    match provider {
+        ProviderId::Local => "local".to_string(),
+        ProviderId::Elsevier | ProviderId::Wiley | ProviderId::Springer => {
+            format!("tdm:{}", provider.as_str())
+        }
+        ProviderId::Institution => "institution:direct".to_string(),
+        ProviderId::InstitutionWebVpn => "institution:webvpn".to_string(),
+        ProviderId::Browser | ProviderId::Obscura => "browser:session".to_string(),
+        _ => format!("oa:{}", provider.as_str()),
+    }
+}
+
+fn adjust_tdm_priorities(candidates: &mut [Candidate], publisher: PublisherId) {
+    for cand in candidates.iter_mut() {
+        let mismatch = match cand.provider {
+            ProviderId::Elsevier => {
+                publisher != PublisherId::Unknown && publisher != PublisherId::Elsevier
+            }
+            ProviderId::Wiley => {
+                publisher != PublisherId::Unknown && publisher != PublisherId::Wiley
+            }
+            ProviderId::Springer => {
+                publisher != PublisherId::Unknown && publisher != PublisherId::Springer
+            }
+            _ => false,
+        };
+        if mismatch {
+            cand.priority = cand.priority.max(85);
+        }
+    }
+}
+
+fn has_cf_mitigated_challenge(response: &reqwest::Response) -> bool {
+    response
+        .headers()
+        .get("cf-mitigated")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("challenge"))
+}
+
+fn is_institution_provider(provider: ProviderId) -> bool {
+    matches!(
+        provider,
+        ProviderId::Institution | ProviderId::InstitutionWebVpn
+    )
+}
+
+fn pmcid_from_efetch_url(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw).ok()?;
+    url.query_pairs().find_map(|(key, value)| {
+        if key == "id" {
+            Some(value.into_owned())
+        } else {
+            None
+        }
+    })
+}
+
+fn modified_ns(meta: &std::fs::Metadata) -> Option<u64> {
+    let modified = meta.modified().ok()?;
+    let duration = modified.duration_since(UNIX_EPOCH).ok()?;
+    Some(duration.as_nanos() as u64)
+}
+
+type ProviderOutcome = (Vec<Candidate>, Option<Attempt>);
+
+async fn run_provider<F>(provider: ProviderId, future: F, timeout: Duration) -> ProviderOutcome
+where
+    F: Future<Output = Result<Vec<Candidate>>>,
+{
+    let started = Instant::now();
+    match tokio::time::timeout(timeout, future).await {
+        Ok(Ok(candidates)) => (candidates, None),
+        Ok(Err(error)) => {
+            let (status, reason) = match &error {
+                FetchError::HostBlocked { .. } => (AttemptStatus::Blocked, error.to_string()),
+                FetchError::RateLimited(_) => (AttemptStatus::RateLimited, error.to_string()),
+                _ => (AttemptStatus::NetworkError, error.to_string()),
+            };
+            (
+                Vec::new(),
+                Some(Attempt {
+                    provider,
+                    url: String::new(),
+                    status,
+                    http_status: None,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    bytes: 0,
+                    reason,
+                }),
+            )
+        }
+        Err(_) => (
+            Vec::new(),
+            Some(Attempt {
+                provider,
+                url: String::new(),
+                status: AttemptStatus::Timeout,
+                http_status: None,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                bytes: 0,
+                reason: "provider metadata route timed out".to_string(),
+            }),
+        ),
+    }
+}
+
+fn collect_provider_outputs(
+    outputs: Vec<ProviderOutcome>,
+) -> (Vec<Candidate>, Vec<Attempt>, Vec<String>) {
+    let mut candidates = Vec::new();
+    let mut attempts = Vec::new();
+    let mut errors = Vec::new();
+    for (found, attempt) in outputs {
+        candidates.extend(found);
+        if let Some(attempt) = attempt {
+            if !attempt.reason.is_empty() {
+                errors.push(format!("{}: {}", attempt.provider.as_str(), attempt.reason));
+            }
+            attempts.push(attempt);
+        }
+    }
+    (candidates, attempts, errors)
+}
+
+async fn resolve_all(
+    paper: &PaperRef,
+    ctx: &ProviderContext,
+    timeout: Duration,
+) -> (Vec<Candidate>, Vec<Attempt>, Vec<String>) {
+    let (oa_result, epmc_result, ncbi_result, upw_result, tdm_result) = tokio::join!(
+        run_provider(
+            ProviderId::OpenAlex,
+            providers::openalex::resolve(paper, ctx),
+            timeout
+        ),
+        run_provider(
+            ProviderId::EuropePmc,
+            providers::europepmc::resolve(paper, ctx),
+            timeout
+        ),
+        run_provider(
+            ProviderId::NcbiPmc,
+            providers::ncbi_pmc::resolve(paper, ctx),
+            timeout
+        ),
+        run_provider(
+            ProviderId::Unpaywall,
+            providers::unpaywall::resolve(paper, ctx),
+            timeout
+        ),
+        run_provider(
+            ProviderId::Elsevier,
+            providers::tdm::resolve(paper, ctx),
+            timeout
+        ),
+    );
+    collect_provider_outputs(vec![
+        oa_result,
+        epmc_result,
+        ncbi_result,
+        upw_result,
+        tdm_result,
+    ])
+}
+
+async fn resolve_fast(
+    paper: &PaperRef,
+    ctx: &ProviderContext,
+    timeout: Duration,
+) -> (Vec<Candidate>, Vec<Attempt>, Vec<String>) {
+    if paper.doi.is_none() && (paper.pmid.is_some() || paper.pmcid.is_some()) {
+        let (epmc_result, ncbi_result) = tokio::join!(
+            run_provider(
+                ProviderId::EuropePmc,
+                providers::europepmc::resolve(paper, ctx),
+                timeout
+            ),
+            run_provider(
+                ProviderId::NcbiPmc,
+                providers::ncbi_pmc::resolve(paper, ctx),
+                timeout
+            ),
+        );
+        return collect_provider_outputs(vec![epmc_result, ncbi_result]);
+    }
+    if paper.pmid.is_some() || paper.pmcid.is_some() {
+        let (oa_result, upw_result, tdm_result, ncbi_result) = tokio::join!(
+            run_provider(
+                ProviderId::OpenAlex,
+                providers::openalex::resolve(paper, ctx),
+                timeout
+            ),
+            run_provider(
+                ProviderId::Unpaywall,
+                providers::unpaywall::resolve(paper, ctx),
+                timeout
+            ),
+            run_provider(
+                ProviderId::Elsevier,
+                providers::tdm::resolve(paper, ctx),
+                timeout
+            ),
+            run_provider(
+                ProviderId::NcbiPmc,
+                providers::ncbi_pmc::resolve(paper, ctx),
+                timeout
+            ),
+        );
+        return collect_provider_outputs(vec![oa_result, upw_result, tdm_result, ncbi_result]);
+    }
+    let (oa_result, upw_result, tdm_result) = tokio::join!(
+        run_provider(
+            ProviderId::OpenAlex,
+            providers::openalex::resolve(paper, ctx),
+            timeout
+        ),
+        run_provider(
+            ProviderId::Unpaywall,
+            providers::unpaywall::resolve(paper, ctx),
+            timeout
+        ),
+        run_provider(
+            ProviderId::Elsevier,
+            providers::tdm::resolve(paper, ctx),
+            timeout
+        ),
+    );
+    collect_provider_outputs(vec![oa_result, upw_result, tdm_result])
+}
+
+async fn resolve_ncbi_pmc(
+    paper: &PaperRef,
+    ctx: &ProviderContext,
+    timeout: Duration,
+) -> (Vec<Candidate>, Vec<Attempt>, Vec<String>) {
+    let result = run_provider(
+        ProviderId::NcbiPmc,
+        providers::ncbi_pmc::resolve(paper, ctx),
+        timeout,
+    )
+    .await;
+    collect_provider_outputs(vec![result])
+}
+
+fn canonical_url_key(raw: &str) -> String {
+    raw.trim()
+        .trim_end_matches('/')
+        .strip_prefix("https://")
+        .or_else(|| raw.trim().trim_end_matches('/').strip_prefix("http://"))
+        .unwrap_or(raw.trim().trim_end_matches('/'))
+        .to_ascii_lowercase()
+}
+
+fn dedupe_and_sort(candidates: &mut Vec<Candidate>) {
+    let mut deduped: Vec<Candidate> = Vec::with_capacity(candidates.len());
+    for candidate in candidates.drain(..) {
+        let key = canonical_url_key(&candidate.url);
+        if let Some(existing) = deduped
+            .iter_mut()
+            .find(|c| canonical_url_key(&c.url) == key)
+        {
+            if (existing.url.starts_with("http://") && candidate.url.starts_with("https://"))
+                || candidate.priority < existing.priority
+            {
+                *existing = candidate;
+            }
+            continue;
+        }
+        deduped.push(candidate);
+    }
+    deduped.sort_by_key(|c| (c.priority, c.version.unwrap_or(Version::Unknown).rank()));
+    *candidates = deduped;
+}
+
+fn choose_terminal_status(
+    terminal: &[OutcomeStatus],
+    attempts: &[Attempt],
+    paper: &PaperRef,
+    confirmed_not_entitled: bool,
+) -> OutcomeStatus {
+    if terminal.contains(&OutcomeStatus::ManualTimeout) {
+        return OutcomeStatus::ManualTimeout;
+    }
+    if confirmed_not_entitled {
+        return OutcomeStatus::NotEntitled;
+    }
+    if !terminal.is_empty() {
+        for wanted in [
+            OutcomeStatus::BlockedByHost,
+            OutcomeStatus::ManualRequired,
+            OutcomeStatus::NeedsLogin,
+            OutcomeStatus::Challenge,
+            OutcomeStatus::RateLimited,
+            OutcomeStatus::NetworkError,
+            OutcomeStatus::Timeout,
+            OutcomeStatus::VerifyRejected,
+            OutcomeStatus::NotEntitled,
+            OutcomeStatus::NoOaVersion,
+        ] {
+            if terminal.contains(&wanted) {
+                return wanted;
+            }
+        }
+    }
+    if attempts.iter().any(|a| a.status == AttemptStatus::Blocked) {
+        return OutcomeStatus::BlockedByHost;
+    }
+    if attempts
+        .iter()
+        .any(|a| a.status == AttemptStatus::RateLimited)
+    {
+        return OutcomeStatus::RateLimited;
+    }
+    if attempts
+        .iter()
+        .any(|a| a.status == AttemptStatus::NetworkError)
+    {
+        return OutcomeStatus::NetworkError;
+    }
+    if attempts.iter().any(|a| a.status == AttemptStatus::Timeout) {
+        return OutcomeStatus::Timeout;
+    }
+    if paper.doi.is_none()
+        && paper.pmid.is_none()
+        && paper.pmcid.is_none()
+        && paper.arxiv_id.is_none()
+    {
+        return OutcomeStatus::Unsupported;
+    }
+    OutcomeStatus::NoOaVersion
+}
+
+fn default_next_action(status: OutcomeStatus, paper: &PaperRef) -> Option<&'static str> {
+    match status {
+        OutcomeStatus::BlockedByHost
+        | OutcomeStatus::RateLimited
+        | OutcomeStatus::Timeout
+        | OutcomeStatus::NetworkError => Some("retry_later"),
+        OutcomeStatus::Unsupported => Some("provide_doi"),
+        OutcomeStatus::NeedsLogin
+        | OutcomeStatus::ManualRequired
+        | OutcomeStatus::ManualTimeout
+        | OutcomeStatus::Challenge => Some("login"),
+        OutcomeStatus::NoOaVersion | OutcomeStatus::NotEntitled | OutcomeStatus::VerifyRejected => {
+            if paper.doi.is_none() {
+                Some("provide_doi")
+            } else {
+                Some("request_author")
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_html_response(response: &reqwest::Response) -> bool {
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| {
+            let lower = ct.to_ascii_lowercase();
+            lower.contains("text/html") || lower.contains("application/xhtml")
+        })
+        .unwrap_or(false)
+}
+
+fn parse_retry_after(value: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
+    value
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+pub fn now_epoch_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn cooldown_deadline_secs(secs: u64) -> i64 {
+    now_epoch_secs().saturating_add(secs as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_filename_is_stable() {
+        let p = PaperRef::parse_input("10.1000/ABC_123").unwrap();
+        assert_eq!(p.doi.as_deref(), Some("10.1000/abc_123"));
+        assert_eq!(p.safe_filename(), "10.1000_abc_123");
+    }
+
+    #[test]
+    fn title_hash_key_is_deterministic() {
+        let a = PaperRef::parse_input("title:Shoulder repair outcomes").unwrap();
+        let b = PaperRef::parse_input("title:shoulder repair outcomes").unwrap();
+        assert_eq!(a.key(), b.key());
+    }
+
+    #[test]
+    fn terminal_status_priority_prefers_block_and_respects_confirmed_not_entitled() {
+        let paper = PaperRef::parse_input("10.1000/example").unwrap();
+        let status = choose_terminal_status(
+            &[OutcomeStatus::VerifyRejected, OutcomeStatus::BlockedByHost],
+            &[],
+            &paper,
+            false,
+        );
+        assert_eq!(status, OutcomeStatus::BlockedByHost);
+
+        let not_entitled = choose_terminal_status(
+            &[OutcomeStatus::NeedsLogin, OutcomeStatus::NotEntitled],
+            &[],
+            &paper,
+            true,
+        );
+        assert_eq!(not_entitled, OutcomeStatus::NotEntitled);
+    }
+
+    #[test]
+    fn tdm_priority_demotes_non_matching_publisher() {
+        let mut cands = vec![
+            Candidate {
+                provider: ProviderId::Elsevier,
+                url: "https://api.elsevier.com/content/article/doi/10.1007/x".into(),
+                version: Some(Version::Published),
+                format: Format::Pdf,
+                priority: 50,
+                route_cost: RouteCost::RequiresAuth,
+            },
+            Candidate {
+                provider: ProviderId::Springer,
+                url: "https://api.springernature.com/xmldata/jats?q=doi:10.1007/x".into(),
+                version: Some(Version::Published),
+                format: Format::JatsXml,
+                priority: 60,
+                route_cost: RouteCost::RequiresAuth,
+            },
+        ];
+        adjust_tdm_priorities(&mut cands, PublisherId::Springer);
+        dedupe_and_sort(&mut cands);
+        assert_eq!(cands[0].provider, ProviderId::Springer);
+        assert_eq!(cands[1].provider, ProviderId::Elsevier);
+    }
+}

@@ -1,0 +1,33 @@
+{
+  "total": 100,
+  "status": {
+    "VERIFY_REJECTED": 12,
+    "FETCHED_OA": 24,
+    "RATE_LIMITED": 1,
+    "BLOCKED_BY_HOST": 3,
+    "TIMEOUT": 43,
+    "NO_OA_VERSION": 17
+  },
+  "sources": {
+    "none": 76,
+    "openalex": 18,
+    "unpaywall": 6
+  },
+  "categories": {
+    "cached_oa": {
+      "VERIFY_REJECTED": 2,
+      "FETCHED_OA": 24,
+      "RATE_LIMITED": 1,
+      "BLOCKED_BY_HOST": 3
+    },
+    "oa_repository": {
+      "VERIFY_REJECTED": 10,
+      "TIMEOUT": 20
+    },
+    "closed": {
+      "TIMEOUT": 23,
+      "NO_OA_VERSION": 17
+    }
+  },
+  "artifacts": 24
+}

@@ -1,0 +1,30 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Environment and secrets
+.env
+.env.*
+*.key
+*.pem
+
+# Local runtime artifacts
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.part
+*.download
+/out/
+/bench-out/
+/browser-profile/
+.DS_Store
+/benchmarks/out/
+/benchmarks/data/
+/benchmarks/out-*/
+/benchmarks/data-*/
+/benchmarks/*.log
+/benchmarks/results-*.jsonl
+/benchmarks/results.jsonl
+/benchmarks/retry-*.jsonl
+/benchmarks/manifest-*.jsonl
+/.tmp-browser-probe*/
