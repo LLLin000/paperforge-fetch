@@ -3,101 +3,316 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>PaperForge · 需要你完成一步</title>
+  <title>PaperForge · 需要你完成一步操作</title>
   <style>
-    :root { color-scheme: light; --bg:#f6f4ee; --card:#fffdf8; --fg:#221f19; --muted:#756e60; --border:#e0d9c9; --accent:#b25c16; --ok:#1f7a4d; --warn:#9b5a00; }
+    :root {
+      color-scheme: dark;
+      --fg: #f5f7fa;
+      --muted: rgba(235, 240, 250, .62);
+      --faint: rgba(235, 240, 250, .42);
+      --border: rgba(255, 255, 255, .16);
+      --surface: rgba(24, 27, 34, .82);
+      --surface-solid: rgba(30, 34, 43, .92);
+      --accent: #6ea8ff;
+      --ok: #5fd39a;
+      --warn: #ffb84d;
+      --error: #ff7a7a;
+    }
     * { box-sizing: border-box; }
-    body { margin:0; padding:18px; background:var(--bg); color:var(--fg); font:14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; }
-    h1 { font-size:18px; margin:0 0 4px; }
-    h2 { font-size:13px; letter-spacing:.02em; margin:18px 0 8px; color:var(--muted); text-transform:uppercase; }
-    .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; }
-    .pill { display:inline-block; padding:2px 8px; border-radius:999px; background:#efe8d8; color:var(--muted); font-size:12px; }
-    .pill.active { background:#fff1dc; color:var(--accent); }
-    .pill.done { background:#e7f4ec; color:var(--ok); }
-    .muted { color:var(--muted); }
-    .paper { font-weight:600; font-size:15px; margin:8px 0 2px; word-break:break-word; }
-    .doi { font-family:ui-monospace, SFMono-Regular, Consolas, monospace; font-size:12px; color:var(--muted); word-break:break-all; }
-    .steps { margin:8px 0 0; padding-left:18px; }
-    .steps li { margin:4px 0; }
-    .progress { height:9px; background:#e8e1d1; border-radius:999px; overflow:hidden; margin:8px 0; }
-    .progress > i { display:block; height:100%; width:0; background:var(--accent); transition:width .25s ease; }
-    .grid { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin-top:10px; }
-    .stat { background:#f8f4e9; border:1px solid var(--border); border-radius:8px; padding:8px; text-align:center; }
-    .stat b { display:block; font-size:17px; }
-    .stat span { font-size:11px; color:var(--muted); }
-    .list { margin:8px 0 0; padding:0; list-style:none; font-size:12px; }
-    .list li { display:flex; gap:8px; justify-content:space-between; border-top:1px solid #eee7d8; padding:5px 0; }
-    .list li:first-child { border-top:0; }
-    .state { color:var(--muted); max-width:58%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-    .url { font-size:11px; word-break:break-all; color:var(--muted); }
-    .banner { margin-top:10px; padding:10px; border-radius:8px; background:#e7f4ec; color:var(--ok); display:none; }
-    .banner.show { display:block; }
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+      color: var(--fg);
+      font: 13px/1.45 "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    button { font: inherit; color: inherit; }
+    #widget {
+      width: 100%;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      border-radius: 16px;
+      background: linear-gradient(155deg, rgba(48, 54, 67, .88), rgba(20, 23, 30, .92));
+      border: 1px solid var(--border);
+      box-shadow: 0 18px 48px rgba(0, 0, 0, .38), inset 0 1px 0 rgba(255, 255, 255, .10);
+      backdrop-filter: blur(24px) saturate(150%);
+      -webkit-backdrop-filter: blur(24px) saturate(150%);
+    }
+    .compact {
+      height: 64px;
+      min-height: 64px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 12px 9px 14px;
+      cursor: pointer;
+      user-select: none;
+      flex-shrink: 0;
+    }
+    .compact:hover { background: rgba(255, 255, 255, .045); }
+    .status-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--accent);
+      box-shadow: 0 0 0 4px rgba(110, 168, 255, .16);
+    }
+    .status-dot[data-state="manual"] { background: var(--warn); box-shadow: 0 0 0 4px rgba(255, 184, 77, .18); }
+    .status-dot[data-state="done"] { background: var(--ok); box-shadow: 0 0 0 4px rgba(95, 211, 154, .16); }
+    .status-dot[data-state="auto"] { animation: pulse 1.8s ease-in-out infinite; }
+    @keyframes pulse { 50% { opacity: .55; transform: scale(.88); } }
+    .compact-main { min-width: 0; flex: 1; }
+    .compact-line { display: flex; align-items: center; gap: 7px; min-width: 0; }
+    .brand { font-size: 12px; font-weight: 700; letter-spacing: .01em; white-space: nowrap; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 600;
+      white-space: nowrap;
+      background: rgba(110, 168, 255, .16);
+      color: #b8d4ff;
+      border: 1px solid rgba(110, 168, 255, .20);
+    }
+    .pill[data-state="manual"] { background: rgba(255, 184, 77, .16); color: #ffd58f; border-color: rgba(255, 184, 77, .26); }
+    .pill[data-state="done"] { background: rgba(95, 211, 154, .14); color: #9be8c0; border-color: rgba(95, 211, 154, .22); }
+    .compact-title {
+      margin-top: 3px;
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .track {
+      height: 4px;
+      margin-top: 5px;
+      border-radius: 999px;
+      overflow: hidden;
+      background: rgba(255, 255, 255, .12);
+    }
+    .track > i {
+      display: block;
+      height: 100%;
+      width: 0;
+      border-radius: inherit;
+      background: linear-gradient(90deg, #5b9dff, #8fc1ff);
+      transition: width .28s ease, background .2s ease;
+    }
+    .track > i[data-state="manual"] { background: linear-gradient(90deg, #f0a43a, #ffd27d); }
+    .track > i[data-state="done"] { background: linear-gradient(90deg, #40b983, #7ee0b3); }
+    .pin-btn {
+      border: 1px solid rgba(255, 255, 255, .14);
+      background: rgba(255, 255, 255, .06);
+      border-radius: 9px;
+      min-width: 42px;
+      height: 28px;
+      padding: 0 8px;
+      font-size: 11px;
+      color: var(--muted);
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background .15s ease, color .15s ease, border-color .15s ease;
+    }
+    .pin-btn:hover { background: rgba(255, 255, 255, .12); color: var(--fg); }
+    .pin-btn[aria-pressed="true"] {
+      color: #ffd58f;
+      border-color: rgba(255, 184, 77, .35);
+      background: rgba(255, 184, 77, .14);
+    }
+    .expanded-body {
+      display: none;
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      padding: 0 14px 14px;
+    }
+    body.expanded .expanded-body { display: block; }
+    body.expanded #widget { background: linear-gradient(155deg, rgba(48, 54, 67, .90), rgba(20, 23, 30, .95)); }
+    h2 {
+      margin: 12px 0 7px;
+      font-size: 11px;
+      font-weight: 650;
+      letter-spacing: .06em;
+      color: var(--faint);
+      text-transform: uppercase;
+    }
+    .card {
+      padding: 11px 12px;
+      border: 1px solid rgba(255, 255, 255, .10);
+      border-radius: 12px;
+      background: rgba(255, 255, 255, .05);
+    }
+    .paper { font-size: 14px; font-weight: 650; line-height: 1.35; word-break: break-word; }
+    .doi { margin-top: 4px; font: 11px/1.35 ui-monospace, Consolas, monospace; color: var(--muted); word-break: break-all; }
+    .meta { margin-top: 3px; font-size: 11px; color: var(--faint); }
+    .steps { margin: 8px 0 0; padding-left: 18px; color: var(--muted); }
+    .steps li { margin: 4px 0; }
+    .url { margin-top: 8px; font-size: 10.5px; color: var(--faint); word-break: break-all; }
+    .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px; }
+    .stat { padding: 7px 4px; text-align: center; border-radius: 9px; background: rgba(255, 255, 255, .055); border: 1px solid rgba(255, 255, 255, .08); }
+    .stat b { display: block; font-size: 15px; font-variant-numeric: tabular-nums; }
+    .stat span { font-size: 10px; color: var(--faint); }
+    .recent { margin: 8px 0 0; padding: 0; list-style: none; font-size: 11px; }
+    .recent li { display: flex; gap: 8px; justify-content: space-between; padding: 5px 0; border-top: 1px solid rgba(255, 255, 255, .07); }
+    .recent li:first-child { border-top: 0; }
+    .recent .state { color: var(--faint); max-width: 52%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .waiting { margin-top: 7px; font-size: 11px; color: #ffd58f; }
+    .banner { margin-top: 9px; padding: 9px 10px; border-radius: 9px; background: rgba(95, 211, 154, .12); border: 1px solid rgba(95, 211, 154, .24); color: #a9ecc8; display: none; font-size: 11px; }
+    .banner.show { display: block; }
+    .muted { color: var(--muted); }
   </style>
 </head>
 <body>
-  <div class="card">
-    <h1>需要你完成一步操作</h1>
-    <div class="muted">浏览器已经打开到对应页面。完成登录或人机验证后会自动下载并校验，不需要重复操作。</div>
-    <div style="margin-top:8px"><span id="phase-pill" class="pill active">等待操作</span></div>
-
-    <h2>这篇文献</h2>
-    <div id="title" class="paper">—</div>
-    <div id="doi" class="doi">—</div>
-    <div id="publisher" class="muted" style="margin-top:4px">—</div>
-    <ol id="steps" class="steps"></ol>
-    <div id="url" class="url"></div>
-    <div id="done-banner" class="banner">该人工步骤已完成或已结束。若登录成功，后续下载会在后台继续，可关闭此窗口。</div>
-  </div>
-
-  <div class="card" style="margin-top:12px">
-    <h2>当前批次进度</h2>
-    <div id="progress-text" class="muted">正在加载…</div>
-    <div class="progress"><i id="progress-fill"></i></div>
-    <div class="grid">
-      <div class="stat"><b id="st-ready">0</b><span>已下载</span></div>
-      <div class="stat"><b id="st-running">0</b><span>处理中</span></div>
-      <div class="stat"><b id="st-manual">0</b><span>待人工</span></div>
-      <div class="stat"><b id="st-failed">0</b><span>失败/无权限</span></div>
+  <div id="widget" role="region" aria-label="PaperForge 下载状态">
+    <div id="compact" class="compact" title="单击固定 / 取消固定">
+      <span id="status-dot" class="status-dot" data-state="auto"></span>
+      <div class="compact-main">
+        <div class="compact-line">
+          <span class="brand">PaperForge</span>
+          <span id="status-pill" class="pill" data-state="auto">自动下载中</span>
+          <span id="progress-text" style="margin-left:auto;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums">— / —</span>
+        </div>
+        <div id="compact-title" class="compact-title">正在加载下载状态…</div>
+        <div class="track"><i id="progress-fill" data-state="auto"></i></div>
+      </div>
+      <button type="button" id="pin-btn" class="pin-btn" aria-pressed="false" title="固定面板">固定</button>
     </div>
-    <ul id="recent" class="list"></ul>
-    <div id="waiting" class="muted" style="margin-top:8px"></div>
+
+    <div class="expanded-body">
+      <h2>这篇文献</h2>
+      <div class="card">
+        <div id="title" class="paper">—</div>
+        <div id="doi" class="doi">—</div>
+        <div id="publisher" class="meta">—</div>
+        <ol id="steps" class="steps"></ol>
+        <div id="url" class="url"></div>
+      </div>
+
+      <h2>当前批次进度</h2>
+      <div class="card">
+        <div id="progress-detail" class="muted">正在加载…</div>
+        <div class="stats">
+          <div class="stat"><b id="st-ready">0</b><span>已下载</span></div>
+          <div class="stat"><b id="st-running">0</b><span>处理中</span></div>
+          <div class="stat"><b id="st-manual">0</b><span>待人工</span></div>
+          <div class="stat"><b id="st-failed">0</b><span>失败/无权限</span></div>
+        </div>
+        <ul id="recent" class="recent"></ul>
+        <div id="waiting" class="waiting"></div>
+        <div id="done-banner" class="banner">该人工步骤已完成或已结束。若登录成功，后续下载会在后台继续，可关闭此窗口。</div>
+      </div>
+    </div>
   </div>
 
   <script>
     const $ = (id) => document.getElementById(id);
-    const esc = (v) => String(v ?? "");
-    function render(data) {
+    let pinned = false;
+    let stateData = null;
+    let collapseTimer = null;
+
+    function layout(expanded) {
+      document.body.classList.toggle("expanded", expanded);
+      try { fetch("/layout?expanded=" + (expanded ? "1" : "0"), { cache: "no-store" }); } catch (_) {}
+    }
+    function expand() {
+      if (collapseTimer) { clearTimeout(collapseTimer); collapseTimer = null; }
+      if (!document.body.classList.contains("expanded")) layout(true);
+    }
+    function collapseSoon() {
+      if (pinned) return;
+      if (collapseTimer) clearTimeout(collapseTimer);
+      collapseTimer = setTimeout(() => {
+        collapseTimer = null;
+        if (!pinned) layout(false);
+      }, 220);
+    }
+    function updatePin() {
+      const btn = $("pin-btn");
+      btn.setAttribute("aria-pressed", String(pinned));
+      btn.textContent = pinned ? "已固定" : "固定";
+      btn.title = pinned ? "取消固定（鼠标移开自动收起）" : "固定面板";
+    }
+    $("compact").addEventListener("click", (e) => {
+      if (e.target.closest("#pin-btn")) return;
+      pinned = !pinned;
+      updatePin();
+      if (pinned) expand(); else collapseSoon();
+    });
+    $("pin-btn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      pinned = !pinned;
+      updatePin();
+      if (pinned) expand(); else collapseSoon();
+    });
+    document.documentElement.addEventListener("mouseenter", expand);
+    document.documentElement.addEventListener("mouseleave", collapseSoon);
+
+    function statusFor(data) {
+      const p = data.progress || {};
       const a = data.action || {};
-      $("title").textContent = data.title || a.paper_key || "文献";
+      if (data.active === false) return { key: "done", label: "已完成/已结束" };
+      if (a.state === "in_progress") return { key: "manual", label: "等待你操作" };
+      if ((p.manual || 0) > 0) return { key: "manual", label: "需要人工介入" };
+      if ((p.running || 0) > 0 || p.active) return { key: "auto", label: "自动下载中" };
+      if ((p.failed || 0) > 0) return { key: "manual", label: "部分失败" };
+      return { key: "done", label: "已完成" };
+    }
+
+    function render(data) {
+      stateData = data;
+      const a = data.action || {};
+      const p = data.progress || {};
+      const total = p.total || 0;
+      const done = Math.max(p.completed || 0, (p.ready || 0) + (p.failed || 0) + (p.not_entitled || 0));
+      const state = statusFor(data);
+
+      const title = data.title || a.paper_key || a.doi || "文献";
+      $("compact-title").textContent = title;
+      $("title").textContent = title;
       $("doi").textContent = a.doi ? "DOI: " + a.doi : "";
       $("publisher").textContent = [a.publisher, a.scope].filter(Boolean).join(" · ");
       $("url").textContent = a.url || "";
+
       const steps = $("steps");
       steps.textContent = "";
       const list = [];
       if (a.instructions) list.push(a.instructions);
-      list.push("在弹出的浏览器窗口中完成登录 / 验证，关闭或保持窗口都可以；PaperForge 会自动检测。");
-      list.push("完成后会在同一个持久浏览器会话中下载 PDF 并做身份与正文完整性校验。");
+      list.push("在已打开的浏览器窗口中完成登录或人机验证；PaperForge 会自动检测并继续下载校验。");
+      list.push("如果页面提示无权限，说明当前会话未获得该期刊订阅；不需要重复登录。");
       for (const line of list) {
         const li = document.createElement("li");
         li.textContent = line;
         steps.appendChild(li);
       }
-      const active = data.active !== false;
-      const pill = $("phase-pill");
-      pill.textContent = active ? (a.state === "in_progress" ? "等待你操作" : "等待操作") : "已完成 / 已结束";
-      pill.className = "pill " + (active ? "active" : "done");
-      $("done-banner").className = "banner" + (active ? "" : " show");
-      $("waiting").textContent = data.waiting_count ? ("同一范围内还有 " + data.waiting_count + " 篇文献在等待这次解锁") : "";
 
-      const p = data.progress || {};
-      const total = p.total || 0, completed = p.completed || 0;
-      $("progress-text").textContent = "已完成 " + completed + " / " + total + (p.active ? "，其余继续下载中" : "");
-      $("progress-fill").style.width = total ? Math.min(100, Math.round(completed * 100 / total)) + "%" : "0%";
+      const pill = $("status-pill");
+      pill.textContent = state.label;
+      pill.dataset.state = state.key;
+      $("status-dot").dataset.state = state.key;
+      $("progress-text").textContent = total ? done + " / " + total : "—";
+      $("progress-fill").dataset.state = state.key;
+      $("progress-fill").style.width = total ? Math.min(100, Math.round(done * 100 / total)) + "%" : "0%";
+
+      $("progress-detail").textContent = total
+        ? "已完成 " + done + " / " + total + (p.manual ? "，" + p.manual + " 篇需要人工介入" : "")
+        : "等待批次状态…";
       $("st-ready").textContent = p.ready || 0;
       $("st-running").textContent = p.running || 0;
       $("st-manual").textContent = p.manual || 0;
       $("st-failed").textContent = (p.failed || 0) + (p.not_entitled || 0);
+      $("waiting").textContent = data.waiting_count
+        ? ("同一范围内还有 " + data.waiting_count + " 篇文献在等待这次解锁")
+        : "";
+      $("done-banner").className = "banner" + (data.active === false ? " show" : "");
 
       const recent = $("recent");
       recent.textContent = "";
@@ -112,12 +327,14 @@
         recent.appendChild(li);
       }
     }
+
     async function poll() {
       try {
         const res = await fetch("/state", { cache: "no-store" });
         if (res.ok) render(await res.json());
       } catch (_) {}
     }
+    updatePin();
     poll();
     setInterval(poll, 800);
   </script>

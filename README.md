@@ -8,8 +8,8 @@ Standalone, entitlement-aware, fail-fast Rust full-text acquisition engine for *
   [PaperForge-sdk](https://github.com/LLLin000/PaperForge-sdk) / protocol `0.1.0`
   ([docs/SDK.md](docs/SDK.md)).
 - **Build and automated checks** (Windows x64, local reproducible run):
-  - `cargo test --offline --tests`: **209 passed, 0 failed** (170 unit + 39 integration)
-  - `cargo test --offline --tests --features browser`: **209 passed, 0 failed, 3 ignored**
+  - `cargo test --offline --tests`: **209 passed, 0 failed, 2 ignored** (170 unit + 39 integration + native NSH widget smoke tests)
+  - `cargo test --offline --tests --features browser`: **209 passed, 0 failed, 4 ignored**
   - `cargo clippy --all-targets --features browser -- -D warnings` and `cargo fmt --check`:
     clean; both enforced in CI
   - Fresh-install coverage: `doctor --json` creates a missing nested `data_dir` and passes
@@ -17,18 +17,26 @@ Standalone, entitlement-aware, fail-fast Rust full-text acquisition engine for *
   - 1000-paper incremental checkpoint/restart soak test passes
   - SDK `cargo test --offline`: **17 passed** (1 mapping unit + 10 adapter + 5 protocol +
     1 real-binary contract with `PAPERFORGE_FETCH_BIN`)
-  - `cargo build --release --features browser`: succeeds; binary requires a real Chrome/Edge
-    installation only when browser/manual-unlock paths are used
+  - `cargo build --release --features browser` and `cargo build --release --manifest-path nsh-widget/Cargo.toml`
+    succeed; the manual-unlock prompt is rendered by the native NSH widget (`paperforge-widget.exe`)
+    and the browser feature is only needed for the publisher browser / optional Chrome HUD fallback
 - **Release validation** (fixed 60-DOI OA manifest, fresh state, browser/institution disabled,
-  45s harness timeout): **3 repeats = 180 runs, 132 verified PDFs (73.3%)**, repeats 44/45/43
-  (73.3% / 75.0% / 71.7%), 0 harness timeouts, all-sample P50 **3.82s**, P95 **9.32s**.
-  Failure classes are explicit (`BLOCKED_BY_HOST` 22, `VERIFY_REJECTED` 12, `NEEDS_LOGIN` 10,
-  route `TIMEOUT` 3, `NETWORK_ERROR` 1); see `benchmarks/release-validation.json`.
+  45s harness timeout, **strict success = successful status + verified artifact + PDF on disk**):
+  **3 repeats = 180 runs, 131 verified results (72.8%, 95% CI 65.9%–78.8%)**, repeats
+  **43/46/42** (71.7% / 76.7% / 70.0%), **0 harness timeouts**, 2 internal `TIMEOUT` statuses,
+  all-sample P50 **3.88s**, P95 **9.58s**. Per-DOI: **41/60 always success, 14/60 always fail,
+  5/60 flapping; 46/60 (76.7%) succeeded at least once in 3 runs; 54/60 had stable status.**
+  Failure classes: `BLOCKED_BY_HOST` 29, `VERIFY_REJECTED` 13, `NEEDS_LOGIN` 4, `TIMEOUT` 2,
+  `NETWORK_ERROR` 1; 9 `VERIFY_REJECTED` rows still carry `manual_download.reason_kind=login_required`
+  (classification mismatch tracked in `status_manual_reason_crosstab`);
+  see `benchmarks/release-validation.json`.
 - **Core capabilities**: federated search; universal input parsing; streaming candidate
   race with OpenAlex/Unpaywall/Europe PMC/NCBI/Springer/publisher-direct routes; strict
   PDF/JATS identity and body verification; PMC PoW solve/retry; checkpointed batch
   `JobManager`; shared cookie jar + persistent browser session vault; single-instance
-  manual-unlock prompt; PaperForge bundle export/JATS→PDF rendering; MCP server.
+  manual-unlock prompt rendered by a native NSH (Native Shell) glass widget that is draggable,
+  auto-expands on hover, expands upward near the bottom edge, pins only via its pin button;
+  PaperForge bundle export/JATS→PDF rendering; MCP server.
 - **Reliability boundaries**: network success depends on institution entitlement, publisher
   anti-bot behavior, API keys and publisher changes. The engine is designed to never turn
   a challenge, login page, empty JATS body or first-page preview into a successful result;
@@ -47,8 +55,10 @@ Standalone, entitlement-aware, fail-fast Rust full-text acquisition engine for *
 ## Quickstart
 
 ```powershell
-# Build release binary with real-Chromium browser & Floating HUD support
+# Build release binary + native NSH manual prompt widget
 cargo build --release --features browser
+cargo build --release --manifest-path nsh-widget/Cargo.toml
+Copy-Item nsh-widget\target\release\paperforge-widget.exe target\release\paperforge-widget.exe
 
 # 0. Interactive first-run setup, school presets, and diagnostics
 .\target\release\paperforge-fetch.exe init
@@ -84,8 +94,14 @@ cargo test --features browser
 # Local real-Chrome orphan-PID lifecycle check
 cargo test --features browser --test manual_unlock_and_lifecycle smoke_real_chrome_one_shot_lifecycle -- --ignored --nocapture
 
+# Native NSH prompt widget smoke tests (top-right, hover expand/collapse, drag, bottom-edge upward expansion)
+cargo test --test manual_prompt_window -- --ignored --test-threads=1 --nocapture
+
 # Repeatable real-network release validation (fixed manifest, fresh state per DOI)
 python benchmarks/validate_release.py --exe target/release/paperforge-fetch.exe --repeats 3 --timeout 45 --out benchmarks/release-validation.json
+
+# For verified full-text artifacts (PDF/HTML/JATS XML) without forcing PDF synthesis:
+python benchmarks/validate_release.py --exe target/release/paperforge-fetch.exe --repeats 3 --timeout 45 --format-mode fulltext --out benchmarks/release-validation-fulltext.json
 
 # Honest 50-DOI mock benchmark (Cold CLI, Warm Daemon, Cold Batch-50, Local Reuse, Warm Cache)
 python benchmarks/run_benchmarks.py --exe target/release/paperforge-fetch.exe --mock-count 50

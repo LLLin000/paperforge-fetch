@@ -1,5 +1,6 @@
 # Rust
 /target/
+/nsh-widget/target/
 **/*.rs.bk
 
 # Environment and secrets

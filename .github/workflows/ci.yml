@@ -37,6 +37,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
         run: cargo build --release --features browser
+      - name: Build native NSH widget
+        run: cargo build --release --manifest-path nsh-widget/Cargo.toml
+      - name: Stage native NSH widget
+        shell: pwsh
+        run: |
+          Copy-Item nsh-widget/target/release/paperforge-widget.exe target/release/paperforge-widget.exe
       - name: Verify version and doctor JSON
         shell: pwsh
         run: |
@@ -48,5 +54,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: paperforge-fetch-windows-x64
-          path: target/release/paperforge-fetch.exe
+          path: |
+            target/release/paperforge-fetch.exe
+            target/release/paperforge-widget.exe
           if-no-files-found: error

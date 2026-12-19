@@ -27,6 +27,10 @@ const APP_CSS: &str = include_str!("../ui/app.css");
 const APP_JS: &str = include_str!("../ui/app.js");
 const MANUAL_PROMPT_HTML: &str = include_str!("../ui/manual_prompt.html");
 
+const PROMPT_WIDTH: i32 = 420;
+const PROMPT_COLLAPSED_HEIGHT: i32 = 76;
+const PROMPT_EXPANDED_HEIGHT: i32 = 600;
+
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -448,6 +452,7 @@ pub async fn launch_manual_assist_prompt(
     job_id: Option<String>,
     total: usize,
 ) -> Result<()> {
+    close_active_prompt();
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let addr = listener.local_addr()?;
     let server_events = events.clone();
@@ -457,6 +462,8 @@ pub async fn launch_manual_assist_prompt(
     let action_id = action.action_id.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let server_stop = stop.clone();
+    let expanded = Arc::new(AtomicBool::new(false));
+    let server_expanded = expanded.clone();
     tokio::spawn(async move {
         let mut finished_ticks = 0usize;
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
@@ -479,6 +486,7 @@ pub async fn launch_manual_assist_prompt(
                     let act = server_action.clone();
                     let title = server_title.clone();
                     let job = server_job.clone();
+                    let layout = server_expanded.clone();
                     tokio::spawn(async move {
                         let mut buf = [0u8; 4096];
                         let mut raw = Vec::new();
@@ -503,6 +511,10 @@ pub async fn launch_manual_assist_prompt(
                                 total,
                             );
                             ("200 OK", "application/json; charset=utf-8", state.to_string())
+                        } else if path.starts_with("/layout") {
+                            let want = path.contains("expanded=1") || path.contains("expanded=true");
+                            layout.store(want, Ordering::SeqCst);
+                            ("204 No Content", "text/plain; charset=utf-8", String::new())
                         } else if path.starts_with("/favicon.ico") {
                             ("204 No Content", "text/plain", String::new())
                         } else {
@@ -519,7 +531,63 @@ pub async fn launch_manual_assist_prompt(
             }
         }
     });
-    launch_prompt_window(&format!("http://{addr}/"), 380, 540, stop)
+    let state_url = format!("http://{addr}/state");
+    #[cfg(target_os = "windows")]
+    {
+        let pid = spawn_native_widget(&state_url).ok_or_else(|| {
+            FetchError::Provider(
+                "native NSH widget binary missing: build nsh-widget (paperforge-widget.exe) next to paperforge-fetch.exe or set PAPERFORGE_WIDGET_BIN".into(),
+            )
+        })?;
+        ACTIVE_PROMPT_PID.store(pid, Ordering::SeqCst);
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = spawn_native_widget(&state_url);
+        launch_prompt_window(&format!("http://{addr}/"), stop, expanded)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_native_widget(state_url: &str) -> Option<u32> {
+    let exe = std::env::var_os("PAPERFORGE_WIDGET_BIN")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("paperforge-widget.exe")))
+        })?;
+    if !exe.is_file() {
+        return None;
+    }
+    let child = Command::new(exe)
+        .env("PAPERFORGE_STATE_URL", state_url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let pid = child.id();
+    // One-shot placement on the primary monitor's top-right corner. No
+    // continuous watcher: after this the user may drag the widget freely and
+    // hover resize preserves that position.
+    std::thread::spawn(move || {
+        for _ in 0..50 {
+            if let Some(hwnd) = win32_window::find_window_for_pid(pid) {
+                std::thread::sleep(Duration::from_millis(120));
+                win32_window::place_prompt_top_right(hwnd);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    Some(pid)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn spawn_native_widget(_state_url: &str) -> Option<u32> {
+    None
 }
 
 /// Launch the HUD in a minimal frameless desktop app window (Edge/Chrome `--app=...`),
@@ -528,8 +596,24 @@ pub fn launch_hud_window(url: &str, width: u32, height: u32) -> Result<()> {
     launch_window_inner(url, width, height, None)
 }
 
-fn launch_prompt_window(url: &str, width: u32, height: u32, stop: Arc<AtomicBool>) -> Result<()> {
-    launch_window_inner(url, width, height, Some(stop))
+#[derive(Clone)]
+struct PromptControl {
+    stop: Arc<AtomicBool>,
+    expanded: Arc<AtomicBool>,
+}
+
+#[cfg(not(target_os = "windows"))]
+fn launch_prompt_window(url: &str, stop: Arc<AtomicBool>, expanded: Arc<AtomicBool>) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    let height = PROMPT_COLLAPSED_HEIGHT as u32;
+    #[cfg(not(target_os = "windows"))]
+    let height = PROMPT_EXPANDED_HEIGHT as u32;
+    launch_window_inner(
+        url,
+        PROMPT_WIDTH as u32,
+        height,
+        Some(PromptControl { stop, expanded }),
+    )
 }
 
 static ACTIVE_PROMPT_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -541,13 +625,13 @@ fn launch_window_inner(
     url: &str,
     width: u32,
     height: u32,
-    prompt_stop: Option<Arc<AtomicBool>>,
+    prompt: Option<PromptControl>,
 ) -> Result<()> {
     let w = width.clamp(340, 1280);
-    let h = height.clamp(180, 1080);
+    let h = height.clamp(76, 1080);
     let app_arg = format!("--app={url}");
     let size_arg = format!("--window-size={w},{h}");
-    let is_prompt = prompt_stop.is_some();
+    let is_prompt = prompt.is_some();
     let _prompt_launch_guard = if is_prompt {
         Some(PROMPT_LAUNCH_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
     } else {
@@ -567,11 +651,13 @@ fn launch_window_inner(
             std::env::temp_dir().join("paperforge-hud-profile")
         };
         let profile_arg = format!("--user-data-dir={}", profile.display());
-        let baseline = if is_prompt {
-            collect_chrome_windows()
+        let position_arg = if is_prompt {
+            let (px, py) = win32_window::prompt_initial_position(w as i32, h as i32);
+            format!("--window-position={px},{py}")
         } else {
-            Vec::new()
+            "--window-position=40,40".to_string()
         };
+        let prompt_control = prompt.clone();
         if is_prompt {
             // Hard single-window contract: close any previous prompt window
             // (including stale windows from earlier runs) before opening one.
@@ -595,7 +681,7 @@ fn launch_window_inner(
                     &app_arg,
                     &size_arg,
                     &profile_arg,
-                    "--window-position=40,40",
+                    position_arg.as_str(),
                     "--new-window",
                     "--no-first-run",
                     "--disable-features=TranslateUI",
@@ -604,9 +690,9 @@ fn launch_window_inner(
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
                 if let Ok(child) = cmd.spawn() {
-                    if let Some(stop) = prompt_stop.clone() {
+                    if let Some(controller) = prompt_control.clone() {
                         ACTIVE_PROMPT_PID.store(child.id(), Ordering::SeqCst);
-                        start_window_dock_watcher(child.id(), baseline, stop);
+                        start_prompt_widget_watcher(child.id(), controller);
                     }
                     return Ok(());
                 }
@@ -736,6 +822,9 @@ mod win32_window {
         fn GetClassNameW(hwnd: HWND, buffer: *mut u16, max_count: i32) -> i32;
         fn GetWindowTextW(hwnd: HWND, buffer: *mut u16, max_count: i32) -> i32;
         fn GetWindowRect(hwnd: HWND, rect: *mut Rect) -> i32;
+        fn GetWindowLongW(hwnd: HWND, index: i32) -> i32;
+        fn SetWindowLongW(hwnd: HWND, index: i32, new_long: i32) -> i32;
+        fn SetLayeredWindowAttributes(hwnd: HWND, key: u32, alpha: u8, flags: u32) -> i32;
         fn SetWindowPos(
             hwnd: HWND,
             insert_after: HWND,
@@ -747,12 +836,22 @@ mod win32_window {
         ) -> i32;
         fn GetSystemMetrics(index: i32) -> i32;
         fn GetWindowThreadProcessId(hwnd: HWND, process_id: *mut u32) -> u32;
+        fn GetDpiForSystem() -> u32;
         fn PostMessageW(hwnd: HWND, msg: u32, wparam: usize, lparam: LPARAM) -> i32;
-        fn SetForegroundWindow(hwnd: HWND) -> i32;
         fn MonitorFromWindow(hwnd: HWND, flags: u32) -> *mut c_void;
         fn GetMonitorInfoW(monitor: *mut c_void, info: *mut MonitorInfo) -> i32;
         fn SetProcessDPIAware() -> i32;
         fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: HWND,
+            attribute: u32,
+            value: *const c_void,
+            size: u32,
+        ) -> i32;
     }
 
     unsafe fn class_name(hwnd: HWND) -> String {
@@ -847,15 +946,132 @@ mod win32_window {
         window_pid(hwnd)
     }
 
-    fn set_pos(hwnd: *mut c_void, x: i32, y: i32, w: i32, h: i32) {
+    pub fn prompt_initial_position(width: i32, height: i32) -> (i32, i32) {
+        unsafe {
+            let screen_w = GetSystemMetrics(0).max(width + 32);
+            let screen_h = GetSystemMetrics(1).max(height + 32);
+            let x = (screen_w - width - 16).max(0);
+            let y = 16.min((screen_h - height).max(0));
+            (x, y)
+        }
+    }
+
+    pub fn find_window_for_pid(pid: u32) -> Option<isize> {
+        struct Search {
+            pid: u32,
+            best: isize,
+            area: i64,
+        }
+        unsafe extern "system" fn proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let state = &mut *(lparam as *mut Search);
+            if window_pid(hwnd) != state.pid {
+                return 1;
+            }
+            if let Some(r) = rect(hwnd) {
+                let area = (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
+                if area > state.area {
+                    state.area = area;
+                    state.best = hwnd as isize;
+                }
+            }
+            1
+        }
+        let mut search = Search {
+            pid,
+            best: 0,
+            area: 0,
+        };
+        unsafe {
+            EnumWindows(Some(proc), &mut search as *mut _ as LPARAM);
+        }
+        (search.best != 0).then_some(search.best)
+    }
+
+    pub fn place_prompt_top_right(hwnd: isize) {
+        ensure_dpi_aware();
+        let work = work_area(std::ptr::null_mut());
+        let dpi = unsafe { GetDpiForSystem() };
+        let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+        let width = (super::PROMPT_WIDTH as f32 * scale).round() as i32;
+        let height = (super::PROMPT_COLLAPSED_HEIGHT as f32 * scale).round() as i32;
+        let margin = (16.0 * scale).round() as i32;
+        let x = (work.right - width - margin).max(work.left);
+        let y = (work.top + margin).max(work.top);
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd as *mut c_void,
+                usize::MAX as *mut c_void,
+                x,
+                y,
+                width,
+                height,
+                0x0010 | 0x0040, // SWP_NOACTIVATE | SWP_SHOWWINDOW
+            );
+        }
+    }
+
+    pub fn style_prompt_window(hwnd: *mut c_void) {
+        const GWL_STYLE: i32 = -16;
+        const GWL_EXSTYLE: i32 = -20;
+        const WS_POPUP: i32 = 0x8000_0000u32 as i32;
+        const WS_VISIBLE: i32 = 0x1000_0000;
+        const WS_CAPTION: i32 = 0x00C0_0000;
+        const WS_THICKFRAME: i32 = 0x0004_0000;
+        const WS_SYSMENU: i32 = 0x0008_0000;
+        const WS_MINIMIZEBOX: i32 = 0x0002_0000;
+        const WS_MAXIMIZEBOX: i32 = 0x0001_0000;
+        const WS_BORDER: i32 = 0x0080_0000;
+        const WS_DLGFRAME: i32 = 0x0040_0000;
+        const WS_EX_APPWINDOW: i32 = 0x0004_0000;
+        const WS_EX_LAYERED: i32 = 0x0008_0000;
+        const WS_EX_TOOLWINDOW: i32 = 0x0000_0080;
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_NOSIZE: u32 = 0x0001;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        const SWP_FRAMECHANGED: u32 = 0x0020;
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_STYLE);
+            let framed = WS_CAPTION
+                | WS_THICKFRAME
+                | WS_SYSMENU
+                | WS_MINIMIZEBOX
+                | WS_MAXIMIZEBOX
+                | WS_BORDER
+                | WS_DLGFRAME;
+            SetWindowLongW(hwnd, GWL_STYLE, (style & !framed) | WS_POPUP | WS_VISIBLE);
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            SetWindowLongW(
+                hwnd,
+                GWL_EXSTYLE,
+                (ex_style & !WS_EX_APPWINDOW) | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+            );
+            // Subtle glass translucency; CSS supplies the frosted surface.
+            let _ = SetLayeredWindowAttributes(hwnd, 0, 242, 0x02);
+            // Rounded corners on Windows 11; ignored on older Windows.
+            let corner: i32 = 2;
+            let _ = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as *const c_void, 4);
+            let _ = SetWindowPos(
+                hwnd,
+                usize::MAX as *mut c_void,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    pub fn set_prompt_bounds(hwnd: *mut c_void, x: i32, y: i32, w: i32, h: i32) {
         const SWP_NOACTIVATE: u32 = 0x0010;
         const SWP_SHOWWINDOW: u32 = 0x0040;
         unsafe {
-            // Ordinary non-topmost window: behaves like a companion window
-            // beside Chrome instead of covering everything on the desktop.
-            SetWindowPos(
+            let _ = SetWindowPos(
                 hwnd,
-                std::ptr::null_mut(),
+                usize::MAX as *mut c_void,
                 x,
                 y,
                 w,
@@ -897,12 +1113,6 @@ mod win32_window {
             .unwrap_or(0)
     }
 
-    fn focus_window(hwnd: *mut c_void) {
-        unsafe {
-            let _ = SetForegroundWindow(hwnd);
-        }
-    }
-
     pub fn terminate_process_tree(pid: u32) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -915,25 +1125,23 @@ mod win32_window {
             .spawn();
     }
 
-    pub fn run_dock_watcher(
-        prompt_pid: u32,
-        baseline: Vec<isize>,
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) {
+    pub fn run_prompt_widget_watcher(prompt_pid: u32, control: super::PromptControl) {
         use std::sync::atomic::Ordering;
-        let started = std::time::Instant::now();
+        use std::time::{Duration, Instant};
+
+        let started = Instant::now();
         let mut prompt_hwnd: isize = 0;
-        let mut anchor_focused = false;
+        let mut styled = false;
         loop {
-            if stop.load(Ordering::SeqCst) {
+            if control.stop.load(Ordering::SeqCst) {
                 if prompt_hwnd != 0 {
                     close_window(prompt_hwnd as *mut c_void);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                std::thread::sleep(Duration::from_millis(250));
                 terminate_process_tree(prompt_pid);
                 break;
             }
-            if started.elapsed() > std::time::Duration::from_secs(900) {
+            if started.elapsed() > Duration::from_secs(900) {
                 break;
             }
             let windows = collect_chrome_windows();
@@ -951,50 +1159,34 @@ mod win32_window {
             if prompt_hwnd != 0 && !windows.contains(&prompt_hwnd) {
                 break;
             }
-            // Always pick the LARGEST new visible Chrome window as the anchor:
-            // Chrome creates small transient popup/helper windows first; choosing
-            // the first one made the prompt dock relative to a 340px popup.
-            let anchor_hwnd = windows
-                .iter()
-                .copied()
-                .filter(|h| {
-                    *h != prompt_hwnd
-                        && window_pid_pub(*h as *mut c_void) != prompt_pid
-                        && !baseline.contains(h)
-                        && window_area(*h) >= 100_000
-                })
-                .max_by_key(|h| window_area(*h))
-                .unwrap_or(0);
-            if prompt_hwnd != 0 && anchor_hwnd != 0 {
-                if !anchor_focused {
-                    focus_window(anchor_hwnd as *mut c_void);
-                    anchor_focused = true;
+            if prompt_hwnd != 0 {
+                if !styled {
+                    style_prompt_window(prompt_hwnd as *mut c_void);
+                    styled = true;
                 }
-                if let Some(pr) = window_rect(prompt_hwnd as *mut c_void) {
-                    let pw = (pr.right - pr.left).max(340);
-                    let ph = (pr.bottom - pr.top).max(180);
-                    let work = work_area(anchor_hwnd as *mut c_void);
-                    let gap = 8;
-                    let ar = window_rect(anchor_hwnd as *mut c_void).unwrap_or_default();
-                    // Never resize/move the browser itself; only place the
-                    // prompt beside it. If the user maximized the browser, fall
-                    // back to the right edge without fighting their window.
-                    let right_x = ar.right + gap;
-                    let left_x = ar.left - gap - pw;
-                    let x = if right_x + pw <= work.right {
-                        right_x
-                    } else if left_x >= work.left {
-                        left_x
-                    } else {
-                        (work.right - pw - gap).max(work.left)
-                    };
-                    let y = ar.top.clamp(work.top, (work.bottom - ph).max(work.top));
-                    if (pr.left - x).abs() > 20 || (pr.top - y).abs() > 20 {
-                        set_pos(prompt_hwnd as *mut c_void, x, y, pw, ph);
-                    }
+                let expanded = control.expanded.load(Ordering::SeqCst);
+                let width = super::PROMPT_WIDTH;
+                let height = if expanded {
+                    super::PROMPT_EXPANDED_HEIGHT
+                } else {
+                    super::PROMPT_COLLAPSED_HEIGHT
+                };
+                let work = work_area(prompt_hwnd as *mut c_void);
+                let x = (work.right - width - 16).max(work.left);
+                let y = (work.top + 16).max(work.top);
+                let needs_resize = window_rect(prompt_hwnd as *mut c_void)
+                    .map(|r| {
+                        (r.right - r.left - width).abs() > 2
+                            || (r.bottom - r.top - height).abs() > 2
+                            || (r.left - x).abs() > 2
+                            || (r.top - y).abs() > 2
+                    })
+                    .unwrap_or(true);
+                if needs_resize {
+                    set_prompt_bounds(prompt_hwnd as *mut c_void, x, y, width, height);
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(100));
         }
         if prompt_hwnd != 0 {
             super::ACTIVE_PROMPT_HWND
@@ -1006,11 +1198,6 @@ mod win32_window {
             .ok();
         terminate_process_tree(prompt_pid);
     }
-}
-
-#[cfg(target_os = "windows")]
-fn collect_chrome_windows() -> Vec<isize> {
-    win32_window::collect_chrome_windows()
 }
 
 #[cfg(target_os = "windows")]
@@ -1046,9 +1233,9 @@ pub fn close_active_prompt() {
 }
 
 #[cfg(target_os = "windows")]
-fn start_window_dock_watcher(prompt_pid: u32, baseline: Vec<isize>, stop: Arc<AtomicBool>) {
+fn start_prompt_widget_watcher(prompt_pid: u32, control: PromptControl) {
     std::thread::spawn(move || {
-        win32_window::run_dock_watcher(prompt_pid, baseline, stop);
+        win32_window::run_prompt_widget_watcher(prompt_pid, control);
     });
 }
 
