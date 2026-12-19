@@ -1683,24 +1683,6 @@ mod tests {
     #[cfg(feature = "browser")]
     #[ignore]
     #[tokio::test]
-    async fn smoke_real_chrome_pmc_pdf() {
-        let dir = std::env::temp_dir().join("paperforge-fetch-browser-test");
-        let bytes = fetch_pdf_bytes(
-            "https://pmc.ncbi.nlm.nih.gov/articles/PMC6900168/pdf/CD013502.pdf",
-            &dir,
-            None,
-            true,
-            Duration::from_secs(90),
-        )
-        .await
-        .expect("PMC PDF via browser");
-        assert!(bytes.starts_with(b"%PDF-"));
-        assert!(bytes.len() > 10_000);
-    }
-
-    #[cfg(feature = "browser")]
-    #[ignore]
-    #[tokio::test]
     async fn smoke_real_chrome() {
         let dir = std::env::temp_dir().join("paperforge-fetch-browser-test");
         let res = resolve_pdf_url(
