@@ -179,11 +179,8 @@ pub fn sanitize_windows_filename_stem(raw: &str) -> String {
     let mut prev_sep = false;
 
     for ch in raw.chars() {
-        let invalid = ch.is_control()
-            || matches!(
-                ch,
-                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
-            );
+        let invalid =
+            ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
         if invalid || ch.is_whitespace() || ch == '_' {
             if !prev_sep && !cleaned.is_empty() {
                 cleaned.push('_');
@@ -195,7 +192,9 @@ pub fn sanitize_windows_filename_stem(raw: &str) -> String {
         }
     }
 
-    let mut trimmed = cleaned.trim_matches(|c| c == '_' || c == '.' || c == '-').to_string();
+    let mut trimmed = cleaned
+        .trim_matches(|c| c == '_' || c == '.' || c == '-')
+        .to_string();
 
     if trimmed.chars().count() > MAX_FILENAME_STEM_CHARS {
         trimmed = trimmed
@@ -238,7 +237,9 @@ fn extract_surname_token(author: &str) -> Option<String> {
 }
 
 fn make_short_title(title: &str, max_words: usize) -> String {
-    const STOP: &[&str] = &["a", "an", "the", "of", "in", "on", "for", "and", "to", "with"];
+    const STOP: &[&str] = &[
+        "a", "an", "the", "of", "in", "on", "for", "and", "to", "with",
+    ];
     let mut words = Vec::new();
     for raw in title.split(|c: char| !c.is_alphanumeric()) {
         if raw.is_empty() {
@@ -457,11 +458,7 @@ pub fn write_citations_file(
     Ok(())
 }
 
-fn make_unique_cite_key(
-    rec: &CitationRecord,
-    idx: usize,
-    used: &mut HashSet<String>,
-) -> String {
+fn make_unique_cite_key(rec: &CitationRecord, idx: usize, used: &mut HashSet<String>) -> String {
     let base = rec
         .citation_key
         .clone()
@@ -641,24 +638,24 @@ fn export_csl_json(records: &[CitationRecord]) -> String {
             let key = make_unique_cite_key(rec, idx, &mut used);
             let mut obj = serde_json::Map::new();
             obj.insert("id".into(), serde_json::Value::String(key));
-            obj.insert("type".into(), serde_json::Value::String("article-journal".into()));
+            obj.insert(
+                "type".into(),
+                serde_json::Value::String("article-journal".into()),
+            );
             obj.insert("title".into(), serde_json::Value::String(rec.title.clone()));
             if !rec.authors.is_empty() {
-                let auths: Vec<serde_json::Value> = rec
-                    .authors
-                    .iter()
-                    .map(|a| split_csl_author(a))
-                    .collect();
+                let auths: Vec<serde_json::Value> =
+                    rec.authors.iter().map(|a| split_csl_author(a)).collect();
                 obj.insert("author".into(), serde_json::Value::Array(auths));
             }
             if let Some(y) = rec.year {
-                obj.insert(
-                    "issued".into(),
-                    serde_json::json!({ "date-parts": [[y]] }),
-                );
+                obj.insert("issued".into(), serde_json::json!({ "date-parts": [[y]] }));
             }
             if let Some(j) = &rec.journal {
-                obj.insert("container-title".into(), serde_json::Value::String(j.clone()));
+                obj.insert(
+                    "container-title".into(),
+                    serde_json::Value::String(j.clone()),
+                );
             }
             if let Some(v) = &rec.volume {
                 obj.insert("volume".into(), serde_json::Value::String(v.clone()));
@@ -1050,7 +1047,7 @@ pub fn export_batch_report_csv(report: &BatchSummaryReport) -> String {
 }
 
 fn csv_cell(s: &str) -> String {
-    let clean = s.replace('\r', " ").replace('\n', " ");
+    let clean = s.replace(['\r', '\n'], " ");
     if clean.contains(',') || clean.contains('"') || clean.contains('\n') {
         format!("\"{}\"", clean.replace('"', "\"\""))
     } else {
@@ -1088,7 +1085,9 @@ mod tests {
     fn formats_tidy_windows_safe_filenames() {
         let meta = PaperNamingMetadata {
             doi: Some("10.1016/j.joca:2023?01".into()),
-            title: Some("Deep Learning for the Knee Meniscus Segmentation: A Multi-Center Study".into()),
+            title: Some(
+                "Deep Learning for the Knee Meniscus Segmentation: A Multi-Center Study".into(),
+            ),
             authors: vec!["Smith, Jane".into(), "Doe, John".into()],
             year: Some(2023),
             ..Default::default()
@@ -1121,17 +1120,17 @@ mod tests {
             url: Some("https://doi.org/10.1148/radiol.221234".into()),
             abstract_text: None,
         };
-        let bib = export_citations(&[rec.clone()], CitationFormat::Bibtex);
+        let bib = export_citations(std::slice::from_ref(&rec), CitationFormat::Bibtex);
         assert!(bib.contains("@article{smith2023knee,"));
         assert!(bib.contains("doi = {10.1148/radiol.221234}"));
 
-        let ris = export_citations(&[rec.clone()], CitationFormat::Ris);
+        let ris = export_citations(std::slice::from_ref(&rec), CitationFormat::Ris);
         assert!(ris.contains("TY  - JOUR"));
         assert!(ris.contains("DO  - 10.1148/radiol.221234"));
         assert!(ris.contains("SP  - 100"));
         assert!(ris.contains("EP  - 110"));
 
-        let csl = export_citations(&[rec.clone()], CitationFormat::CslJson);
+        let csl = export_citations(std::slice::from_ref(&rec), CitationFormat::CslJson);
         let parsed: serde_json::Value = serde_json::from_str(&csl).unwrap();
         assert_eq!(parsed[0]["DOI"], "10.1148/radiol.221234");
 

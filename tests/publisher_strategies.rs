@@ -1,3 +1,5 @@
+#![allow(clippy::field_reassign_with_default)]
+
 use paperforge_fetch::browser_manager::{MockBrowserBackend, MockManualBehavior};
 use paperforge_fetch::config::Config;
 use paperforge_fetch::domain::{FetchOptions, OutcomeStatus, PaperRef, ProviderId};
@@ -55,8 +57,11 @@ fn build_valid_pdf(title: &str, doi: &str) -> Vec<u8> {
     let text = format!(
         "{safe_title} {doi} Introduction Methods Results Discussion Clinical study full text"
     );
-    doc.add_page_contents(page, format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET").into_bytes())
-        .expect("add page contents");
+    doc.add_page_contents(
+        page,
+        format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET").into_bytes(),
+    )
+    .expect("add page contents");
     let pages = doc.add_object(Object::Dictionary(
         [
             (b"Type".to_vec(), Object::Name(b"Pages".to_vec())),
@@ -143,71 +148,93 @@ impl PublisherMockServer {
                     let path = target.split('?').next().unwrap_or("/");
                     let base = format!("http://{addr}");
 
-                    let (status, extra_headers, ctype, body): (&str, &str, &str, Vec<u8>) =
-                        if path.starts_with("/elsevier/10.1016/j.ne") {
-                            (
-                                "200 OK",
-                                "X-ELS-Status: RESOURCE_NOT_FOUND - LIMITED_TO_FIRST_PAGE\r\n",
-                                "application/pdf",
-                                b"%PDF-1.4\npreview only".to_vec(),
-                            )
-                        } else if path.starts_with("/v2/10.1016/j.jsredirect") {
-                            let json = serde_json::json!({
-                                "best_oa_location": {
-                                    "url_for_pdf": format!("{base}/sciencedirect/js-redirect"),
-                                    "publishedVersion": true
-                                },
-                                "oa_locations": []
-                            });
-                            ("200 OK", "", "application/json", json.to_string().into_bytes())
-                        } else if path == "/sciencedirect/js-redirect" {
-                            let html = r#"<html><head><title>Redirecting</title></head><body><script>window.location="https://www.sciencedirect.com/science/article/pii/S1234";</script>Redirecting...</body></html>"#;
-                            ("200 OK", "", "text/html", html.as_bytes().to_vec())
-                        } else if path.starts_with("/v2/10.1097/jsa.lww") {
-                            let json = serde_json::json!({
-                                "best_oa_location": {
-                                    "url_for_pdf": format!("{base}/lww/landing"),
-                                    "publishedVersion": true
-                                },
-                                "oa_locations": []
-                            });
-                            ("200 OK", "", "application/json", json.to_string().into_bytes())
-                        } else if path == "/lww/landing" {
-                            // Lists Author-Document.pdf FIRST and real Download PDF link SECOND!
-                            let html = format!(
-                                r#"<html><head><title>LWW Rotator Cuff</title></head><body>
+                    let (status, extra_headers, ctype, body): (&str, &str, &str, Vec<u8>) = if path
+                        .starts_with("/elsevier/10.1016/j.ne")
+                    {
+                        (
+                            "200 OK",
+                            "X-ELS-Status: RESOURCE_NOT_FOUND - LIMITED_TO_FIRST_PAGE\r\n",
+                            "application/pdf",
+                            b"%PDF-1.4\npreview only".to_vec(),
+                        )
+                    } else if path.starts_with("/v2/10.1016/j.jsredirect") {
+                        let json = serde_json::json!({
+                            "best_oa_location": {
+                                "url_for_pdf": format!("{base}/sciencedirect/js-redirect"),
+                                "publishedVersion": true
+                            },
+                            "oa_locations": []
+                        });
+                        (
+                            "200 OK",
+                            "",
+                            "application/json",
+                            json.to_string().into_bytes(),
+                        )
+                    } else if path == "/sciencedirect/js-redirect" {
+                        let html = r#"<html><head><title>Redirecting</title></head><body><script>window.location="https://www.sciencedirect.com/science/article/pii/S1234";</script>Redirecting...</body></html>"#;
+                        ("200 OK", "", "text/html", html.as_bytes().to_vec())
+                    } else if path.starts_with("/v2/10.1097/jsa.lww") {
+                        let json = serde_json::json!({
+                            "best_oa_location": {
+                                "url_for_pdf": format!("{base}/lww/landing"),
+                                "publishedVersion": true
+                            },
+                            "oa_locations": []
+                        });
+                        (
+                            "200 OK",
+                            "",
+                            "application/json",
+                            json.to_string().into_bytes(),
+                        )
+                    } else if path == "/lww/landing" {
+                        // Lists Author-Document.pdf FIRST and real Download PDF link SECOND!
+                        let html = format!(
+                            r#"<html><head><title>LWW Rotator Cuff</title></head><body>
                                 <a href="{base}/lww/Author-Document.pdf">Author Permissions</a>
                                 <a href="{base}/lww/jnls/sportsmedarthro/pdf/10.1097/jsa.lww">Download PDF</a>
                                 </body></html>"#
-                            );
-                            ("200 OK", "", "text/html", html.into_bytes())
-                        } else if path == "/lww/Author-Document.pdf" {
-                            (
-                                "200 OK",
+                        );
+                        ("200 OK", "", "text/html", html.into_bytes())
+                    } else if path == "/lww/Author-Document.pdf" {
+                        (
+                            "200 OK",
+                            "",
+                            "application/pdf",
+                            build_valid_pdf(
+                                "Author Permissions Form Template Copyright Transfer",
                                 "",
-                                "application/pdf",
-                                build_valid_pdf("Author Permissions Form Template Copyright Transfer", ""),
-                            )
-                        } else if path == "/lww/jnls/sportsmedarthro/pdf/10.1097/jsa.lww" {
-                            (
-                                "200 OK",
-                                "",
-                                "application/pdf",
-                                build_valid_pdf("LWW Rotator Cuff Arthroscopy Outcomes", "10.1097/jsa.lww"),
-                            )
-                        } else if path.starts_with("/v2/10.1302/0301-620x.bj") {
-                            let json = serde_json::json!({
-                                "best_oa_location": {
-                                    "url_for_pdf": format!("{base}/boneandjoint/article"),
-                                    "publishedVersion": true
-                                },
-                                "oa_locations": []
-                            });
-                            ("200 OK", "", "application/json", json.to_string().into_bytes())
-                        } else if path == "/boneandjoint/article" {
-                            let body_text = "Clinical follow-up of rotator cuff reconstruction demonstrated significant improvement in shoulder strength and pain scores across 142 patients evaluated over five years of prospective longitudinal assessment. ".repeat(12);
-                            let html = format!(
-                                r#"<html><head><title>Bone and Joint Rotator Cuff Outcomes</title>
+                            ),
+                        )
+                    } else if path == "/lww/jnls/sportsmedarthro/pdf/10.1097/jsa.lww" {
+                        (
+                            "200 OK",
+                            "",
+                            "application/pdf",
+                            build_valid_pdf(
+                                "LWW Rotator Cuff Arthroscopy Outcomes",
+                                "10.1097/jsa.lww",
+                            ),
+                        )
+                    } else if path.starts_with("/v2/10.1302/0301-620x.bj") {
+                        let json = serde_json::json!({
+                            "best_oa_location": {
+                                "url_for_pdf": format!("{base}/boneandjoint/article"),
+                                "publishedVersion": true
+                            },
+                            "oa_locations": []
+                        });
+                        (
+                            "200 OK",
+                            "",
+                            "application/json",
+                            json.to_string().into_bytes(),
+                        )
+                    } else if path == "/boneandjoint/article" {
+                        let body_text = "Clinical follow-up of rotator cuff reconstruction demonstrated significant improvement in shoulder strength and pain scores across 142 patients evaluated over five years of prospective longitudinal assessment. ".repeat(12);
+                        let html = format!(
+                            r#"<html><head><title>Bone and Joint Rotator Cuff Outcomes</title>
                                 <meta name="citation_doi" content="10.1302/0301-620x.bj">
                                 </head><body><article><h1>Bone and Joint Rotator Cuff Outcomes</h1>
                                 <p>DOI: 10.1302/0301-620x.bj</p>
@@ -215,67 +242,77 @@ impl PublisherMockServer {
                                 <section><h2>Methods</h2><p>{body_text}</p></section>
                                 <section><h2>Results</h2><p>{body_text}</p></section>
                                 </article></body></html>"#
-                            );
-                            ("200 OK", "", "text/html", html.into_bytes())
-                        } else if path.starts_with("/v2/10.1177/sage.eof") {
-                            let json = serde_json::json!({
-                                "best_oa_location": {
-                                    "url_for_pdf": format!("https://{reset_addr}/sage/article.pdf"),
-                                    "publishedVersion": true
-                                },
-                                "oa_locations": []
-                            });
-                            ("200 OK", "", "application/json", json.to_string().into_bytes())
-                        } else if path.starts_with("/v2/10.1002/pmc.pow") {
-                            let json = serde_json::json!({
-                                "best_oa_location": {
-                                    "url_for_pdf": format!("{base}/articles/PMC777888/pdf/paper.pdf"),
-                                    "publishedVersion": true
-                                },
-                                "oa_locations": []
-                            });
-                            ("200 OK", "", "application/json", json.to_string().into_bytes())
-                        } else if path == "/articles/PMC777888/pdf/paper.pdf" {
-                            pmc_hits.fetch_add(1, Ordering::SeqCst);
-                            let pow_html = r#"<html><head><title>Preparing to download ...</title></head><body><script>/* cloudfront-waf-pow */ var powChallenge = true; var pmc = "PMC777888";</script><p>Preparing to download your PDF from PMC...</p></body></html>"#;
-                            ("200 OK", "", "text/html", pow_html.as_bytes().to_vec())
-                        } else if path == "/idconv" {
-                            let body = if target.contains("10.1002%2Fpmc.pow")
-                                || target.to_ascii_lowercase().contains("10.1002%2fpmc.pow")
-                            {
-                                br#"{"records":[{"pmcid":"PMC777888"}]}"#.to_vec()
-                            } else {
-                                br#"{"records":[]}"#.to_vec()
-                            };
-                            ("200 OK", "", "application/json", body)
-                        } else if path == "/eutils/efetch.fcgi" {
-                            xml_hits.fetch_add(1, Ordering::SeqCst);
-                            let xml = r#"<?xml version="1.0"?><article><front><article-meta><article-id pub-id-type="doi">10.1002/pmc.pow</article-id><title-group><article-title>PMC PoW Fallback Verified JATS Study</article-title></title-group></article-meta></front><body><sec><title>Introduction</title><p>Full verified JATS XML body for 10.1002/pmc.pow after PMC PoW PDF interstitial, including the methods, results, and discussion needed for full-text verification and indexing.</p></sec></body></article>"#;
-                            ("200 OK", "", "application/xml", xml.as_bytes().to_vec())
-                        } else if path.starts_with("/works/") {
-                            (
+                        );
+                        ("200 OK", "", "text/html", html.into_bytes())
+                    } else if path.starts_with("/v2/10.1177/sage.eof") {
+                        let json = serde_json::json!({
+                            "best_oa_location": {
+                                "url_for_pdf": format!("https://{reset_addr}/sage/article.pdf"),
+                                "publishedVersion": true
+                            },
+                            "oa_locations": []
+                        });
+                        (
+                            "200 OK",
+                            "",
+                            "application/json",
+                            json.to_string().into_bytes(),
+                        )
+                    } else if path.starts_with("/v2/10.1002/pmc.pow") {
+                        let json = serde_json::json!({
+                            "best_oa_location": {
+                                "url_for_pdf": format!("{base}/articles/PMC777888/pdf/paper.pdf"),
+                                "publishedVersion": true
+                            },
+                            "oa_locations": []
+                        });
+                        (
+                            "200 OK",
+                            "",
+                            "application/json",
+                            json.to_string().into_bytes(),
+                        )
+                    } else if path == "/articles/PMC777888/pdf/paper.pdf" {
+                        pmc_hits.fetch_add(1, Ordering::SeqCst);
+                        let pow_html = r#"<html><head><title>Preparing to download ...</title></head><body><script>/* cloudfront-waf-pow */ var powChallenge = true; var pmc = "PMC777888";</script><p>Preparing to download your PDF from PMC...</p></body></html>"#;
+                        ("200 OK", "", "text/html", pow_html.as_bytes().to_vec())
+                    } else if path == "/idconv" {
+                        let body = if target.contains("10.1002%2Fpmc.pow")
+                            || target.to_ascii_lowercase().contains("10.1002%2fpmc.pow")
+                        {
+                            br#"{"records":[{"pmcid":"PMC777888"}]}"#.to_vec()
+                        } else {
+                            br#"{"records":[]}"#.to_vec()
+                        };
+                        ("200 OK", "", "application/json", body)
+                    } else if path == "/eutils/efetch.fcgi" {
+                        xml_hits.fetch_add(1, Ordering::SeqCst);
+                        let xml = r#"<?xml version="1.0"?><article><front><article-meta><article-id pub-id-type="doi">10.1002/pmc.pow</article-id><title-group><article-title>PMC PoW Fallback Verified JATS Study</article-title></title-group></article-meta></front><body><sec><title>Introduction</title><p>Full verified JATS XML body for 10.1002/pmc.pow after PMC PoW PDF interstitial, including the methods, results, and discussion needed for full-text verification and indexing.</p></sec></body></article>"#;
+                        ("200 OK", "", "application/xml", xml.as_bytes().to_vec())
+                    } else if path.starts_with("/works/") {
+                        (
                                 "200 OK",
                                 "",
                                 "application/json",
                                 br#"{"has_content":{"pdf":false},"best_oa_location":null,"locations":[]}"#.to_vec(),
                             )
-                        } else if path == "/search" {
-                            (
-                                "200 OK",
-                                "",
-                                "application/json",
-                                br#"{"list":{"entry":[]}}"#.to_vec(),
-                            )
-                        } else if path.starts_with("/v2/") {
-                            (
-                                "200 OK",
-                                "",
-                                "application/json",
-                                br#"{"best_oa_location":null,"oa_locations":[]}"#.to_vec(),
-                            )
-                        } else {
-                            ("404 Not Found", "", "text/plain", b"not found".to_vec())
-                        };
+                    } else if path == "/search" {
+                        (
+                            "200 OK",
+                            "",
+                            "application/json",
+                            br#"{"list":{"entry":[]}}"#.to_vec(),
+                        )
+                    } else if path.starts_with("/v2/") {
+                        (
+                            "200 OK",
+                            "",
+                            "application/json",
+                            br#"{"best_oa_location":null,"oa_locations":[]}"#.to_vec(),
+                        )
+                    } else {
+                        ("404 Not Found", "", "text/plain", b"not found".to_vec())
+                    };
 
                     let resp = format!(
                         "HTTP/1.1 {status}\r\n{extra_headers}Content-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -316,6 +353,7 @@ impl PublisherMockServer {
         cfg.automated_deadline = Duration::from_secs(6);
         cfg.browser_enabled = false;
         cfg.institution_enabled = false;
+        cfg.publisher_direct_enabled = false;
         cfg
     }
 }
@@ -350,7 +388,11 @@ async fn springer_webvpn_406_does_not_poison_webvpn_and_preserves_direct_fallbac
 
     // Simulate Springer CDN returning HTTP 406 to WebVPN egress IP 210.32.3.86
     let body = b"<html><body>Access Blocked: IP 210.32.3.86 is blocked</body></html>";
-    let gw_class = classify_gateway_response(406, "https://webvpn.zju.edu.cn/https/777264.../article", body);
+    let gw_class = classify_gateway_response(
+        406,
+        "https://webvpn.zju.edu.cn/https/777264.../article",
+        body,
+    );
     assert_eq!(gw_class, GatewayResponseClass::PublisherBlockedOnWebVpn);
 
     let decision = classify_http_failure(
@@ -394,8 +436,10 @@ async fn elsevier_els_status_not_entitled_vs_js_redirect_solvable_login() {
         ElsevierStatusClass::AuthError
     );
     assert_eq!(
-        linkinghub_to_sciencedirect("https://linkinghub.elsevier.com/retrieve/pii/S1479666X17300574")
-            .as_deref(),
+        linkinghub_to_sciencedirect(
+            "https://linkinghub.elsevier.com/retrieve/pii/S1479666X17300574"
+        )
+        .as_deref(),
         Some("https://www.sciencedirect.com/science/article/pii/S1479666X17300574")
     );
 
@@ -418,7 +462,11 @@ async fn elsevier_els_status_not_entitled_vs_js_redirect_solvable_login() {
             },
         )
         .await;
-    assert_eq!(ne_res.status, OutcomeStatus::NotEntitled, "ne_res={ne_res:?}");
+    assert_eq!(
+        ne_res.status,
+        OutcomeStatus::NotEntitled,
+        "ne_res={ne_res:?}"
+    );
     assert!(ne_res.manual_action.is_none());
     assert_eq!(backend.launches.load(Ordering::SeqCst), 0);
 
@@ -437,7 +485,11 @@ async fn elsevier_els_status_not_entitled_vs_js_redirect_solvable_login() {
             },
         )
         .await;
-    assert_eq!(js_res.status, OutcomeStatus::NeedsLogin, "js_res={js_res:?}");
+    assert_eq!(
+        js_res.status,
+        OutcomeStatus::NeedsLogin,
+        "js_res={js_res:?}"
+    );
     assert!(
         js_res.manual_action.as_ref().is_some_and(|a| a.solvable),
         "JS redirect should produce a solvable PendingManualAction"
@@ -510,7 +562,11 @@ async fn sage_transport_tls_eof_maps_to_network_error_without_waf_cooldown() {
     assert!(res.artifact.is_none());
     assert_eq!(res.telemetry.publisher.as_deref(), Some("sage"));
     assert!(
-        fetcher.ledger().get_cooldown("127.0.0.1").unwrap().is_none(),
+        fetcher
+            .ledger()
+            .get_cooldown("127.0.0.1")
+            .unwrap()
+            .is_none(),
         "transport/TLS error must not create a 24h WAF cooldown"
     );
 }
@@ -532,10 +588,17 @@ async fn pmc_pow_html_falls_back_to_jats_xml_without_host_cooldown() {
     let art = res.artifact.as_ref().expect("verified JATS XML");
     assert!(art.path.is_file());
     assert_eq!(art.path.extension().and_then(|e| e.to_str()), Some("xml"));
-    assert!(server.pmc_pow_hits.load(Ordering::SeqCst) >= 1 || server.eutils_xml_hits.load(Ordering::SeqCst) >= 1);
+    assert!(
+        server.pmc_pow_hits.load(Ordering::SeqCst) >= 1
+            || server.eutils_xml_hits.load(Ordering::SeqCst) >= 1
+    );
     assert!(server.eutils_xml_hits.load(Ordering::SeqCst) >= 1);
     assert!(
-        fetcher.ledger().get_cooldown("127.0.0.1").unwrap().is_none(),
+        fetcher
+            .ledger()
+            .get_cooldown("127.0.0.1")
+            .unwrap()
+            .is_none(),
         "PMC PoW interstitial must never trigger host cooldown"
     );
 }

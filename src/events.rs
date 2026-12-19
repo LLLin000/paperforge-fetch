@@ -461,7 +461,9 @@ impl EventBus {
                         paper.clone(),
                         PaperSnapshot {
                             paper: paper.clone(),
-                            doi: doi.clone().or_else(|| prev.as_ref().and_then(|p| p.doi.clone())),
+                            doi: doi
+                                .clone()
+                                .or_else(|| prev.as_ref().and_then(|p| p.doi.clone())),
                             state: state.clone(),
                             status: status.clone(),
                             provider: provider.clone(),
@@ -516,7 +518,8 @@ impl EventBus {
 
                     snap.metrics.total_tasks = snap.metrics.total_tasks.saturating_add(1);
                     if status.is_success() {
-                        snap.metrics.succeeded_tasks = snap.metrics.succeeded_tasks.saturating_add(1);
+                        snap.metrics.succeeded_tasks =
+                            snap.metrics.succeeded_tasks.saturating_add(1);
                     }
                     if status.is_not_entitled() {
                         snap.metrics.not_entitled_tasks =
@@ -725,7 +728,8 @@ impl EventBus {
                         timeout_secs: *timeout_secs,
                         state: "pending".into(),
                     };
-                    snap.pending_manual_actions.insert(action_id.clone(), action);
+                    snap.pending_manual_actions
+                        .insert(action_id.clone(), action);
                     if let Some(p) = snap.papers.get_mut(paper_key) {
                         p.manual_action_id = Some(action_id.clone());
                         p.updated_seq = seq;
@@ -987,7 +991,12 @@ impl EventBus {
         });
     }
 
-    pub fn browser_metrics(&self, launch_count: u64, active_sessions: u32, interactive_active: bool) {
+    pub fn browser_metrics(
+        &self,
+        launch_count: u64,
+        active_sessions: u32,
+        interactive_active: bool,
+    ) {
         self.publish(RuntimeEvent::BrowserMetrics {
             launch_count,
             active_sessions,
@@ -1204,8 +1213,20 @@ mod tests {
             state: "pending".into(),
         });
         assert!(bus.get_manual_action("act-1").is_some());
-        bus.manual_resolved("act-1", Some("10.1/x"), Some("publisher:elsevier"), Some("elsevier"), Some("unlocked"));
-        bus.unexpected_event("doi:10.1/x", Some("10.1/x"), Some("springer"), "http_406", "webvpn blocked");
+        bus.manual_resolved(
+            "act-1",
+            Some("10.1/x"),
+            Some("publisher:elsevier"),
+            Some("elsevier"),
+            Some("unlocked"),
+        );
+        bus.unexpected_event(
+            "doi:10.1/x",
+            Some("10.1/x"),
+            Some("springer"),
+            "http_406",
+            "webvpn blocked",
+        );
         bus.task_completed(
             "doi:10.1/x",
             Some("10.1/x"),

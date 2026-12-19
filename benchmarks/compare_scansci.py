@@ -28,12 +28,12 @@ def run(cmd, env, cwd, timeout):
     p = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     try:
         out, _ = p.communicate(timeout=timeout)
-        return {"rc": p.returncode, "output": out[-4000:], "timed_out": False, "wall_ms": round((time.perf_counter()-t0)*1000, 1)}
+        return {"rc": p.returncode, "output": out, "timed_out": False, "wall_ms": round((time.perf_counter()-t0)*1000, 1)}
     except subprocess.TimeoutExpired:
         kill_tree(p)
         try: out, _ = p.communicate(timeout=5)
         except Exception: out = ""
-        return {"rc": None, "output": out[-4000:], "timed_out": True, "wall_ms": round((time.perf_counter()-t0)*1000, 1)}
+        return {"rc": None, "output": out, "timed_out": True, "wall_ms": round((time.perf_counter()-t0)*1000, 1)}
 
 def find_pdf(d: Path):
     best = None

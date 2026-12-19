@@ -57,7 +57,10 @@ pub fn resolve_fast_preprints(paper: &PaperRef) -> Vec<Candidate> {
 
 pub fn extract_arxiv_id(paper: &PaperRef) -> Option<String> {
     if let Some(raw) = paper.arxiv_id.as_deref() {
-        let trimmed = raw.trim().trim_start_matches("arXiv:").trim_start_matches("arxiv:");
+        let trimmed = raw
+            .trim()
+            .trim_start_matches("arXiv:")
+            .trim_start_matches("arxiv:");
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
         }
@@ -128,11 +131,12 @@ fn extract_doaj_candidates(json: &serde_json::Value) -> Vec<Candidate> {
             let Some(u) = super::parse_url(raw) else {
                 continue;
             };
-            let priority = if content_type.contains("pdf") || raw.to_ascii_lowercase().contains(".pdf") {
-                32
-            } else {
-                56
-            };
+            let priority =
+                if content_type.contains("pdf") || raw.to_ascii_lowercase().contains(".pdf") {
+                    32
+                } else {
+                    56
+                };
             out.push(Candidate {
                 provider: ProviderId::OpenAlex, // lawful OA directory route
                 url: u.to_string(),
@@ -152,9 +156,8 @@ pub async fn resolve_openaire(paper: &PaperRef, ctx: &ProviderContext) -> Result
         return Ok(Vec::new());
     };
     let encoded: String = url::form_urlencoded::byte_serialize(doi.as_bytes()).collect();
-    let url = format!(
-        "https://{OPENAIRE_HOST}/search/publications?doi={encoded}&format=json&size=2"
-    );
+    let url =
+        format!("https://{OPENAIRE_HOST}/search/publications?doi={encoded}&format=json&size=2");
     let Some(json) = super::get_json_with_interval(
         &ctx.client,
         &ctx.limiter,

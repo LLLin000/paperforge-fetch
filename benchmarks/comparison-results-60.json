@@ -1,0 +1,1833 @@
+{
+  "generated_at_utc": "2026-12-18T13:58:57Z",
+  "config": {
+    "manifest": "benchmarks/manifest-oa.jsonl",
+    "limit": 60,
+    "seed": 42,
+    "timeout_s": 45.0,
+    "scansci_strategy": "legal_only",
+    "browser": false,
+    "institution": false,
+    "unpaywall_email": "bench@example.org"
+  },
+  "summary": {
+    "paperforge": {
+      "runs": 60,
+      "success": 40,
+      "success_rate": 0.667,
+      "timeouts": 0,
+      "p50_ms_all": 4132.3,
+      "p95_ms_all": 9010.2,
+      "mean_ms_all": 4643.1,
+      "p50_ms_ok": 3173.2,
+      "p95_ms_ok": 7572.5
+    },
+    "scansci": {
+      "runs": 60,
+      "success": 18,
+      "success_rate": 0.3,
+      "timeouts": 30,
+      "p50_ms_all": 45314.5,
+      "p95_ms_all": 45527.6,
+      "mean_ms_all": 34263.7,
+      "p50_ms_ok": 12148.1,
+      "p95_ms_ok": 21710.4
+    }
+  },
+  "rows": [
+    {
+      "tool": "paperforge",
+      "doi": "10.2106/jbjs.i.00812",
+      "success": true,
+      "pdf": [
+        "10.2106_jbjs.i.00812.pdf",
+        1606519
+      ],
+      "wall_ms": 6055.2,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id=PMC2945930&retmode=xml&tool=paperforge-fetch&email=REDACTED\",\"status\":\"rejected\",\"http_status\":200,\"elapsed_ms\":1875,\"bytes\":0,\"reason\":\"XML body is empty or not substantive\"},{\"provider\":\"openalex\",\"url\":\"https://pmc.ncbi.nlm.nih.gov/articles/PMC2945930/\",\"status\":\"success\",\"http_status\":200,\"elapsed_ms\":5096,\"bytes\":1606519,\"reason\":\"verified via openalex\"}],\"elapsed_ms\":6004,\"telemetry\":{\"latency_ms\":6004,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:openalex\",\"publisher\":\"jbjs_ovid\",\"browser_opens\":0,\"manual_interventions\":0,\"unexpected_events\":[\"verify_rejected: XML body is empty or not substantive\"],\"coalesced\":false},\"format_info\":{\"original_format\":\"pdf\",\"pdf_origin\":\"native_publisher_pdf\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "Development of Fatty Atrophy After Neurologic and Rotator Cuff Injuries in an Animal Model of Rotator Cuff Pathology"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.2106/jbjs.i.00812",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 44225.6,
+      "timed_out": false,
+      "rc": 0,
+      "status": "no_pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.2106/jbjs.i.00812\n[INFO]    Racing 9 sources across 1 tiers (hedged cascade)...\n[INFO]    Racing timed out after 20s, waiting up to 15s for late results...\n[INFO]    All sources failed\n[INFO]    Racing finished with 1 source(s) still running (waived)\n  FAILED: no PDF found\n  Hint: 运行 scansci-pdf login 配置机构代理，或检查网络连接\n",
+      "category": "oa_repository",
+      "title": "Development of Fatty Atrophy After Neurologic and Rotator Cuff Injuries in an Animal Model of Rotator Cuff Pathology"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.3390/ijms19030826",
+      "success": true,
+      "pdf": [
+        "10.3390_ijms19030826_OpenAlexOA.pdf",
+        905564
+      ],
+      "wall_ms": 9053.6,
+      "timed_out": false,
+      "rc": 0,
+      "status": "pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.3390/ijms19030826\n[INFO]    Racing 11 sources across 1 tiers (hedged cascade)...\n[INFO]    OK Unpaywall\n[INFO]    Racing finished with 1 source(s) still running (waived)\n[INFO] Renamed: 10.3390_ijms19030826.pdf -> Glenske2018_Applications.pdf\n[INFO]    Renamed: 10.3390_ijms19030826.pdf -> Glenske2018_Applications.pdf\n  OK: D:\\L\\AI\\Paperforge-fetch\\benchmarks\\.compare-work\\001-scansci-en1p7wy3\\out-scansci\\Glenske2018_Applications.pdf\n  Source: Unpaywall\n",
+      "category": "cached_oa",
+      "title": "Applications of Metals for Bone Regeneration"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.3390/ijms19030826",
+      "success": true,
+      "pdf": [
+        "10.3390_ijms19030826.rendered.pdf",
+        347611
+      ],
+      "wall_ms": 2713.0,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "er\":\"cold_network\",\"route_used\":\"oa:ncbi_pmc\",\"publisher\":\"mdpi\",\"browser_opens\":0,\"manual_interventions\":0,\"unexpected_events\":[\"js_redirect_detected: https://www.preprints.org/manuscript/201802.0051/v1/download\"],\"coalesced\":false},\"format_info\":{\"original_format\":\"jats_xml\",\"pdf_origin\":\"synthesized_from_jats_xml\",\"synthesized_pdf_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\001-paperforge-giu389fq\\\\out-paperforge\\\\10.3390_ijms19030826.rendered.pdf\",\"canonical_json_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\001-paperforge-giu389fq\\\\out-paperforge\\\\10.3390_ijms19030826.canonical.json\",\"fulltext_md_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\001-paperforge-giu389fq\\\\out-paperforge\\\\10.3390_ijms19030826.md\",\"paperforge_ready\":true}}\n",
+      "category": "cached_oa",
+      "title": "Applications of Metals for Bone Regeneration"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1089/ten.teb.2010.0462",
+      "success": true,
+      "pdf": [
+        "10.1089_ten.teb.2010.0462.pdf",
+        241441
+      ],
+      "wall_ms": 6041.0,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "aperforge\\\\10.1089_ten.teb.2010.0462.pdf\",\"sha256\":\"f5ba4df16c0f37ff6a54f94b068cd2218544eb26dca6b04a71996a9594259f11\",\"bytes\":241441,\"format\":\"pdf\",\"version\":\"preprint\",\"source\":\"openalex\",\"verification\":{\"ok\":true,\"reason\":\"identity and fulltext body verified\",\"pages\":11,\"title_match\":null,\"has_text\":true}},\"source\":\"openalex\",\"attempts\":[{\"provider\":\"openalex\",\"url\":\"http://hdl.handle.net/2066/88923\",\"status\":\"success\",\"http_status\":200,\"elapsed_ms\":5208,\"bytes\":241441,\"reason\":\"verified via openalex\"}],\"elapsed_ms\":5995,\"telemetry\":{\"latency_ms\":5995,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:openalex\",\"publisher\":\"unknown\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"pdf\",\"pdf_origin\":\"native_publisher_pdf\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "Mineralization of Hydrogels for Bone Regeneration"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1089/ten.teb.2010.0462",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 20500.0,
+      "timed_out": false,
+      "rc": 0,
+      "status": "no_pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.1089/ten.teb.2010.0462\n[INFO]    Racing 9 sources across 1 tiers (hedged cascade)...\n[INFO]    All sources failed\n  FAILED: no PDF found\n  Hint: 运行 scansci-pdf login 配置机构代理，或检查网络连接\n",
+      "category": "oa_repository",
+      "title": "Mineralization of Hydrogels for Bone Regeneration"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1186/ar2723",
+      "success": true,
+      "pdf": [
+        "10.1186_ar2723_OpenAlexOA.pdf",
+        310117
+      ],
+      "wall_ms": 15219.9,
+      "timed_out": false,
+      "rc": 0,
+      "status": "pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.1186/ar2723\n[INFO]    Racing 11 sources across 1 tiers (hedged cascade)...\n[INFO]    OK BMCDirect\n[INFO]    Racing finished with 2 source(s) still running (waived)\n[INFO] Renamed: 10.1186_ar2723.pdf -> Abate2009_Pathogenesis.pdf\n[INFO]    Renamed: 10.1186_ar2723.pdf -> Abate2009_Pathogenesis.pdf\n  OK: D:\\L\\AI\\Paperforge-fetch\\benchmarks\\.compare-work\\003-scansci-863tshrm\\out-scansci\\Abate2009_Pathogenesis.pdf\n  Source: BMCDirect\n",
+      "category": "cached_oa",
+      "title": "Pathogenesis of tendinopathies: inflammation or degeneration?"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1186/ar2723",
+      "success": true,
+      "pdf": [
+        "10.1186_ar2723.rendered.pdf",
+        213132
+      ],
+      "wall_ms": 3173.9,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "sed_ms\":2251,\"bytes\":216387,\"reason\":\"verified via ncbi_pmc\"}],\"elapsed_ms\":3135,\"telemetry\":{\"latency_ms\":3135,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:ncbi_pmc\",\"publisher\":\"springer\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"jats_xml\",\"pdf_origin\":\"synthesized_from_jats_xml\",\"synthesized_pdf_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\003-paperforge-p32ou8af\\\\out-paperforge\\\\10.1186_ar2723.rendered.pdf\",\"canonical_json_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\003-paperforge-p32ou8af\\\\out-paperforge\\\\10.1186_ar2723.canonical.json\",\"fulltext_md_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\003-paperforge-p32ou8af\\\\out-paperforge\\\\10.1186_ar2723.md\",\"paperforge_ready\":true}}\n",
+      "category": "cached_oa",
+      "title": "Pathogenesis of tendinopathies: inflammation or degeneration?"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1007/s00167-012-2009-3",
+      "success": true,
+      "pdf": [
+        "10.1007_s00167-012-2009-3.rendered.pdf",
+        88280
+      ],
+      "wall_ms": 2816.2,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "\"oa:ncbi_pmc\",\"publisher\":\"springer\",\"browser_opens\":0,\"manual_interventions\":0,\"unexpected_events\":[\"http_403_challenge: research.rug.nl\",\"http_403_challenge: esskajournals.onlinelibrary.wiley.com\"],\"coalesced\":false},\"format_info\":{\"original_format\":\"jats_xml\",\"pdf_origin\":\"synthesized_from_jats_xml\",\"synthesized_pdf_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\004-paperforge-sy5tbhp5\\\\out-paperforge\\\\10.1007_s00167-012-2009-3.rendered.pdf\",\"canonical_json_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\004-paperforge-sy5tbhp5\\\\out-paperforge\\\\10.1007_s00167-012-2009-3.canonical.json\",\"fulltext_md_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\004-paperforge-sy5tbhp5\\\\out-paperforge\\\\10.1007_s00167-012-2009-3.md\",\"paperforge_ready\":true}}\n",
+      "category": "cached_oa",
+      "title": "ESWT for tendinopathy: technology and clinical implications"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1007/s00167-012-2009-3",
+      "success": true,
+      "pdf": [
+        "10.1007_s00167-012-2009-3_Unpaywall.pdf",
+        247862
+      ],
+      "wall_ms": 9826.4,
+      "timed_out": false,
+      "rc": 0,
+      "status": "pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.1007/s00167-012-2009-3\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    OK SpringerBrowser\n[INFO]    Racing finished with 1 source(s) still running (waived)\n[INFO] Renamed: 10.1007_s00167-012-2009-3.pdf -> vanderWorp2013_Eswt.pdf\n[INFO]    Renamed: 10.1007_s00167-012-2009-3.pdf -> vanderWorp2013_Eswt.pdf\n  OK: D:\\L\\AI\\Paperforge-fetch\\benchmarks\\.compare-work\\004-scansci-ppsh4d_o\\out-scansci\\vanderWorp2013_Eswt.pdf\n  Source: Springer(Direct)\n",
+      "category": "cached_oa",
+      "title": "ESWT for tendinopathy: technology and clinical implications"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1038/boneres.2015.29",
+      "success": true,
+      "pdf": [
+        "10.1038_boneres.2015.29_OpenAlexOA.pdf",
+        1538397
+      ],
+      "wall_ms": 17300.8,
+      "timed_out": false,
+      "rc": 0,
+      "status": "pdf",
+      "output_tail": ".2015.29\n[INFO]    Racing 13 sources across 1 tiers (hedged cascade)...\n[INFO]    [PublisherDirect] Starting for 10.1038/boneres.2015.29\n[INFO]    FAIL NatureBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    [PublisherDirect] Resolved URL: https://www.nature.com/articles/boneres201529\n[INFO]    [Publisher] Nature: https://www.nature.com/articles/boneres.2015.29.pdf...\n[INFO]    OK Crossref\n[INFO]    Racing finished with 3 source(s) still running (waived)\n[INFO] Renamed: 10.1038_boneres.2015.29.pdf -> Gong2015_Nanomaterials.pdf\n[INFO]    Renamed: 10.1038_boneres.2015.29.pdf -> Gong2015_Nanomaterials.pdf\n[INFO]    [Publisher] Nature: HTTP 404\n  OK: D:\\L\\AI\\Paperforge-fetch\\benchmarks\\.compare-work\\005-scansci-tjpp4fup\\out-scansci\\Gong2015_Nanomaterials.pdf\n  Source: Crossref\n",
+      "category": "cached_oa",
+      "title": "Nanomaterials and bone regeneration"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1038/boneres.2015.29",
+      "success": true,
+      "pdf": [
+        "10.1038_boneres.2015.29.rendered.pdf",
+        83751
+      ],
+      "wall_ms": 2706.7,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": ",\"reason\":\"verified via ncbi_pmc\"}],\"elapsed_ms\":2665,\"telemetry\":{\"latency_ms\":2665,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:ncbi_pmc\",\"publisher\":\"springer\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"jats_xml\",\"pdf_origin\":\"synthesized_from_jats_xml\",\"synthesized_pdf_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\005-paperforge-_z5izdac\\\\out-paperforge\\\\10.1038_boneres.2015.29.rendered.pdf\",\"canonical_json_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\005-paperforge-_z5izdac\\\\out-paperforge\\\\10.1038_boneres.2015.29.canonical.json\",\"fulltext_md_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\005-paperforge-_z5izdac\\\\out-paperforge\\\\10.1038_boneres.2015.29.md\",\"paperforge_ready\":true}}\n",
+      "category": "cached_oa",
+      "title": "Nanomaterials and bone regeneration"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1007/s11914-020-00606-2",
+      "success": true,
+      "pdf": [
+        "10.1007_s11914-020-00606-2.rendered.pdf",
+        101293
+      ],
+      "wall_ms": 2963.7,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "\"latency_ms\":2918,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:ncbi_pmc\",\"publisher\":\"springer\",\"browser_opens\":0,\"manual_interventions\":0,\"unexpected_events\":[\"http_403_challenge: europepmc.org\"],\"coalesced\":false},\"format_info\":{\"original_format\":\"jats_xml\",\"pdf_origin\":\"synthesized_from_jats_xml\",\"synthesized_pdf_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\006-paperforge-dluehlq8\\\\out-paperforge\\\\10.1007_s11914-020-00606-2.rendered.pdf\",\"canonical_json_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\006-paperforge-dluehlq8\\\\out-paperforge\\\\10.1007_s11914-020-00606-2.canonical.json\",\"fulltext_md_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\006-paperforge-dluehlq8\\\\out-paperforge\\\\10.1007_s11914-020-00606-2.md\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "3D Printing for Bone Regeneration"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1007/s11914-020-00606-2",
+      "success": true,
+      "pdf": [
+        "10.1007_s11914-020-00606-2_SpringerBrowser.pdf",
+        5133509
+      ],
+      "wall_ms": 14526.7,
+      "timed_out": false,
+      "rc": 0,
+      "status": "pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.1007/s11914-020-00606-2\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    OK Crossref\n[INFO]    Racing finished with 1 source(s) still running (waived)\n[INFO] Renamed: 10.1007_s11914-020-00606-2.pdf -> Bandyopadhyay2020_Printing.pdf\n[INFO]    Renamed: 10.1007_s11914-020-00606-2.pdf -> Bandyopadhyay2020_Printing.pdf\n  OK: D:\\L\\AI\\Paperforge-fetch\\benchmarks\\.compare-work\\006-scansci-xik3z_8n\\out-scansci\\Bandyopadhyay2020_Printing.pdf\n  Source: Crossref\n",
+      "category": "oa_repository",
+      "title": "3D Printing for Bone Regeneration"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1089/ten.teb.2010.0176",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 42863.1,
+      "timed_out": false,
+      "rc": 0,
+      "status": "no_pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.1089/ten.teb.2010.0176\n[INFO]    Racing 9 sources across 1 tiers (hedged cascade)...\n[INFO]    Racing timed out after 20s, waiting up to 15s for late results...\n[INFO]    All sources failed\n[INFO]    Racing finished with 1 source(s) still running (waived)\n  FAILED: no PDF found\n  Hint: 运行 scansci-pdf login 配置机构代理，或检查网络连接\n",
+      "category": "oa_repository",
+      "title": "Growth Factor Interactions in Bone Regeneration"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1089/ten.teb.2010.0176",
+      "success": true,
+      "pdf": [
+        "10.1089_ten.teb.2010.0176.pdf",
+        414076
+      ],
+      "wall_ms": 9010.2,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "089_ten.teb.2010.0176.pdf\",\"sha256\":\"e972dedd7ca0408a7f826c772b460b9a01d2b8b66d33f781739965e54b2042c6\",\"bytes\":414076,\"format\":\"pdf\",\"version\":\"preprint\",\"source\":\"openalex\",\"verification\":{\"ok\":true,\"reason\":\"identity and fulltext body verified\",\"pages\":17,\"title_match\":null,\"has_text\":true}},\"source\":\"openalex\",\"attempts\":[{\"provider\":\"openalex\",\"url\":\"https://dspace.library.uu.nl/handle/1874/191631\",\"status\":\"success\",\"http_status\":200,\"elapsed_ms\":8137,\"bytes\":414076,\"reason\":\"verified via openalex\"}],\"elapsed_ms\":8967,\"telemetry\":{\"latency_ms\":8967,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:openalex\",\"publisher\":\"unknown\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"pdf\",\"pdf_origin\":\"native_publisher_pdf\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "Growth Factor Interactions in Bone Regeneration"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1007/s11999-009-1151-9",
+      "success": true,
+      "pdf": [
+        "10.1007_s11999-009-1151-9.pdf",
+        208285
+      ],
+      "wall_ms": 3589.5,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "ov/entrez/eutils/efetch.fcgi?db=pmc&id=PMC2865626&retmode=xml&tool=paperforge-fetch&email=REDACTED\",\"status\":\"rejected\",\"http_status\":200,\"elapsed_ms\":1715,\"bytes\":0,\"reason\":\"XML body is empty or not substantive\"},{\"provider\":\"openalex\",\"url\":\"https://pmc.ncbi.nlm.nih.gov/articles/PMC2865626/pdf/11999_2009_Article_1151.pdf\",\"status\":\"success\",\"http_status\":200,\"elapsed_ms\":2752,\"bytes\":208285,\"reason\":\"verified via openalex\"}],\"elapsed_ms\":3544,\"telemetry\":{\"latency_ms\":3544,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:openalex\",\"publisher\":\"springer\",\"browser_opens\":0,\"manual_interventions\":0,\"unexpected_events\":[\"verify_rejected: XML body is empty or not substantive\"],\"coalesced\":false},\"format_info\":{\"original_format\":\"pdf\",\"pdf_origin\":\"native_publisher_pdf\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "The Effect of Hypercholesterolemia on Rotator Cuff Disease"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1007/s11999-009-1151-9",
+      "success": true,
+      "pdf": [
+        "Abboud2010_Effect.pdf",
+        208285
+      ],
+      "wall_ms": 12148.1,
+      "timed_out": false,
+      "rc": 0,
+      "status": "pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.1007/s11999-009-1151-9\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    OK SpringerBrowser\n[INFO]    Racing finished with 1 source(s) still running (waived)\n[INFO] Renamed: 10.1007_s11999-009-1151-9.pdf -> Abboud2010_Effect.pdf\n[INFO]    Renamed: 10.1007_s11999-009-1151-9.pdf -> Abboud2010_Effect.pdf\n  OK: D:\\L\\AI\\Paperforge-fetch\\benchmarks\\.compare-work\\008-scansci-gstjubl0\\out-scansci\\Abboud2010_Effect.pdf\n  Source: Springer(Direct)\n",
+      "category": "oa_repository",
+      "title": "The Effect of Hypercholesterolemia on Rotator Cuff Disease"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1177/1941738114568775",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45527.6,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1177/1941738114568775\n[INFO]    Racing 11 sources across 1 tiers (hedged cascade)...\n[INFO]    FAIL SAGEBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    Racing timed out after 20s, waiting up to 180s for late results...\n",
+      "category": "cached_oa",
+      "title": "Patellar Tendinopathy"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1177/1941738114568775",
+      "success": true,
+      "pdf": [
+        "10.1177_1941738114568775.rendered.pdf",
+        103792
+      ],
+      "wall_ms": 3627.6,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "8,\"reason\":\"verified via ncbi_pmc\"}],\"elapsed_ms\":3448,\"telemetry\":{\"latency_ms\":3448,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:ncbi_pmc\",\"publisher\":\"sage\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"jats_xml\",\"pdf_origin\":\"synthesized_from_jats_xml\",\"synthesized_pdf_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\009-paperforge-fxn9rfis\\\\out-paperforge\\\\10.1177_1941738114568775.rendered.pdf\",\"canonical_json_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\009-paperforge-fxn9rfis\\\\out-paperforge\\\\10.1177_1941738114568775.canonical.json\",\"fulltext_md_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\009-paperforge-fxn9rfis\\\\out-paperforge\\\\10.1177_1941738114568775.md\",\"paperforge_ready\":true}}\n",
+      "category": "cached_oa",
+      "title": "Patellar Tendinopathy"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1007/978-3-030-71281-5_2",
+      "success": true,
+      "pdf": [
+        "10.1007_978-3-030-71281-5_2.pdf",
+        1210107
+      ],
+      "wall_ms": 5427.7,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "b62c347ee81ebddeed5a08e01c6b8d2de27\",\"bytes\":1210107,\"format\":\"pdf\",\"version\":\"published\",\"source\":\"publisher_direct\",\"verification\":{\"ok\":true,\"reason\":\"identity and fulltext body verified\",\"pages\":11,\"title_match\":null,\"has_text\":true}},\"source\":\"publisher_direct\",\"attempts\":[{\"provider\":\"publisher_direct\",\"url\":\"https://link.springer.com/content/pdf/10.1007/978-3-030-71281-5_2.pdf\",\"status\":\"success\",\"http_status\":200,\"elapsed_ms\":5364,\"bytes\":1210107,\"reason\":\"verified via publisher_direct\"}],\"elapsed_ms\":5367,\"telemetry\":{\"latency_ms\":5367,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:publisher_direct\",\"publisher\":\"springer\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"pdf\",\"pdf_origin\":\"native_publisher_pdf\",\"paperforge_ready\":true}}\n",
+      "category": "cached_oa",
+      "title": "Rotator Cuff"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1007/978-3-030-71281-5_2",
+      "success": true,
+      "pdf": [
+        "10.1007_978-3-030-71281-5_2_Unpaywall.pdf",
+        1210107
+      ],
+      "wall_ms": 12631.7,
+      "timed_out": false,
+      "rc": 0,
+      "status": "pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.1007/978-3-030-71281-5_2\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    OK SpringerBrowser\n[INFO]    Racing finished with 1 source(s) still running (waived)\n[INFO] Renamed: 10.1007_978-3-030-71281-5_2.pdf -> Llopis2021_Rotator.pdf\n[INFO]    Renamed: 10.1007_978-3-030-71281-5_2.pdf -> Llopis2021_Rotator.pdf\n  OK: D:\\L\\AI\\Paperforge-fetch\\benchmarks\\.compare-work\\010-scansci-mmw77jb6\\out-scansci\\Llopis2021_Rotator.pdf\n  Source: Springer(Direct)\n",
+      "category": "cached_oa",
+      "title": "Rotator Cuff"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1136/ard.53.6.359",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45381.4,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1136/ard.53.6.359\n[INFO]    Racing 9 sources across 1 tiers (hedged cascade)...\n[INFO]    Racing timed out after 20s, waiting up to 15s for late results...\n[INFO]    All sources failed\n[INFO]    Racing finished with 1 source(s) still running (waived)\n",
+      "category": "oa_repository",
+      "title": "Tendon degeneration and chronic shoulder pain: changes in the collagen composition of the human rotator cuff tendons in rotator cuff tendinitis."
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1136/ard.53.6.359",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 5669.6,
+      "timed_out": false,
+      "rc": 0,
+      "status": "VERIFY_REJECTED",
+      "route_used": null,
+      "output_tail": ":\"https://doi.org/10.1136/ard.53.6.359\",\"steps\":[\"Open https://doi.org/10.1136/ard.53.6.359 in a browser and use the publisher PDF link or your institutional access.\"],\"requires_institution_login\":false,\"publisher\":\"bmj\"},\"source_failures\":[{\"provider\":\"ncbi_pmc\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"XML body is empty or not substantive\",\"next_action\":\"request_author\"},{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"expected identifier required\",\"next_action\":\"request_author\"},{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"expected identifier required\",\"next_action\":\"request_author\"}],\"agent_hint\":\"Check DOI/title metadata or try institutional access / OA search.\"}\n",
+      "category": "oa_repository",
+      "title": "Tendon degeneration and chronic shoulder pain: changes in the collagen composition of the human rotator cuff tendons in rotator cuff tendinitis."
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1016/j.pmrj.2012.08.019",
+      "success": true,
+      "pdf": [
+        "10.1016_j.pmrj.2012.08.019.rendered.pdf",
+        103170
+      ],
+      "wall_ms": 3000.4,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": ":\"verified via ncbi_pmc\"}],\"elapsed_ms\":2954,\"telemetry\":{\"latency_ms\":2954,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:ncbi_pmc\",\"publisher\":\"elsevier\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"jats_xml\",\"pdf_origin\":\"synthesized_from_jats_xml\",\"synthesized_pdf_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\012-paperforge-ue8kdv86\\\\out-paperforge\\\\10.1016_j.pmrj.2012.08.019.rendered.pdf\",\"canonical_json_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\012-paperforge-ue8kdv86\\\\out-paperforge\\\\10.1016_j.pmrj.2012.08.019.canonical.json\",\"fulltext_md_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\012-paperforge-ue8kdv86\\\\out-paperforge\\\\10.1016_j.pmrj.2012.08.019.md\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "Clinical Examination of the Rotator Cuff"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1016/j.pmrj.2012.08.019",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45385.3,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1016/j.pmrj.2012.08.019\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    [ElsevierAPI] no API key configured, skipping. Run scansci_pdf_elsevier_setup to configure (free).\n[INFO]    FAIL ElsevierBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    Racing timed out after 20s, waiting up to 180s for late results...\n[INFO]    All sources failed\n",
+      "category": "oa_repository",
+      "title": "Clinical Examination of the Rotator Cuff"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1007/s11999-008-0260-1",
+      "success": true,
+      "pdf": [
+        "Andres2008_Treatment.pdf",
+        449992
+      ],
+      "wall_ms": 8129.4,
+      "timed_out": false,
+      "rc": 0,
+      "status": "pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.1007/s11999-008-0260-1\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    OK SpringerBrowser\n[INFO]    Racing finished with 1 source(s) still running (waived)\n[INFO] Renamed: 10.1007_s11999-008-0260-1.pdf -> Andres2008_Treatment.pdf\n[INFO]    Renamed: 10.1007_s11999-008-0260-1.pdf -> Andres2008_Treatment.pdf\n  OK: D:\\L\\AI\\Paperforge-fetch\\benchmarks\\.compare-work\\013-scansci-4nfxl7a2\\out-scansci\\Andres2008_Treatment.pdf\n  Source: Springer(Direct)\n",
+      "category": "oa_repository",
+      "title": "Treatment of Tendinopathy: What Works, What Does Not, and What is on the Horizon"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1007/s11999-008-0260-1",
+      "success": true,
+      "pdf": [
+        "10.1007_s11999-008-0260-1.pdf",
+        449992
+      ],
+      "wall_ms": 3282.5,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "utils/efetch.fcgi?db=pmc&id=PMC2505250&retmode=xml&tool=paperforge-fetch&email=REDACTED\",\"status\":\"rejected\",\"http_status\":200,\"elapsed_ms\":1349,\"bytes\":0,\"reason\":\"XML body is empty or not substantive\"},{\"provider\":\"publisher_direct\",\"url\":\"https://link.springer.com/content/pdf/10.1007/s11999-008-0260-1.pdf\",\"status\":\"success\",\"http_status\":200,\"elapsed_ms\":3223,\"bytes\":449992,\"reason\":\"verified via publisher_direct\"}],\"elapsed_ms\":3227,\"telemetry\":{\"latency_ms\":3227,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:publisher_direct\",\"publisher\":\"springer\",\"browser_opens\":0,\"manual_interventions\":0,\"unexpected_events\":[\"verify_rejected: XML body is empty or not substantive\"],\"coalesced\":false},\"format_info\":{\"original_format\":\"pdf\",\"pdf_origin\":\"native_publisher_pdf\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "Treatment of Tendinopathy: What Works, What Does Not, and What is on the Horizon"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.2106/jbjs.j.00739",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 5743.4,
+      "timed_out": false,
+      "rc": 0,
+      "status": "VERIFY_REJECTED",
+      "route_used": null,
+      "output_tail": "s://doi.org/10.2106/jbjs.j.00739\",\"steps\":[\"Open https://doi.org/10.2106/jbjs.j.00739 in a browser and use the publisher PDF link or your institutional access.\"],\"requires_institution_login\":false,\"publisher\":\"jbjs_ovid\"},\"source_failures\":[{\"provider\":\"ncbi_pmc\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"XML body is empty or not substantive\",\"next_action\":\"request_author\"},{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"expected identifier required\",\"next_action\":\"request_author\"},{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"expected identifier required\",\"next_action\":\"request_author\"}],\"agent_hint\":\"Check DOI/title metadata or try institutional access / OA search.\"}\n",
+      "category": "oa_repository",
+      "title": "National Trends in Rotator Cuff Repair"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.2106/jbjs.j.00739",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 34109.7,
+      "timed_out": false,
+      "rc": 0,
+      "status": "no_pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.2106/jbjs.j.00739\n[INFO]    Racing 9 sources across 1 tiers (hedged cascade)...\n[INFO]    Racing timed out after 20s, waiting up to 15s for late results...\n[INFO]    All sources failed\n  FAILED: no PDF found\n  Hint: 运行 scansci-pdf login 配置机构代理，或检查网络连接\n",
+      "category": "oa_repository",
+      "title": "National Trends in Rotator Cuff Repair"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1016/j.injury.2011.03.035",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45508.2,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1016/j.injury.2011.03.035\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    [ElsevierAPI] no API key configured, skipping. Run scansci_pdf_elsevier_setup to configure (free).\n[INFO]    FAIL ElsevierBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    Racing timed out after 20s, waiting up to 180s for late results...\n",
+      "category": "oa_repository",
+      "title": "Angiogenesis in bone regeneration"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1016/j.injury.2011.03.035",
+      "success": true,
+      "pdf": [
+        "10.1016_j.injury.2011.03.035.rendered.pdf",
+        124930
+      ],
+      "wall_ms": 2763.6,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "fied via ncbi_pmc\"}],\"elapsed_ms\":2716,\"telemetry\":{\"latency_ms\":2716,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:ncbi_pmc\",\"publisher\":\"elsevier\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"jats_xml\",\"pdf_origin\":\"synthesized_from_jats_xml\",\"synthesized_pdf_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\015-paperforge-7pjszctx\\\\out-paperforge\\\\10.1016_j.injury.2011.03.035.rendered.pdf\",\"canonical_json_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\015-paperforge-7pjszctx\\\\out-paperforge\\\\10.1016_j.injury.2011.03.035.canonical.json\",\"fulltext_md_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\015-paperforge-7pjszctx\\\\out-paperforge\\\\10.1016_j.injury.2011.03.035.md\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "Angiogenesis in bone regeneration"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1016/j.clinbiomech.2010.08.001",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 3784.7,
+      "timed_out": false,
+      "rc": 0,
+      "status": "BLOCKED_BY_HOST",
+      "route_used": null,
+      "output_tail": "tutional login or challenge once.\",\"After download starts, let PaperForge persist the session cookie so the HTTP fast path can reuse it.\"],\"requires_institution_login\":true,\"publisher\":\"elsevier\",\"one_click_command\":\"paperforge-fetch unlock --action-id man-275c2d66df8645e2b1001ddc1b0a2674\"},\"source_failures\":[{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"blocked\",\"http_status\":403,\"reason\":\"challenge page instead of PDF from www.clinbiomech.com\",\"next_action\":\"retry_later\"},{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"httperror\",\"http_status\":200,\"reason\":\"Elsevier / ScienceDirect returned JS redirect/OAuth page; one-shot browser unlock required\",\"next_action\":\"retry_later\"}],\"agent_hint\":\"Host is in challenge cooldown; use one-shot manual unlock or OA/PMC fallback.\"}\n",
+      "category": "cached_oa",
+      "title": "Mechanisms of rotator cuff tendinopathy: Intrinsic, extrinsic, or both?"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1016/j.clinbiomech.2010.08.001",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45523.7,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1016/j.clinbiomech.2010.08.001\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    [ElsevierAPI] no API key configured, skipping. Run scansci_pdf_elsevier_setup to configure (free).\n[INFO]    FAIL ElsevierBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    Racing timed out after 20s, waiting up to 180s for late results...\n[INFO]    All sources failed\n",
+      "category": "cached_oa",
+      "title": "Mechanisms of rotator cuff tendinopathy: Intrinsic, extrinsic, or both?"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1016/j.bioactmat.2018.05.006",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45442.7,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1016/j.bioactmat.2018.05.006\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    [ElsevierAPI] no API key configured, skipping. Run scansci_pdf_elsevier_setup to configure (free).\n[INFO]    FAIL ElsevierBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    Racing timed out after 20s, waiting up to 180s for late results...\n",
+      "category": "cached_oa",
+      "title": "Bioactive hydrogels for bone regeneration"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1016/j.bioactmat.2018.05.006",
+      "success": true,
+      "pdf": [
+        "10.1016_j.bioactmat.2018.05.006.rendered.pdf",
+        193192
+      ],
+      "wall_ms": 2838.0,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "i_pmc\",\"publisher\":\"elsevier\",\"browser_opens\":0,\"manual_interventions\":0,\"unexpected_events\":[\"js_redirect_detected: https://linkinghub.elsevier.com/retrieve/pii/S2452199X18300264\"],\"coalesced\":false},\"format_info\":{\"original_format\":\"jats_xml\",\"pdf_origin\":\"synthesized_from_jats_xml\",\"synthesized_pdf_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\017-paperforge-7e3pdgza\\\\out-paperforge\\\\10.1016_j.bioactmat.2018.05.006.rendered.pdf\",\"canonical_json_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\017-paperforge-7e3pdgza\\\\out-paperforge\\\\10.1016_j.bioactmat.2018.05.006.canonical.json\",\"fulltext_md_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\017-paperforge-7e3pdgza\\\\out-paperforge\\\\10.1016_j.bioactmat.2018.05.006.md\",\"paperforge_ready\":true}}\n",
+      "category": "cached_oa",
+      "title": "Bioactive hydrogels for bone regeneration"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1002/adhm.201400760",
+      "success": true,
+      "pdf": [
+        "10.1002_adhm.201400760.rendered.pdf",
+        257397
+      ],
+      "wall_ms": 2586.0,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "ry\":{\"latency_ms\":2533,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:ncbi_pmc\",\"publisher\":\"wiley\",\"browser_opens\":0,\"manual_interventions\":0,\"unexpected_events\":[\"http_403_challenge: onlinelibrary.wiley.com\"],\"coalesced\":false},\"format_info\":{\"original_format\":\"jats_xml\",\"pdf_origin\":\"synthesized_from_jats_xml\",\"synthesized_pdf_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\018-paperforge-m4ghc0us\\\\out-paperforge\\\\10.1002_adhm.201400760.rendered.pdf\",\"canonical_json_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\018-paperforge-m4ghc0us\\\\out-paperforge\\\\10.1002_adhm.201400760.canonical.json\",\"fulltext_md_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\018-paperforge-m4ghc0us\\\\out-paperforge\\\\10.1002_adhm.201400760.md\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "Biomaterials for Bone Regenerative Engineering"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1002/adhm.201400760",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45568.4,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1002/adhm.201400760\n[INFO]    Racing 11 sources across 1 tiers (hedged cascade)...\n[INFO]    FAIL WileyBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    Racing timed out after 20s, waiting up to 180s for late results...\n[INFO]    All sources failed\n",
+      "category": "oa_repository",
+      "title": "Biomaterials for Bone Regenerative Engineering"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1302/0301-620x.91b12.22370",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45392.6,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1302/0301-620x.91b12.22370\n[INFO]    Racing 9 sources across 1 tiers (hedged cascade)...\n[INFO]    Racing timed out after 20s, waiting up to 15s for late results...\n[INFO]    All sources failed\n[INFO]    Racing finished with 1 source(s) still running (waived)\n",
+      "category": "cached_oa",
+      "title": "Comparative anatomy of the rotator cuff"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1302/0301-620x.91b12.22370",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 6874.3,
+      "timed_out": false,
+      "rc": 0,
+      "status": "VERIFY_REJECTED",
+      "route_used": null,
+      "output_tail": "1b12.22370, sign in through your institution/library proxy, then click the PDF download link.\",\"Or use the one-click unlock command below; the dedicated browser session will be reused for future articles.\"],\"requires_institution_login\":true,\"publisher\":\"bone_and_joint\",\"one_click_command\":\"paperforge-fetch unlock --action-id man-de167209c6df4d4d899e0188b9b1efb3\"},\"source_failures\":[{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"HTML is a login or paywall teaser page\",\"next_action\":\"request_author\"},{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"HTML is a login or paywall teaser page\",\"next_action\":\"request_author\"}],\"agent_hint\":\"Check DOI/title metadata or try institutional access / OA search.\"}\n",
+      "category": "cached_oa",
+      "title": "Comparative anatomy of the rotator cuff"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1016/j.jot.2017.04.002",
+      "success": true,
+      "pdf": [
+        "10.1016_j.jot.2017.04.002.rendered.pdf",
+        106991
+      ],
+      "wall_ms": 2715.0,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "on\":\"verified via ncbi_pmc\"}],\"elapsed_ms\":2664,\"telemetry\":{\"latency_ms\":2664,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:ncbi_pmc\",\"publisher\":\"elsevier\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"jats_xml\",\"pdf_origin\":\"synthesized_from_jats_xml\",\"synthesized_pdf_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\020-paperforge-zan5yb6p\\\\out-paperforge\\\\10.1016_j.jot.2017.04.002.rendered.pdf\",\"canonical_json_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\020-paperforge-zan5yb6p\\\\out-paperforge\\\\10.1016_j.jot.2017.04.002.canonical.json\",\"fulltext_md_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\020-paperforge-zan5yb6p\\\\out-paperforge\\\\10.1016_j.jot.2017.04.002.md\",\"paperforge_ready\":true}}\n",
+      "category": "cached_oa",
+      "title": "Inflammation, ageing, and bone regeneration"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1016/j.jot.2017.04.002",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45478.3,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1016/j.jot.2017.04.002\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    [ElsevierAPI] no API key configured, skipping. Run scansci_pdf_elsevier_setup to configure (free).\n[INFO]    FAIL ElsevierBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    Racing timed out after 20s, waiting up to 180s for late results...\n",
+      "category": "cached_oa",
+      "title": "Inflammation, ageing, and bone regeneration"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1177/1941738112440957",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45487.1,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1177/1941738112440957\n[INFO]    Racing 11 sources across 1 tiers (hedged cascade)...\n[INFO]    FAIL SAGEBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    Racing timed out after 20s, waiting up to 180s for late results...\n",
+      "category": "cached_oa",
+      "title": "Tendinopathy in Sport"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1177/1941738112440957",
+      "success": true,
+      "pdf": [
+        "10.1177_1941738112440957.rendered.pdf",
+        121745
+      ],
+      "wall_ms": 2683.5,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "4,\"reason\":\"verified via ncbi_pmc\"}],\"elapsed_ms\":2641,\"telemetry\":{\"latency_ms\":2641,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:ncbi_pmc\",\"publisher\":\"sage\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"jats_xml\",\"pdf_origin\":\"synthesized_from_jats_xml\",\"synthesized_pdf_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\021-paperforge-yuwdppag\\\\out-paperforge\\\\10.1177_1941738112440957.rendered.pdf\",\"canonical_json_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\021-paperforge-yuwdppag\\\\out-paperforge\\\\10.1177_1941738112440957.canonical.json\",\"fulltext_md_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\021-paperforge-yuwdppag\\\\out-paperforge\\\\10.1177_1941738112440957.md\",\"paperforge_ready\":true}}\n",
+      "category": "cached_oa",
+      "title": "Tendinopathy in Sport"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1016/j.progpolymsci.2007.05.013",
+      "success": true,
+      "pdf": [
+        "10.1016_j.progpolymsci.2007.05.013.pdf",
+        2173703
+      ],
+      "wall_ms": 5813.4,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id=PMC2699289&retmode=xml&tool=paperforge-fetch&email=REDACTED\",\"status\":\"rejected\",\"http_status\":200,\"elapsed_ms\":1532,\"bytes\":0,\"reason\":\"XML body is empty or not substantive\"},{\"provider\":\"unpaywall\",\"url\":\"https://pmc.ncbi.nlm.nih.gov/articles/PMC2699289/pdf/nihms29369.pdf\",\"status\":\"success\",\"http_status\":200,\"elapsed_ms\":4664,\"bytes\":2173703,\"reason\":\"verified via unpaywall\"}],\"elapsed_ms\":5761,\"telemetry\":{\"latency_ms\":5761,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:unpaywall\",\"publisher\":\"elsevier\",\"browser_opens\":0,\"manual_interventions\":0,\"unexpected_events\":[\"verify_rejected: XML body is empty or not substantive\"],\"coalesced\":false},\"format_info\":{\"original_format\":\"pdf\",\"pdf_origin\":\"native_publisher_pdf\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "Silk as a biomaterial"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1016/j.progpolymsci.2007.05.013",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45451.0,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1016/j.progpolymsci.2007.05.013\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    [ElsevierAPI] no API key configured, skipping. Run scansci_pdf_elsevier_setup to configure (free).\n[INFO]    FAIL ElsevierBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    Racing timed out after 20s, waiting up to 180s for late results...\n",
+      "category": "oa_repository",
+      "title": "Silk as a biomaterial"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1016/j.jsamd.2020.01.007",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45458.5,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1016/j.jsamd.2020.01.007\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    [ElsevierAPI] no API key configured, skipping. Run scansci_pdf_elsevier_setup to configure (free).\n[INFO]    FAIL ElsevierBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    Racing timed out after 20s, waiting up to 180s for late results...\n[INFO]    All sources failed\n",
+      "category": "cached_oa",
+      "title": "Porous scaffolds for bone regeneration"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1016/j.jsamd.2020.01.007",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 7087.0,
+      "timed_out": false,
+      "rc": 0,
+      "status": "BLOCKED_BY_HOST",
+      "route_used": null,
+      "output_tail": "itution_login\":true,\"publisher\":\"elsevier\",\"one_click_command\":\"paperforge-fetch unlock --action-id man-5915d74b8f754c0d8d37c484c1fcd8b3\"},\"source_failures\":[{\"provider\":\"unpaywall\",\"stage\":\"download\",\"error_type\":\"httperror\",\"http_status\":200,\"reason\":\"Elsevier / ScienceDirect returned JS redirect/OAuth page; one-shot browser unlock required\",\"next_action\":\"login\"},{\"provider\":\"unpaywall\",\"stage\":\"download\",\"error_type\":\"blocked\",\"http_status\":403,\"reason\":\"challenge page instead of PDF from www.sciencedirect.com\",\"next_action\":\"login\"},{\"provider\":\"unpaywall\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"HTML does not contain a full article body\",\"next_action\":\"login\"}],\"agent_hint\":\"Host is in challenge cooldown; use one-shot manual unlock or OA/PMC fallback.\"}\n",
+      "category": "cached_oa",
+      "title": "Porous scaffolds for bone regeneration"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1136/bjsm.2006.032342",
+      "success": true,
+      "pdf": [
+        "10.1136_bjsm.2006.032342.pdf",
+        1298699
+      ],
+      "wall_ms": 4767.6,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id=PMC2658951&retmode=xml&tool=paperforge-fetch&email=REDACTED\",\"status\":\"rejected\",\"http_status\":200,\"elapsed_ms\":1519,\"bytes\":0,\"reason\":\"XML body is empty or not substantive\"},{\"provider\":\"unpaywall\",\"url\":\"https://pmc.ncbi.nlm.nih.gov/articles/PMC2658951/pdf/232.pdf\",\"status\":\"success\",\"http_status\":200,\"elapsed_ms\":3399,\"bytes\":1298699,\"reason\":\"verified via unpaywall\"}],\"elapsed_ms\":4727,\"telemetry\":{\"latency_ms\":4727,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:unpaywall\",\"publisher\":\"bmj\",\"browser_opens\":0,\"manual_interventions\":0,\"unexpected_events\":[\"verify_rejected: XML body is empty or not substantive\"],\"coalesced\":false},\"format_info\":{\"original_format\":\"pdf\",\"pdf_origin\":\"native_publisher_pdf\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "Animal models for the study of tendinopathy"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1136/bjsm.2006.032342",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45471.5,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1136/bjsm.2006.032342\n[INFO]    Racing 9 sources across 1 tiers (hedged cascade)...\n[INFO]    Racing timed out after 20s, waiting up to 15s for late results...\n[INFO]    All sources failed\n[INFO]    Racing finished with 1 source(s) still running (waived)\n  FAILED: no PDF found\n  Hint: 运行 scansci-pdf login 配置机构代理，或检查网络连接\n",
+      "category": "oa_repository",
+      "title": "Animal models for the study of tendinopathy"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1186/1741-7015-9-66",
+      "success": true,
+      "pdf": [
+        "10.1186_1741-7015-9-66_Crossref.pdf",
+        1449863
+      ],
+      "wall_ms": 15455.3,
+      "timed_out": false,
+      "rc": 0,
+      "status": "pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.1186/1741-7015-9-66\n[INFO]    Racing 11 sources across 1 tiers (hedged cascade)...\n[INFO]    OK BMCDirect\n[INFO]    Racing finished with 2 source(s) still running (waived)\n[INFO] Renamed: 10.1186_1741-7015-9-66.pdf -> Dimitriou2011_Bone.pdf\n[INFO]    Renamed: 10.1186_1741-7015-9-66.pdf -> Dimitriou2011_Bone.pdf\n  OK: D:\\L\\AI\\Paperforge-fetch\\benchmarks\\.compare-work\\025-scansci-exf0t5j6\\out-scansci\\Dimitriou2011_Bone.pdf\n  Source: BMCDirect\n",
+      "category": "cached_oa",
+      "title": "Bone regeneration: current concepts and future directions"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1186/1741-7015-9-66",
+      "success": true,
+      "pdf": [
+        "10.1186_1741-7015-9-66.rendered.pdf",
+        133756
+      ],
+      "wall_ms": 2539.9,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "853,\"reason\":\"verified via ncbi_pmc\"}],\"elapsed_ms\":2493,\"telemetry\":{\"latency_ms\":2493,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:ncbi_pmc\",\"publisher\":\"springer\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"jats_xml\",\"pdf_origin\":\"synthesized_from_jats_xml\",\"synthesized_pdf_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\025-paperforge-qn0n7c0i\\\\out-paperforge\\\\10.1186_1741-7015-9-66.rendered.pdf\",\"canonical_json_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\025-paperforge-qn0n7c0i\\\\out-paperforge\\\\10.1186_1741-7015-9-66.canonical.json\",\"fulltext_md_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\025-paperforge-qn0n7c0i\\\\out-paperforge\\\\10.1186_1741-7015-9-66.md\",\"paperforge_ready\":true}}\n",
+      "category": "cached_oa",
+      "title": "Bone regeneration: current concepts and future directions"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1136/ard.53.6.367",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 6039.1,
+      "timed_out": false,
+      "rc": 0,
+      "status": "BLOCKED_BY_HOST",
+      "route_used": null,
+      "output_tail": "tion-id man-7f449d7d10ac43cdb98f2cf70c7c3595\"},\"source_failures\":[{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"blocked\",\"http_status\":403,\"reason\":\"challenge page instead of PDF from europepmc.org\",\"next_action\":\"retry_later\"},{\"provider\":\"ncbi_pmc\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"XML body is empty or not substantive\",\"next_action\":\"retry_later\"},{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"expected identifier required\",\"next_action\":\"retry_later\"},{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"expected identifier required\",\"next_action\":\"retry_later\"}],\"agent_hint\":\"Host is in challenge cooldown; use one-shot manual unlock or OA/PMC fallback.\"}\n",
+      "category": "cached_oa",
+      "title": "Glycosaminoglycans of human rotator cuff tendons: changes with age and in chronic rotator cuff tendinitis."
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1136/ard.53.6.367",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 44455.8,
+      "timed_out": false,
+      "rc": 0,
+      "status": "no_pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.1136/ard.53.6.367\n[INFO]    Racing 9 sources across 1 tiers (hedged cascade)...\n[INFO]    Racing timed out after 20s, waiting up to 15s for late results...\n[INFO]    All sources failed\n[INFO]    Racing finished with 1 source(s) still running (waived)\n  FAILED: no PDF found\n  Hint: 运行 scansci-pdf login 配置机构代理，或检查网络连接\n",
+      "category": "cached_oa",
+      "title": "Glycosaminoglycans of human rotator cuff tendons: changes with age and in chronic rotator cuff tendinitis."
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1136/bjsm.36.4.239",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 44771.8,
+      "timed_out": false,
+      "rc": 0,
+      "status": "no_pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.1136/bjsm.36.4.239\n[INFO]    Racing 9 sources across 1 tiers (hedged cascade)...\n[INFO]    Racing timed out after 20s, waiting up to 15s for late results...\n[INFO]    All sources failed\n[INFO]    Racing finished with 1 source(s) still running (waived)\n  FAILED: no PDF found\n  Hint: 运行 scansci-pdf login 配置机构代理，或检查网络连接\n",
+      "category": "oa_repository",
+      "title": "Achilles tendinopathy: some aspects of basic science and clinical management"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1136/bjsm.36.4.239",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 5130.5,
+      "timed_out": false,
+      "rc": 0,
+      "status": "VERIFY_REJECTED",
+      "route_used": null,
+      "output_tail": "tps://doi.org/10.1136/bjsm.36.4.239\",\"steps\":[\"Open https://doi.org/10.1136/bjsm.36.4.239 in a browser and use the publisher PDF link or your institutional access.\"],\"requires_institution_login\":false,\"publisher\":\"bmj\"},\"source_failures\":[{\"provider\":\"ncbi_pmc\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"XML body is empty or not substantive\",\"next_action\":\"request_author\"},{\"provider\":\"unpaywall\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"expected identifier required\",\"next_action\":\"request_author\"},{\"provider\":\"unpaywall\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"expected identifier required\",\"next_action\":\"request_author\"}],\"agent_hint\":\"Check DOI/title metadata or try institutional access / OA search.\"}\n",
+      "category": "oa_repository",
+      "title": "Achilles tendinopathy: some aspects of basic science and clinical management"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1016/j.ijbiomac.2019.10.169",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 4955.0,
+      "timed_out": false,
+      "rc": 0,
+      "status": "BLOCKED_BY_HOST",
+      "route_used": null,
+      "output_tail": " the institutional login or challenge once.\",\"After download starts, let PaperForge persist the session cookie so the HTTP fast path can reuse it.\"],\"requires_institution_login\":true,\"publisher\":\"elsevier\",\"one_click_command\":\"paperforge-fetch unlock --action-id man-164d28ae48b84df49c9dc2dbef2823b0\"},\"source_failures\":[{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"httperror\",\"http_status\":200,\"reason\":\"Elsevier / ScienceDirect returned JS redirect/OAuth page; one-shot browser unlock required\",\"next_action\":\"login\"},{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"blocked\",\"http_status\":403,\"reason\":\"challenge page instead of PDF from www.sciencedirect.com\",\"next_action\":\"login\"}],\"agent_hint\":\"Host is in challenge cooldown; use one-shot manual unlock or OA/PMC fallback.\"}\n",
+      "category": "cached_oa",
+      "title": "The application of hyaluronic acid in bone regeneration"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1016/j.ijbiomac.2019.10.169",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45511.4,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1016/j.ijbiomac.2019.10.169\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    [ElsevierAPI] no API key configured, skipping. Run scansci_pdf_elsevier_setup to configure (free).\n[INFO]    FAIL ElsevierBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    Racing timed out after 20s, waiting up to 180s for late results...\n[INFO]    All sources failed\n",
+      "category": "cached_oa",
+      "title": "The application of hyaluronic acid in bone regeneration"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1007/s10856-020-06364-y",
+      "success": true,
+      "pdf": [
+        "10.1007_s10856-020-06364-y_Crossref.pdf",
+        1001996
+      ],
+      "wall_ms": 13912.5,
+      "timed_out": false,
+      "rc": 0,
+      "status": "pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.1007/s10856-020-06364-y\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    OK SpringerBrowser\n[INFO]    Racing finished with 2 source(s) still running (waived)\n[INFO] Renamed: 10.1007_s10856-020-06364-y.pdf -> Pereira2020_Scaffolds.pdf\n[INFO]    Renamed: 10.1007_s10856-020-06364-y.pdf -> Pereira2020_Scaffolds.pdf\n  OK: D:\\L\\AI\\Paperforge-fetch\\benchmarks\\.compare-work\\029-scansci-vlbe4tfe\\out-scansci\\Pereira2020_Scaffolds.pdf\n  Source: Springer(Direct)\n",
+      "category": "oa_repository",
+      "title": "Scaffolds and coatings for bone regeneration"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1007/s10856-020-06364-y",
+      "success": true,
+      "pdf": [
+        "10.1007_s10856-020-06364-y.pdf",
+        1001996
+      ],
+      "wall_ms": 3638.1,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "8557a2a9505bc98ecb76fc63aef586eec684\",\"bytes\":1001996,\"format\":\"pdf\",\"version\":\"published\",\"source\":\"publisher_direct\",\"verification\":{\"ok\":true,\"reason\":\"identity and fulltext body verified\",\"pages\":16,\"title_match\":null,\"has_text\":true}},\"source\":\"publisher_direct\",\"attempts\":[{\"provider\":\"publisher_direct\",\"url\":\"https://link.springer.com/content/pdf/10.1007/s10856-020-06364-y.pdf\",\"status\":\"success\",\"http_status\":200,\"elapsed_ms\":3589,\"bytes\":1001996,\"reason\":\"verified via publisher_direct\"}],\"elapsed_ms\":3590,\"telemetry\":{\"latency_ms\":3590,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:publisher_direct\",\"publisher\":\"springer\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"pdf\",\"pdf_origin\":\"native_publisher_pdf\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "Scaffolds and coatings for bone regeneration"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1177/0141076809701004",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 9099.6,
+      "timed_out": false,
+      "rc": 0,
+      "status": null,
+      "route_used": null,
+      "output_tail": "nload\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"XML body is empty or not substantive\",\"next_action\":\"retry_later\"},{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"expected identifier required\",\"next_action\":\"retry_later\"},{\"provider\":\"publisher_direct\",\"stage\":\"download\",\"error_type\":\"networkerror\",\"reason\":\"request failed: error sending request: client error (Connect): unexpected EOF during handshake\",\"next_action\":\"retry_later\"},{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"networkerror\",\"reason\":\"request failed: error sending request: client error (Connect): unexpected EOF during handshake\",\"next_action\":\"retry_later\"}],\"agent_hint\":\"Transient network/rate-limit issue; retry later or try alternate campus/WebVPN route.\"}\n",
+      "category": "cached_oa",
+      "title": "Achilles Tendinopathy: Aetiology and Management"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1177/0141076809701004",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45539.6,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1177/0141076809701004\n[INFO]    Racing 11 sources across 1 tiers (hedged cascade)...\n[INFO]    FAIL SAGEBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    Racing timed out after 20s, waiting up to 180s for late results...\n",
+      "category": "cached_oa",
+      "title": "Achilles Tendinopathy: Aetiology and Management"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1038/s12276-022-00899-6",
+      "success": true,
+      "pdf": [
+        "10.1038_s12276-022-00899-6_Crossref.pdf",
+        577768
+      ],
+      "wall_ms": 21710.4,
+      "timed_out": false,
+      "rc": 0,
+      "status": "pdf",
+      "output_tail": "0.1038/s12276-022-00899-6\n[INFO]    Racing 13 sources across 1 tiers (hedged cascade)...\n[INFO]    [PublisherDirect] Starting for 10.1038/s12276-022-00899-6\n[INFO]    FAIL NatureBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    OK NatureDirect\n[INFO]    Racing finished with 2 source(s) still running (waived)\n[INFO] Renamed: 10.1038_s12276-022-00899-6.pdf -> Qin2022_Neurovascular.pdf\n[INFO]    Renamed: 10.1038_s12276-022-00899-6.pdf -> Qin2022_Neurovascular.pdf\n[INFO]    [PublisherDirect] Resolved URL: https://www.nature.com/articles/s12276-022-00899-6\n[INFO]    [Publisher] Nature: https://www.nature.com/articles/s12276-022-00899-6.pdf...\n  OK: D:\\L\\AI\\Paperforge-fetch\\benchmarks\\.compare-work\\031-scansci-ezfqkfo_\\out-scansci\\Qin2022_Neurovascular.pdf\n  Source: NatureDirect\n",
+      "category": "cached_oa",
+      "title": "Neurovascular coupling in bone regeneration"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1038/s12276-022-00899-6",
+      "success": true,
+      "pdf": [
+        "10.1038_s12276-022-00899-6.rendered.pdf",
+        122081
+      ],
+      "wall_ms": 2835.6,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": ":\"verified via ncbi_pmc\"}],\"elapsed_ms\":2792,\"telemetry\":{\"latency_ms\":2792,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:ncbi_pmc\",\"publisher\":\"springer\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"jats_xml\",\"pdf_origin\":\"synthesized_from_jats_xml\",\"synthesized_pdf_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\031-paperforge-ceh6s0_8\\\\out-paperforge\\\\10.1038_s12276-022-00899-6.rendered.pdf\",\"canonical_json_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\031-paperforge-ceh6s0_8\\\\out-paperforge\\\\10.1038_s12276-022-00899-6.canonical.json\",\"fulltext_md_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\031-paperforge-ceh6s0_8\\\\out-paperforge\\\\10.1038_s12276-022-00899-6.md\",\"paperforge_ready\":true}}\n",
+      "category": "cached_oa",
+      "title": "Neurovascular coupling in bone regeneration"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.2106/jbjs.rvw.18.00149",
+      "success": true,
+      "pdf": [
+        "10.2106_jbjs.rvw.18.00149.rendered.pdf",
+        127827
+      ],
+      "wall_ms": 2700.1,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "n\":\"verified via ncbi_pmc\"}],\"elapsed_ms\":2655,\"telemetry\":{\"latency_ms\":2655,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:ncbi_pmc\",\"publisher\":\"jbjs_ovid\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"jats_xml\",\"pdf_origin\":\"synthesized_from_jats_xml\",\"synthesized_pdf_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\032-paperforge-mhg5da5e\\\\out-paperforge\\\\10.2106_jbjs.rvw.18.00149.rendered.pdf\",\"canonical_json_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\032-paperforge-mhg5da5e\\\\out-paperforge\\\\10.2106_jbjs.rvw.18.00149.canonical.json\",\"fulltext_md_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\032-paperforge-mhg5da5e\\\\out-paperforge\\\\10.2106_jbjs.rvw.18.00149.md\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "Asymptomatic Rotator Cuff Tears"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.2106/jbjs.rvw.18.00149",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 44344.2,
+      "timed_out": false,
+      "rc": 0,
+      "status": "no_pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.2106/jbjs.rvw.18.00149\n[INFO]    Racing 9 sources across 1 tiers (hedged cascade)...\n[INFO]    Racing timed out after 20s, waiting up to 15s for late results...\n[INFO]    All sources failed\n[INFO]    Racing finished with 1 source(s) still running (waived)\n  FAILED: no PDF found\n  Hint: 运行 scansci-pdf login 配置机构代理，或检查网络连接\n",
+      "category": "oa_repository",
+      "title": "Asymptomatic Rotator Cuff Tears"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1016/j.pbiomolbio.2006.07.021",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45460.9,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1016/j.pbiomolbio.2006.07.021\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    [ElsevierAPI] no API key configured, skipping. Run scansci_pdf_elsevier_setup to configure (free).\n[INFO]    FAIL ElsevierBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    Racing timed out after 20s, waiting up to 180s for late results...\n",
+      "category": "cached_oa",
+      "title": "The enhancement of bone regeneration by ultrasound"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1016/j.pbiomolbio.2006.07.021",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 5310.5,
+      "timed_out": false,
+      "rc": 0,
+      "status": "BLOCKED_BY_HOST",
+      "route_used": null,
+      "output_tail": " the institutional login or challenge once.\",\"After download starts, let PaperForge persist the session cookie so the HTTP fast path can reuse it.\"],\"requires_institution_login\":true,\"publisher\":\"elsevier\",\"one_click_command\":\"paperforge-fetch unlock --action-id man-3f1e113fef984e418c3556449f727353\"},\"source_failures\":[{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"httperror\",\"http_status\":200,\"reason\":\"Elsevier / ScienceDirect returned JS redirect/OAuth page; one-shot browser unlock required\",\"next_action\":\"login\"},{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"blocked\",\"http_status\":403,\"reason\":\"challenge page instead of PDF from www.sciencedirect.com\",\"next_action\":\"login\"}],\"agent_hint\":\"Host is in challenge cooldown; use one-shot manual unlock or OA/PMC fallback.\"}\n",
+      "category": "cached_oa",
+      "title": "The enhancement of bone regeneration by ultrasound"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1007/s11999-008-0265-9",
+      "success": true,
+      "pdf": [
+        "10.1007_s11999-008-0265-9.pdf",
+        362431
+      ],
+      "wall_ms": 4132.3,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "gov/entrez/eutils/efetch.fcgi?db=pmc&id=PMC2505259&retmode=xml&tool=paperforge-fetch&email=REDACTED\",\"status\":\"rejected\",\"http_status\":200,\"elapsed_ms\":1834,\"bytes\":0,\"reason\":\"XML body is empty or not substantive\"},{\"provider\":\"openalex\",\"url\":\"https://pmc.ncbi.nlm.nih.gov/articles/PMC2505259/pdf/11999_2008_Article_265.pdf\",\"status\":\"success\",\"http_status\":200,\"elapsed_ms\":3338,\"bytes\":362431,\"reason\":\"verified via openalex\"}],\"elapsed_ms\":4084,\"telemetry\":{\"latency_ms\":4084,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:openalex\",\"publisher\":\"springer\",\"browser_opens\":0,\"manual_interventions\":0,\"unexpected_events\":[\"verify_rejected: XML body is empty or not substantive\"],\"coalesced\":false},\"format_info\":{\"original_format\":\"pdf\",\"pdf_origin\":\"native_publisher_pdf\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "Heat Shock Protein and Apoptosis in Supraspinatus Tendinopathy"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1007/s11999-008-0265-9",
+      "success": true,
+      "pdf": [
+        "Millar2008_Heat.pdf",
+        362431
+      ],
+      "wall_ms": 9438.6,
+      "timed_out": false,
+      "rc": 0,
+      "status": "pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.1007/s11999-008-0265-9\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    OK SpringerBrowser\n[INFO]    Racing finished with 1 source(s) still running (waived)\n[INFO] Renamed: 10.1007_s11999-008-0265-9.pdf -> Millar2008_Heat.pdf\n[INFO]    Renamed: 10.1007_s11999-008-0265-9.pdf -> Millar2008_Heat.pdf\n  OK: D:\\L\\AI\\Paperforge-fetch\\benchmarks\\.compare-work\\034-scansci-ms0q6yzo\\out-scansci\\Millar2008_Heat.pdf\n  Source: Springer(Direct)\n",
+      "category": "oa_repository",
+      "title": "Heat Shock Protein and Apoptosis in Supraspinatus Tendinopathy"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.32098/mltj.01.2013.08",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 5161.2,
+      "timed_out": false,
+      "rc": 0,
+      "status": "no_pdf",
+      "output_tail": "[INFO]    DOI validation failed: DOI not found (404)\n  FAILED: Invalid DOI: DOI not found (404)\n  Hint: 运行 scansci-pdf login 配置机构代理，或检查网络连接\n",
+      "category": "cached_oa",
+      "title": "Metalloproteases and tendinopathy"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.32098/mltj.01.2013.08",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 3913.2,
+      "timed_out": false,
+      "rc": 0,
+      "status": "VERIFY_REJECTED",
+      "route_used": null,
+      "output_tail": "titutional access.\"],\"requires_institution_login\":false},\"source_failures\":[{\"provider\":\"ncbi_pmc\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"XML body is empty or not substantive\",\"next_action\":\"retry_later\"},{\"provider\":\"unpaywall\",\"stage\":\"download\",\"error_type\":\"httperror\",\"http_status\":404,\"reason\":\"HTTP 404 from smcmediapublishing.com\",\"next_action\":\"retry_later\"},{\"provider\":\"unpaywall\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"expected identifier required\",\"next_action\":\"retry_later\"},{\"provider\":\"unpaywall\",\"stage\":\"download\",\"error_type\":\"httperror\",\"http_status\":404,\"reason\":\"HTTP 404 from smcmediapublishing.com\",\"next_action\":\"retry_later\"}],\"agent_hint\":\"Check DOI/title metadata or try institutional access / OA search.\"}\n",
+      "category": "cached_oa",
+      "title": "Metalloproteases and tendinopathy"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.2106/jbjs.l.01495",
+      "success": true,
+      "pdf": [
+        "10.2106_jbjs.l.01495.pdf",
+        772170
+      ],
+      "wall_ms": 4423.0,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "ils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id=PMC3821158&retmode=xml&tool=paperforge-fetch&email=REDACTED\",\"status\":\"rejected\",\"http_status\":200,\"elapsed_ms\":1743,\"bytes\":0,\"reason\":\"XML body is empty or not substantive\"},{\"provider\":\"openalex\",\"url\":\"https://pmc.ncbi.nlm.nih.gov/articles/PMC3821158/pdf/1993.pdf\",\"status\":\"success\",\"http_status\":200,\"elapsed_ms\":3550,\"bytes\":772170,\"reason\":\"verified via openalex\"}],\"elapsed_ms\":4361,\"telemetry\":{\"latency_ms\":4361,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:openalex\",\"publisher\":\"jbjs_ovid\",\"browser_opens\":0,\"manual_interventions\":0,\"unexpected_events\":[\"verify_rejected: XML body is empty or not substantive\"],\"coalesced\":false},\"format_info\":{\"original_format\":\"pdf\",\"pdf_origin\":\"native_publisher_pdf\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "The Societal and Economic Value of Rotator Cuff Repair"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.2106/jbjs.l.01495",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45450.8,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.2106/jbjs.l.01495\n[INFO]    Racing 9 sources across 1 tiers (hedged cascade)...\n[INFO]    Racing timed out after 20s, waiting up to 15s for late results...\n[INFO]    All sources failed\n[INFO]    Racing finished with 1 source(s) still running (waived)\n  FAILED: no PDF found\n  Hint: 运行 scansci-pdf login 配置机构代理，或检查网络连接\n",
+      "category": "oa_repository",
+      "title": "The Societal and Economic Value of Rotator Cuff Repair"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1016/j.fas.2019.03.009",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45383.6,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1016/j.fas.2019.03.009\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    [ElsevierAPI] no API key configured, skipping. Run scansci_pdf_elsevier_setup to configure (free).\n[INFO]    FAIL ElsevierBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    Racing timed out after 20s, waiting up to 180s for late results...\n[INFO]    All sources failed\n",
+      "category": "oa_repository",
+      "title": "Achilles tendinopathy"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1016/j.fas.2019.03.009",
+      "success": true,
+      "pdf": [
+        "10.1016_j.fas.2019.03.009.pdf",
+        1847196
+      ],
+      "wall_ms": 9553.7,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "10.1016_j.fas.2019.03.009.pdf\",\"sha256\":\"9615424d3d7cb1baf1cfeeb40323be704da4cef4c631226eeb3d2ebc7b73144e\",\"bytes\":1847196,\"format\":\"pdf\",\"version\":\"preprint\",\"source\":\"unpaywall\",\"verification\":{\"ok\":true,\"reason\":\"identity and fulltext body verified\",\"pages\":10,\"title_match\":null,\"has_text\":true}},\"source\":\"unpaywall\",\"attempts\":[{\"provider\":\"unpaywall\",\"url\":\"https://hdl.handle.net/11563/190625\",\"status\":\"success\",\"http_status\":200,\"elapsed_ms\":8718,\"bytes\":1847196,\"reason\":\"verified via unpaywall\"}],\"elapsed_ms\":9511,\"telemetry\":{\"latency_ms\":9511,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:unpaywall\",\"publisher\":\"elsevier\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"pdf\",\"pdf_origin\":\"native_publisher_pdf\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "Achilles tendinopathy"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1002/14651858.cd013502",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 5821.0,
+      "timed_out": false,
+      "rc": 0,
+      "status": null,
+      "route_used": null,
+      "output_tail": "library.wiley.com\",\"next_action\":\"retry_later\"},{\"provider\":\"publisher_direct\",\"stage\":\"download\",\"error_type\":\"blocked\",\"http_status\":403,\"reason\":\"challenge page instead of PDF from onlinelibrary.wiley.com\",\"next_action\":\"retry_later\"},{\"provider\":\"ncbi_pmc\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"XML body is empty or not substantive\",\"next_action\":\"retry_later\"},{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"expected identifier required\",\"next_action\":\"retry_later\"},{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"expected identifier required\",\"next_action\":\"retry_later\"}],\"agent_hint\":\"Host is in challenge cooldown; use one-shot manual unlock or OA/PMC fallback.\"}\n",
+      "category": "oa_repository",
+      "title": "Surgery for rotator cuff tears"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1002/14651858.cd013502",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45375.6,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1002/14651858.cd013502\n[INFO]    Racing 11 sources across 1 tiers (hedged cascade)...\n[INFO]    FAIL WileyBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    Racing timed out after 20s, waiting up to 180s for late results...\n",
+      "category": "oa_repository",
+      "title": "Surgery for rotator cuff tears"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1002/biot.201100294",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45374.6,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1002/biot.201100294\n[INFO]    Racing 11 sources across 1 tiers (hedged cascade)...\n[INFO]    FAIL WileyBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    Racing timed out after 20s, waiting up to 180s for late results...\n[INFO]    All sources failed\n",
+      "category": "oa_repository",
+      "title": "Polymeric membranes for guided bone regeneration"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1002/biot.201100294",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 5117.2,
+      "timed_out": false,
+      "rc": 0,
+      "status": "BLOCKED_BY_HOST",
+      "route_used": null,
+      "output_tail": "r\":\"publisher_direct\",\"stage\":\"download\",\"error_type\":\"blocked\",\"http_status\":403,\"reason\":\"challenge page instead of PDF from onlinelibrary.wiley.com\",\"next_action\":\"retry_later\"},{\"provider\":\"publisher_direct\",\"stage\":\"download\",\"error_type\":\"blocked\",\"http_status\":403,\"reason\":\"challenge page instead of PDF from onlinelibrary.wiley.com\",\"next_action\":\"retry_later\"},{\"provider\":\"unpaywall\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"HTML does not contain a full article body\",\"next_action\":\"retry_later\"},{\"provider\":\"unpaywall\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"HTML does not contain a full article body\",\"next_action\":\"retry_later\"}],\"agent_hint\":\"Host is in challenge cooldown; use one-shot manual unlock or OA/PMC fallback.\"}\n",
+      "category": "oa_repository",
+      "title": "Polymeric membranes for guided bone regeneration"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1038/ncprheum0700",
+      "success": true,
+      "pdf": [
+        "10.1038_ncprheum0700.pdf",
+        327919
+      ],
+      "wall_ms": 2979.9,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "3be5ca75ae454a3f7d2be712022b42a\",\"bytes\":327919,\"format\":\"pdf\",\"version\":\"preprint\",\"source\":\"openalex\",\"verification\":{\"ok\":true,\"reason\":\"identity and fulltext body verified\",\"pages\":8,\"title_match\":null,\"has_text\":true}},\"source\":\"openalex\",\"attempts\":[{\"provider\":\"openalex\",\"url\":\"https://ueaeprints.uea.ac.uk/id/eprint/1618/1/Riley_-_Nature_Clinical_Practice_Rheumatology%2C_2008%2C_4%2C_82-89.pdf\",\"status\":\"success\",\"http_status\":200,\"elapsed_ms\":2120,\"bytes\":327919,\"reason\":\"verified via openalex\"}],\"elapsed_ms\":2925,\"telemetry\":{\"latency_ms\":2925,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:openalex\",\"publisher\":\"springer\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"pdf\",\"pdf_origin\":\"native_publisher_pdf\",\"paperforge_ready\":true}}\n",
+      "category": "cached_oa",
+      "title": "Tendinopathy—from basic science to treatment"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1038/ncprheum0700",
+      "success": true,
+      "pdf": [
+        "10.1038_ncprheum0700_PublisherDirect.pdf",
+        400064
+      ],
+      "wall_ms": 18569.6,
+      "timed_out": false,
+      "rc": 0,
+      "status": "pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.1038/ncprheum0700\n[INFO]    Racing 13 sources across 1 tiers (hedged cascade)...\n[INFO]    [PublisherDirect] Starting for 10.1038/ncprheum0700\n[INFO]    FAIL NatureBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    OK NatureDirect\n[INFO]    Racing finished with 1 source(s) still running (waived)\n[INFO] Renamed: 10.1038_ncprheum0700.pdf -> Riley2008_Tendinopathy.pdf\n[INFO]    Renamed: 10.1038_ncprheum0700.pdf -> Riley2008_Tendinopathy.pdf\n[INFO]    [PublisherDirect] Resolved URL: https://www.nature.com/articles/ncprheum0700\n[INFO]    [Publisher] Nature: https://www.nature.com/articles/ncprheum0700.pdf...\n  OK: D:\\L\\AI\\Paperforge-fetch\\benchmarks\\.compare-work\\040-scansci-x6aowv7k\\out-scansci\\Riley2008_Tendinopathy.pdf\n  Source: NatureDirect\n",
+      "category": "cached_oa",
+      "title": "Tendinopathy—from basic science to treatment"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1111/j.1600-0838.2010.01164.x",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45314.5,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1111/j.1600-0838.2010.01164.x\n[INFO]    Racing 11 sources across 1 tiers (hedged cascade)...\n[INFO]    FAIL WileyBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    Racing timed out after 20s, waiting up to 180s for late results...\n[INFO]    All sources failed\n",
+      "category": "oa_repository",
+      "title": "What are the validated animal models for tendinopathy?"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1111/j.1600-0838.2010.01164.x",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 4762.7,
+      "timed_out": false,
+      "rc": 0,
+      "status": "BLOCKED_BY_HOST",
+      "route_used": null,
+      "output_tail": "e,\"publisher\":\"wiley\",\"one_click_command\":\"paperforge-fetch unlock --action-id man-17bafc3377784d8bb89e020d65594122\"},\"source_failures\":[{\"provider\":\"publisher_direct\",\"stage\":\"download\",\"error_type\":\"blocked\",\"http_status\":403,\"reason\":\"challenge page instead of PDF from onlinelibrary.wiley.com\",\"next_action\":\"retry_later\"},{\"provider\":\"publisher_direct\",\"stage\":\"download\",\"error_type\":\"blocked\",\"http_status\":403,\"reason\":\"challenge page instead of PDF from onlinelibrary.wiley.com\",\"next_action\":\"retry_later\"},{\"provider\":\"unpaywall\",\"stage\":\"download\",\"error_type\":\"blocked\",\"http_status\":403,\"reason\":\"challenge page instead of PDF from rvc-repository.worktribe.com\",\"next_action\":\"retry_later\"}],\"agent_hint\":\"Host is in challenge cooldown; use one-shot manual unlock or OA/PMC fallback.\"}\n",
+      "category": "oa_repository",
+      "title": "What are the validated animal models for tendinopathy?"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.21037/aoj.2016.11.02",
+      "success": true,
+      "pdf": [
+        "10.21037_aoj.2016.11.02.pdf",
+        1510565
+      ],
+      "wall_ms": 7362.8,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": ".21037_aoj.2016.11.02.pdf\",\"sha256\":\"bb337a7dcc3f863a9fb7a9da31f84b6fab32d2ebcf283298036751cdb871b6a8\",\"bytes\":1510565,\"format\":\"pdf\",\"version\":\"published\",\"source\":\"unpaywall\",\"verification\":{\"ok\":true,\"reason\":\"identity and fulltext body verified\",\"pages\":14,\"title_match\":null,\"has_text\":true}},\"source\":\"unpaywall\",\"attempts\":[{\"provider\":\"unpaywall\",\"url\":\"https://doi.org/10.21037/aoj.2016.11.02\",\"status\":\"success\",\"http_status\":200,\"elapsed_ms\":6505,\"bytes\":1510565,\"reason\":\"verified via unpaywall\"}],\"elapsed_ms\":7310,\"telemetry\":{\"latency_ms\":7310,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:unpaywall\",\"publisher\":\"unknown\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"pdf\",\"pdf_origin\":\"native_publisher_pdf\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "Polymeric biomaterials for bone regeneration"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.21037/aoj.2016.11.02",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45516.3,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.21037/aoj.2016.11.02\n[INFO]    Racing 9 sources across 1 tiers (hedged cascade)...\n[INFO]    Racing timed out after 20s, waiting up to 15s for late results...\n[INFO]    All sources failed\n[INFO]    Racing finished with 1 source(s) still running (waived)\n  FAILED: no PDF found\n  Hint: 运行 scansci-pdf login 配置机构代理，或检查网络连接\n",
+      "category": "oa_repository",
+      "title": "Polymeric biomaterials for bone regeneration"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1016/j.otsr.2016.11.003",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45398.0,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1016/j.otsr.2016.11.003\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    [ElsevierAPI] no API key configured, skipping. Run scansci_pdf_elsevier_setup to configure (free).\n[INFO]    FAIL ElsevierBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    Racing timed out after 20s, waiting up to 180s for late results...\n",
+      "category": "cached_oa",
+      "title": "The biology of rotator cuff healing"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1016/j.otsr.2016.11.003",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 4777.0,
+      "timed_out": false,
+      "rc": 0,
+      "status": "BLOCKED_BY_HOST",
+      "route_used": null,
+      "output_tail": "itution_login\":true,\"publisher\":\"elsevier\",\"one_click_command\":\"paperforge-fetch unlock --action-id man-996b0f3c91204dc8b71bed9294dc4ef0\"},\"source_failures\":[{\"provider\":\"unpaywall\",\"stage\":\"download\",\"error_type\":\"httperror\",\"http_status\":200,\"reason\":\"Elsevier / ScienceDirect returned JS redirect/OAuth page; one-shot browser unlock required\",\"next_action\":\"login\"},{\"provider\":\"unpaywall\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"HTML does not contain a full article body\",\"next_action\":\"login\"},{\"provider\":\"unpaywall\",\"stage\":\"download\",\"error_type\":\"blocked\",\"http_status\":403,\"reason\":\"challenge page instead of PDF from www.sciencedirect.com\",\"next_action\":\"login\"}],\"agent_hint\":\"Host is in challenge cooldown; use one-shot manual unlock or OA/PMC fallback.\"}\n",
+      "category": "cached_oa",
+      "title": "The biology of rotator cuff healing"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.3390/ma13102211",
+      "success": true,
+      "pdf": [
+        "10.3390_ma13102211.rendered.pdf",
+        230106
+      ],
+      "wall_ms": 2647.4,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "1711,\"bytes\":282879,\"reason\":\"verified via ncbi_pmc\"}],\"elapsed_ms\":2599,\"telemetry\":{\"latency_ms\":2599,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:ncbi_pmc\",\"publisher\":\"mdpi\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"jats_xml\",\"pdf_origin\":\"synthesized_from_jats_xml\",\"synthesized_pdf_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\044-paperforge-6ie_5dpg\\\\out-paperforge\\\\10.3390_ma13102211.rendered.pdf\",\"canonical_json_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\044-paperforge-6ie_5dpg\\\\out-paperforge\\\\10.3390_ma13102211.canonical.json\",\"fulltext_md_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\044-paperforge-6ie_5dpg\\\\out-paperforge\\\\10.3390_ma13102211.md\",\"paperforge_ready\":true}}\n",
+      "category": "cached_oa",
+      "title": "Zinc as a Therapeutic Agent in Bone Regeneration"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.3390/ma13102211",
+      "success": true,
+      "pdf": [
+        "10.3390_ma13102211_OpenAlexOA.pdf",
+        1279632
+      ],
+      "wall_ms": 8028.9,
+      "timed_out": false,
+      "rc": 0,
+      "status": "pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.3390/ma13102211\n[INFO]    Racing 11 sources across 1 tiers (hedged cascade)...\n[INFO]    OK Unpaywall\n[INFO]    Racing finished with 2 source(s) still running (waived)\n[INFO] Renamed: 10.3390_ma13102211.pdf -> OConnor2020_Zinc.pdf\n[INFO]    Renamed: 10.3390_ma13102211.pdf -> OConnor2020_Zinc.pdf\n  OK: D:\\L\\AI\\Paperforge-fetch\\benchmarks\\.compare-work\\044-scansci-o2b1lcbd\\out-scansci\\OConnor2020_Zinc.pdf\n  Source: Unpaywall\n",
+      "category": "cached_oa",
+      "title": "Zinc as a Therapeutic Agent in Bone Regeneration"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1016/s1058-2746(96)80067-x",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45372.5,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1016/s1058-2746(96)80067-x\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    [ElsevierAPI] no API key configured, skipping. Run scansci_pdf_elsevier_setup to configure (free).\n[INFO]    FAIL ElsevierBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    Racing timed out after 20s, waiting up to 180s for late results...\n[INFO]    All sources failed\n",
+      "category": "oa_repository",
+      "title": "Hemiarthroplasty in rotator cuff-deficient shoulders"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1016/s1058-2746(96)80067-x",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 3644.1,
+      "timed_out": false,
+      "rc": 0,
+      "status": "NEEDS_LOGIN",
+      "route_used": null,
+      "output_tail": "url\":\"https://doi.org/10.1016/s1058-2746(96)80067-x\",\"steps\":[\"Open https://doi.org/10.1016/s1058-2746(96)80067-x, sign in through your institution/library proxy, then click the PDF download link.\",\"Or use the one-click unlock command below; the dedicated browser session will be reused for future articles.\"],\"requires_institution_login\":true,\"publisher\":\"elsevier\",\"one_click_command\":\"paperforge-fetch unlock --action-id man-71b292fc41ae48d5814381abbe99fd88\"},\"source_failures\":[{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"httperror\",\"http_status\":200,\"reason\":\"Elsevier / ScienceDirect returned JS redirect/OAuth page; one-shot browser unlock required\",\"next_action\":\"login\"}],\"agent_hint\":\"Solvable via one-shot manual unlock (trigger_manual_unlock) using the user's real browser.\"}\n",
+      "category": "oa_repository",
+      "title": "Hemiarthroplasty in rotator cuff-deficient shoulders"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.2106/jbjs.i.00506",
+      "success": true,
+      "pdf": [
+        "10.2106_jbjs.i.00506.pdf",
+        723065
+      ],
+      "wall_ms": 4692.3,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "MC2970889&retmode=xml&tool=paperforge-fetch&email=REDACTED\",\"status\":\"rejected\",\"http_status\":200,\"elapsed_ms\":1897,\"bytes\":0,\"reason\":\"XML body is empty or not substantive\"},{\"provider\":\"openalex\",\"url\":\"https://pmc.ncbi.nlm.nih.gov/articles/PMC2970889/pdf/JOBOJOS92162623.pdf\",\"status\":\"success\",\"http_status\":200,\"elapsed_ms\":3665,\"bytes\":723065,\"reason\":\"verified via openalex\"}],\"elapsed_ms\":4643,\"telemetry\":{\"latency_ms\":4643,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:openalex\",\"publisher\":\"jbjs_ovid\",\"browser_opens\":0,\"manual_interventions\":0,\"unexpected_events\":[\"http_403_challenge: digitalcommons.wustl.edu\",\"verify_rejected: XML body is empty or not substantive\"],\"coalesced\":false},\"format_info\":{\"original_format\":\"pdf\",\"pdf_origin\":\"native_publisher_pdf\",\"paperforge_ready\":true}}\n",
+      "category": "cached_oa",
+      "title": "Symptomatic Progression of Asymptomatic Rotator Cuff Tears"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.2106/jbjs.i.00506",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 44128.3,
+      "timed_out": false,
+      "rc": 0,
+      "status": "no_pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.2106/jbjs.i.00506\n[INFO]    Racing 9 sources across 1 tiers (hedged cascade)...\n[INFO]    Racing timed out after 20s, waiting up to 15s for late results...\n[INFO]    All sources failed\n[INFO]    Racing finished with 1 source(s) still running (waived)\n  FAILED: no PDF found\n  Hint: 运行 scansci-pdf login 配置机构代理，或检查网络连接\n",
+      "category": "cached_oa",
+      "title": "Symptomatic Progression of Asymptomatic Rotator Cuff Tears"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.2106/jbjs.rvw.19.00039",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 42866.4,
+      "timed_out": false,
+      "rc": 0,
+      "status": "no_pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.2106/jbjs.rvw.19.00039\n[INFO]    Racing 9 sources across 1 tiers (hedged cascade)...\n[INFO]    Racing timed out after 20s, waiting up to 15s for late results...\n[INFO]    All sources failed\n[INFO]    Racing finished with 1 source(s) still running (waived)\n  FAILED: no PDF found\n  Hint: 运行 scansci-pdf login 配置机构代理，或检查网络连接\n",
+      "category": "oa_repository",
+      "title": "Rotator Cuff Retears"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.2106/jbjs.rvw.19.00039",
+      "success": true,
+      "pdf": [
+        "10.2106_jbjs.rvw.19.00039.pdf",
+        888571
+      ],
+      "wall_ms": 7572.5,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "06_jbjs.rvw.19.00039.pdf\",\"sha256\":\"3a08c8b36c90bb649beef5def1a58c253a412f8a73725f6d40ad0a498b5f728d\",\"bytes\":888571,\"format\":\"pdf\",\"version\":\"published\",\"source\":\"unpaywall\",\"verification\":{\"ok\":true,\"reason\":\"identity and fulltext body verified\",\"pages\":8,\"title_match\":null,\"has_text\":true}},\"source\":\"unpaywall\",\"attempts\":[{\"provider\":\"unpaywall\",\"url\":\"https://doi.org/10.2106/jbjs.rvw.19.00039\",\"status\":\"success\",\"http_status\":200,\"elapsed_ms\":6718,\"bytes\":888571,\"reason\":\"verified via unpaywall\"}],\"elapsed_ms\":7511,\"telemetry\":{\"latency_ms\":7511,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:unpaywall\",\"publisher\":\"jbjs_ovid\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"pdf\",\"pdf_origin\":\"native_publisher_pdf\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "Rotator Cuff Retears"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1166/jnn.2014.9127",
+      "success": true,
+      "pdf": [
+        "10.1166_jnn.2014.9127.rendered.pdf",
+        595163
+      ],
+      "wall_ms": 3284.8,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": ":538834,\"reason\":\"verified via ncbi_pmc\"}],\"elapsed_ms\":3230,\"telemetry\":{\"latency_ms\":3230,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:ncbi_pmc\",\"publisher\":\"unknown\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"jats_xml\",\"pdf_origin\":\"synthesized_from_jats_xml\",\"synthesized_pdf_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\048-paperforge-_b4z720r\\\\out-paperforge\\\\10.1166_jnn.2014.9127.rendered.pdf\",\"canonical_json_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\048-paperforge-_b4z720r\\\\out-paperforge\\\\10.1166_jnn.2014.9127.canonical.json\",\"fulltext_md_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\048-paperforge-_b4z720r\\\\out-paperforge\\\\10.1166_jnn.2014.9127.md\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "Scaffold Design for Bone Regeneration"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1166/jnn.2014.9127",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45343.1,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1166/jnn.2014.9127\n[INFO]    Racing 9 sources across 1 tiers (hedged cascade)...\n[INFO]    Racing timed out after 20s, waiting up to 15s for late results...\n[INFO]    All sources failed\n[INFO]    Racing finished with 1 source(s) still running (waived)\n",
+      "category": "oa_repository",
+      "title": "Scaffold Design for Bone Regeneration"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1136/bjsm.2006.029769",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 44422.2,
+      "timed_out": false,
+      "rc": 0,
+      "status": "no_pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.1136/bjsm.2006.029769\n[INFO]    Racing 9 sources across 1 tiers (hedged cascade)...\n[INFO]    Racing timed out after 20s, waiting up to 15s for late results...\n[INFO]    All sources failed\n[INFO]    Racing finished with 1 source(s) still running (waived)\n  FAILED: no PDF found\n  Hint: 运行 scansci-pdf login 配置机构代理，或检查网络连接\n",
+      "category": "oa_repository",
+      "title": "Chronic tendinopathy: effectiveness of eccentric exercise"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1136/bjsm.2006.029769",
+      "success": true,
+      "pdf": [
+        "10.1136_bjsm.2006.029769.pdf",
+        478657
+      ],
+      "wall_ms": 4163.2,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "s://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id=PMC2658941&retmode=xml&tool=paperforge-fetch&email=REDACTED\",\"status\":\"rejected\",\"http_status\":200,\"elapsed_ms\":1527,\"bytes\":0,\"reason\":\"XML body is empty or not substantive\"},{\"provider\":\"openalex\",\"url\":\"https://pmc.ncbi.nlm.nih.gov/articles/PMC2658941/pdf/188.pdf\",\"status\":\"success\",\"http_status\":200,\"elapsed_ms\":3299,\"bytes\":478657,\"reason\":\"verified via openalex\"}],\"elapsed_ms\":4114,\"telemetry\":{\"latency_ms\":4114,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:openalex\",\"publisher\":\"bmj\",\"browser_opens\":0,\"manual_interventions\":0,\"unexpected_events\":[\"verify_rejected: XML body is empty or not substantive\"],\"coalesced\":false},\"format_info\":{\"original_format\":\"pdf\",\"pdf_origin\":\"native_publisher_pdf\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "Chronic tendinopathy: effectiveness of eccentric exercise"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.5397/cise.2023.00430",
+      "success": true,
+      "pdf": [
+        "10.5397_cise.2023.00430.rendered.pdf",
+        78155
+      ],
+      "wall_ms": 2368.9,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "4,\"reason\":\"verified via ncbi_pmc\"}],\"elapsed_ms\":2321,\"telemetry\":{\"latency_ms\":2321,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:ncbi_pmc\",\"publisher\":\"unknown\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"jats_xml\",\"pdf_origin\":\"synthesized_from_jats_xml\",\"synthesized_pdf_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\050-paperforge-y_r9q_at\\\\out-paperforge\\\\10.5397_cise.2023.00430.rendered.pdf\",\"canonical_json_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\050-paperforge-y_r9q_at\\\\out-paperforge\\\\10.5397_cise.2023.00430.canonical.json\",\"fulltext_md_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\050-paperforge-y_r9q_at\\\\out-paperforge\\\\10.5397_cise.2023.00430.md\",\"paperforge_ready\":true}}\n",
+      "category": "cached_oa",
+      "title": "Rotator cuff degeneration and healing after rotator cuff repair"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.5397/cise.2023.00430",
+      "success": true,
+      "pdf": [
+        "10.5397_cise.2023.00430_Unpaywall.pdf",
+        300387
+      ],
+      "wall_ms": 23331.0,
+      "timed_out": false,
+      "rc": 0,
+      "status": "pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.5397/cise.2023.00430\n[INFO]    Racing 9 sources across 1 tiers (hedged cascade)...\n[INFO]    OK OpenAlexOA\n[INFO]    Racing finished with 2 source(s) still running (waived)\n[INFO] Renamed: 10.5397_cise.2023.00430.pdf -> Gumina2023_Rotator.pdf\n[INFO]    Renamed: 10.5397_cise.2023.00430.pdf -> Gumina2023_Rotator.pdf\n  OK: D:\\L\\AI\\Paperforge-fetch\\benchmarks\\.compare-work\\050-scansci-a9pwj6_j\\out-scansci\\Gumina2023_Rotator.pdf\n  Source: OpenAlexOA\n",
+      "category": "cached_oa",
+      "title": "Rotator cuff degeneration and healing after rotator cuff repair"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1016/j.msec.2021.112466",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45406.1,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1016/j.msec.2021.112466\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    [ElsevierAPI] no API key configured, skipping. Run scansci_pdf_elsevier_setup to configure (free).\n[INFO]    FAIL ElsevierBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    Racing timed out after 20s, waiting up to 180s for late results...\n[INFO]    All sources failed\n",
+      "category": "oa_repository",
+      "title": "FDA-approved bone grafts and bone graft substitute devices in bone regeneration"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1016/j.msec.2021.112466",
+      "success": true,
+      "pdf": [
+        "10.1016_j.msec.2021.112466.rendered.pdf",
+        273931
+      ],
+      "wall_ms": 2560.7,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": ":\"verified via ncbi_pmc\"}],\"elapsed_ms\":2517,\"telemetry\":{\"latency_ms\":2517,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:ncbi_pmc\",\"publisher\":\"elsevier\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"jats_xml\",\"pdf_origin\":\"synthesized_from_jats_xml\",\"synthesized_pdf_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\051-paperforge-3lprj9yr\\\\out-paperforge\\\\10.1016_j.msec.2021.112466.rendered.pdf\",\"canonical_json_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\051-paperforge-3lprj9yr\\\\out-paperforge\\\\10.1016_j.msec.2021.112466.canonical.json\",\"fulltext_md_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\051-paperforge-3lprj9yr\\\\out-paperforge\\\\10.1016_j.msec.2021.112466.md\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "FDA-approved bone grafts and bone graft substitute devices in bone regeneration"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1302/0301-620x.79b4.0790618",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 14031.7,
+      "timed_out": false,
+      "rc": 0,
+      "status": "VERIFY_REJECTED",
+      "route_used": null,
+      "output_tail": "b4.0790618, sign in through your institution/library proxy, then click the PDF download link.\",\"Or use the one-click unlock command below; the dedicated browser session will be reused for future articles.\"],\"requires_institution_login\":true,\"publisher\":\"bone_and_joint\",\"one_click_command\":\"paperforge-fetch unlock --action-id man-47d531bd9d254cb49078a85c0624220f\"},\"source_failures\":[{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"HTML is a login or paywall teaser page\",\"next_action\":\"request_author\"},{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"HTML is a login or paywall teaser page\",\"next_action\":\"request_author\"}],\"agent_hint\":\"Check DOI/title metadata or try institutional access / OA search.\"}\n",
+      "category": "cached_oa",
+      "title": "ROTATOR-CUFF TEAR OF THE HIP"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1302/0301-620x.79b4.0790618",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45653.4,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1302/0301-620x.79b4.0790618\n[INFO]    Racing 9 sources across 1 tiers (hedged cascade)...\n[INFO]    Racing timed out after 20s, waiting up to 15s for late results...\n[INFO]    All sources failed\n[INFO]    Racing finished with 1 source(s) still running (waived)\n",
+      "category": "cached_oa",
+      "title": "ROTATOR-CUFF TEAR OF THE HIP"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1093/rheumatology/keg448",
+      "success": true,
+      "pdf": [
+        "10.1093_rheumatology_keg448_OpenAlexOA.pdf",
+        297713
+      ],
+      "wall_ms": 8696.0,
+      "timed_out": false,
+      "rc": 0,
+      "status": "pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.1093/rheumatology/keg448\n[INFO]    Racing 11 sources across 1 tiers (hedged cascade)...\n[INFO]    FAIL OxfordBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    OK Unpaywall\n[INFO]    Racing finished with 1 source(s) still running (waived)\n[INFO] Renamed: 10.1093_rheumatology_keg448.pdf -> Riley2004_Pathogenesis.pdf\n[INFO]    Renamed: 10.1093_rheumatology_keg448.pdf -> Riley2004_Pathogenesis.pdf\n  OK: D:\\L\\AI\\Paperforge-fetch\\benchmarks\\.compare-work\\053-scansci-na3hz2fs\\out-scansci\\Riley2004_Pathogenesis.pdf\n  Source: Unpaywall\n",
+      "category": "cached_oa",
+      "title": "The pathogenesis of tendinopathy. A molecular perspective"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1093/rheumatology/keg448",
+      "success": true,
+      "pdf": [
+        "10.1093_rheumatology_keg448.pdf",
+        297713
+      ],
+      "wall_ms": 2676.0,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "7b75e575a79e4a047da7cbeed94a6e693d118088d6c99254\",\"bytes\":297713,\"format\":\"pdf\",\"version\":\"preprint\",\"source\":\"unpaywall\",\"verification\":{\"ok\":true,\"reason\":\"identity and fulltext body verified\",\"pages\":12,\"title_match\":null,\"has_text\":true}},\"source\":\"unpaywall\",\"attempts\":[{\"provider\":\"unpaywall\",\"url\":\"https://ueaeprints.uea.ac.uk/id/eprint/30737/1/Riley_-_Rheumatology%2C_2004%2C_43%2C_131-142.pdf\",\"status\":\"success\",\"http_status\":200,\"elapsed_ms\":1790,\"bytes\":297713,\"reason\":\"verified via unpaywall\"}],\"elapsed_ms\":2625,\"telemetry\":{\"latency_ms\":2625,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:unpaywall\",\"publisher\":\"oxford\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"pdf\",\"pdf_origin\":\"native_publisher_pdf\",\"paperforge_ready\":true}}\n",
+      "category": "cached_oa",
+      "title": "The pathogenesis of tendinopathy. A molecular perspective"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1302/0301-620x.84b1.0840001",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 7918.6,
+      "timed_out": false,
+      "rc": 0,
+      "status": "VERIFY_REJECTED",
+      "route_used": null,
+      "output_tail": "cfadd289c9a4a6b9576ee637b39a88b\"},\"source_failures\":[{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"HTML is a login or paywall teaser page\",\"next_action\":\"request_author\"},{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"HTML is a login or paywall teaser page\",\"next_action\":\"request_author\"},{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"HTML is a login or paywall teaser page\",\"next_action\":\"request_author\"},{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"HTML is a login or paywall teaser page\",\"next_action\":\"request_author\"}],\"agent_hint\":\"Check DOI/title metadata or try institutional access / OA search.\"}\n",
+      "category": "cached_oa",
+      "title": "TENDINOPATHY OF TENDO ACHILLIS"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1302/0301-620x.84b1.0840001",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45440.4,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1302/0301-620x.84b1.0840001\n[INFO]    Racing 9 sources across 1 tiers (hedged cascade)...\n[INFO]    Racing timed out after 20s, waiting up to 15s for late results...\n[INFO]    All sources failed\n[INFO]    Racing finished with 1 source(s) still running (waived)\n",
+      "category": "cached_oa",
+      "title": "TENDINOPATHY OF TENDO ACHILLIS"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.2741/3372",
+      "success": true,
+      "pdf": [
+        "10.2741_3372_OpenAlexOA.pdf",
+        284525
+      ],
+      "wall_ms": 9588.5,
+      "timed_out": false,
+      "rc": 0,
+      "status": "pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.2741/3372\n[INFO]    Racing 9 sources across 1 tiers (hedged cascade)...\n[INFO]    OK Unpaywall\n[INFO]    Racing finished with 2 source(s) still running (waived)\n[INFO] Renamed: 10.2741_3372.pdf -> Scott2009_Neuropeptides.pdf\n[INFO]    Renamed: 10.2741_3372.pdf -> Scott2009_Neuropeptides.pdf\n  OK: D:\\L\\AI\\Paperforge-fetch\\benchmarks\\.compare-work\\055-scansci-hl6m0l7e\\out-scansci\\Scott2009_Neuropeptides.pdf\n  Source: Unpaywall\n",
+      "category": "cached_oa",
+      "title": "Neuropeptides in tendinopathy"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.2741/3372",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 5661.5,
+      "timed_out": false,
+      "rc": 0,
+      "status": "VERIFY_REJECTED",
+      "route_used": null,
+      "output_tail": "\"reason\":\"XML body is empty or not substantive\",\"next_action\":\"request_author\"},{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"expected identifier required\",\"next_action\":\"request_author\"},{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"expected identifier required\",\"next_action\":\"request_author\"},{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"HTML does not contain a full article body\",\"next_action\":\"request_author\"},{\"provider\":\"openalex\",\"stage\":\"download\",\"error_type\":\"rejected\",\"http_status\":200,\"reason\":\"expected identifier required\",\"next_action\":\"request_author\"}],\"agent_hint\":\"Check DOI/title metadata or try institutional access / OA search.\"}\n",
+      "category": "cached_oa",
+      "title": "Neuropeptides in tendinopathy"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.2519/jospt.2019.0611",
+      "success": true,
+      "pdf": [
+        "10.2519_jospt.2019.0611.rendered.pdf",
+        49759
+      ],
+      "wall_ms": 2451.6,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "telemetry\":{\"latency_ms\":2359,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:ncbi_pmc\",\"publisher\":\"jospt\",\"browser_opens\":0,\"manual_interventions\":0,\"unexpected_events\":[\"http_403_challenge: www.jospt.org\"],\"coalesced\":false},\"format_info\":{\"original_format\":\"jats_xml\",\"pdf_origin\":\"synthesized_from_jats_xml\",\"synthesized_pdf_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\056-paperforge-o0e_n3v0\\\\out-paperforge\\\\10.2519_jospt.2019.0611.rendered.pdf\",\"canonical_json_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\056-paperforge-o0e_n3v0\\\\out-paperforge\\\\10.2519_jospt.2019.0611.canonical.json\",\"fulltext_md_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\056-paperforge-o0e_n3v0\\\\out-paperforge\\\\10.2519_jospt.2019.0611.md\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "Distinguishing Quadriceps Tendinopathy and Patellar Tendinopathy: Semantics or Significant?"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.2519/jospt.2019.0611",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 43100.8,
+      "timed_out": false,
+      "rc": 0,
+      "status": "no_pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.2519/jospt.2019.0611\n[INFO]    Racing 9 sources across 1 tiers (hedged cascade)...\n[INFO]    Racing timed out after 20s, waiting up to 15s for late results...\n[INFO]    All sources failed\n[INFO]    Racing finished with 1 source(s) still running (waived)\n  FAILED: no PDF found\n  Hint: 运行 scansci-pdf login 配置机构代理，或检查网络连接\n",
+      "category": "oa_repository",
+      "title": "Distinguishing Quadriceps Tendinopathy and Patellar Tendinopathy: Semantics or Significant?"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1177/036354659402200609",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45399.2,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1177/036354659402200609\n[INFO]    Racing 11 sources across 1 tiers (hedged cascade)...\n[INFO]    FAIL SAGEBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    Racing timed out after 20s, waiting up to 180s for late results...\n",
+      "category": "cached_oa",
+      "title": "Excursion of the Rotator Cuff Under the Acromion"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1177/036354659402200609",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 6136.8,
+      "timed_out": false,
+      "rc": 0,
+      "status": "BLOCKED_BY_HOST",
+      "route_used": null,
+      "output_tail": "sher\":\"sage\",\"one_click_command\":\"paperforge-fetch unlock --action-id man-4f507d27afaf45ca9197633abbe540b2\"},\"source_failures\":[{\"provider\":\"unpaywall\",\"stage\":\"download\",\"error_type\":\"blocked\",\"http_status\":403,\"reason\":\"challenge page instead of PDF from deepblue.lib.umich.edu\",\"next_action\":\"retry_later\"},{\"provider\":\"unpaywall\",\"stage\":\"download\",\"error_type\":\"blocked\",\"http_status\":403,\"reason\":\"challenge page instead of PDF from deepblue.lib.umich.edu\",\"next_action\":\"retry_later\"},{\"provider\":\"publisher_direct\",\"stage\":\"download\",\"error_type\":\"networkerror\",\"reason\":\"request failed: error sending request: client error (Connect): unexpected EOF during handshake\",\"next_action\":\"retry_later\"}],\"agent_hint\":\"Host is in challenge cooldown; use one-shot manual unlock or OA/PMC fallback.\"}\n",
+      "category": "cached_oa",
+      "title": "Excursion of the Rotator Cuff Under the Acromion"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1016/j.asmart.2014.11.003",
+      "success": true,
+      "pdf": [
+        "10.1016_j.asmart.2014.11.003.rendered.pdf",
+        216546
+      ],
+      "wall_ms": 2775.1,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "fied via ncbi_pmc\"}],\"elapsed_ms\":2717,\"telemetry\":{\"latency_ms\":2717,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:ncbi_pmc\",\"publisher\":\"elsevier\",\"browser_opens\":0,\"manual_interventions\":0,\"coalesced\":false},\"format_info\":{\"original_format\":\"jats_xml\",\"pdf_origin\":\"synthesized_from_jats_xml\",\"synthesized_pdf_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\058-paperforge-gkhkoopk\\\\out-paperforge\\\\10.1016_j.asmart.2014.11.003.rendered.pdf\",\"canonical_json_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\058-paperforge-gkhkoopk\\\\out-paperforge\\\\10.1016_j.asmart.2014.11.003.canonical.json\",\"fulltext_md_path\":\"D:\\\\L\\\\AI\\\\Paperforge-fetch\\\\benchmarks\\\\.compare-work\\\\058-paperforge-gkhkoopk\\\\out-paperforge\\\\10.1016_j.asmart.2014.11.003.md\",\"paperforge_ready\":true}}\n",
+      "category": "cached_oa",
+      "title": "Rotator cuff tear: A detailed update"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1016/j.asmart.2014.11.003",
+      "success": false,
+      "pdf": null,
+      "wall_ms": 45473.2,
+      "timed_out": true,
+      "rc": null,
+      "status": "timeout",
+      "output_tail": "[INFO] ScanSci PDF - 10.1016/j.asmart.2014.11.003\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    [ElsevierAPI] no API key configured, skipping. Run scansci_pdf_elsevier_setup to configure (free).\n[INFO]    FAIL ElsevierBrowser: unknown — 未知错误 → 建议：运行 network_diagnose 检查网络状态\n[INFO]    Racing timed out after 20s, waiting up to 180s for late results...\n[INFO]    All sources failed\n",
+      "category": "cached_oa",
+      "title": "Rotator cuff tear: A detailed update"
+    },
+    {
+      "tool": "scansci",
+      "doi": "10.1007/s11999-008-0286-4",
+      "success": true,
+      "pdf": [
+        "Xu2008_Basic.pdf",
+        264353
+      ],
+      "wall_ms": 9815.9,
+      "timed_out": false,
+      "rc": 0,
+      "status": "pdf",
+      "output_tail": "[INFO] ScanSci PDF - 10.1007/s11999-008-0286-4\n[INFO]    Racing 12 sources across 1 tiers (hedged cascade)...\n[INFO]    OK SpringerBrowser\n[INFO]    Racing finished with 1 source(s) still running (waived)\n[INFO] Renamed: 10.1007_s11999-008-0286-4.pdf -> Xu2008_Basic.pdf\n[INFO]    Renamed: 10.1007_s11999-008-0286-4.pdf -> Xu2008_Basic.pdf\n  OK: D:\\L\\AI\\Paperforge-fetch\\benchmarks\\.compare-work\\059-scansci-0wkq7q9i\\out-scansci\\Xu2008_Basic.pdf\n  Source: Springer(Direct)\n",
+      "category": "oa_repository",
+      "title": "The Basic Science of Tendinopathy"
+    },
+    {
+      "tool": "paperforge",
+      "doi": "10.1007/s11999-008-0286-4",
+      "success": true,
+      "pdf": [
+        "10.1007_s11999-008-0286-4.pdf",
+        264353
+      ],
+      "wall_ms": 3173.2,
+      "timed_out": false,
+      "rc": 0,
+      "status": "FETCHED_OA",
+      "route_used": null,
+      "output_tail": "utils/efetch.fcgi?db=pmc&id=PMC2505234&retmode=xml&tool=paperforge-fetch&email=REDACTED\",\"status\":\"rejected\",\"http_status\":200,\"elapsed_ms\":1721,\"bytes\":0,\"reason\":\"XML body is empty or not substantive\"},{\"provider\":\"publisher_direct\",\"url\":\"https://link.springer.com/content/pdf/10.1007/s11999-008-0286-4.pdf\",\"status\":\"success\",\"http_status\":200,\"elapsed_ms\":3116,\"bytes\":264353,\"reason\":\"verified via publisher_direct\"}],\"elapsed_ms\":3117,\"telemetry\":{\"latency_ms\":3117,\"cache_tier\":\"cold_network\",\"route_used\":\"oa:publisher_direct\",\"publisher\":\"springer\",\"browser_opens\":0,\"manual_interventions\":0,\"unexpected_events\":[\"verify_rejected: XML body is empty or not substantive\"],\"coalesced\":false},\"format_info\":{\"original_format\":\"pdf\",\"pdf_origin\":\"native_publisher_pdf\",\"paperforge_ready\":true}}\n",
+      "category": "oa_repository",
+      "title": "The Basic Science of Tendinopathy"
+    }
+  ]
+}

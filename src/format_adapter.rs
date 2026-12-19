@@ -380,15 +380,23 @@ pub fn extract_canonical_from_jats(
         .or_else(|| find_article_id(article, "pmcid"))
         .or_else(|| expected.and_then(|p| p.pmcid.clone()));
 
-    let title = first_child_path_text(article, &["front", "article-meta", "title-group", "article-title"])
-        .or_else(|| first_descendant_text(article, "article-title"))
-        .or_else(|| expected.and_then(|p| p.title.clone()))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| fallback_title(expected));
+    let title = first_child_path_text(
+        article,
+        &["front", "article-meta", "title-group", "article-title"],
+    )
+    .or_else(|| first_descendant_text(article, "article-title"))
+    .or_else(|| expected.and_then(|p| p.title.clone()))
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| fallback_title(expected));
 
     let journal = first_child_path_text(
         article,
-        &["front", "journal-meta", "journal-title-group", "journal-title"],
+        &[
+            "front",
+            "journal-meta",
+            "journal-title-group",
+            "journal-title",
+        ],
     )
     .or_else(|| first_descendant_text(article, "journal-title"));
 
@@ -519,11 +527,19 @@ pub fn extract_canonical_from_html_with_url(
     let profile = detect_publisher_html_profile(&doc, source_url);
     let json_ld = extract_json_ld_metadata(&doc);
 
-    let doi = first_meta_content(&doc, &["citation_doi", "prism.doi", "dc.identifier", "DC.Identifier"])
-        .and_then(|v| normalize_doi_candidate(&v))
-        .or_else(|| json_ld.doi.clone())
-        .or_else(|| expected.and_then(|p| p.doi.clone()))
-        .map(|s| s.to_ascii_lowercase());
+    let doi = first_meta_content(
+        &doc,
+        &[
+            "citation_doi",
+            "prism.doi",
+            "dc.identifier",
+            "DC.Identifier",
+        ],
+    )
+    .and_then(|v| normalize_doi_candidate(&v))
+    .or_else(|| json_ld.doi.clone())
+    .or_else(|| expected.and_then(|p| p.doi.clone()))
+    .map(|s| s.to_ascii_lowercase());
 
     let pmid = first_meta_content(&doc, &["citation_pmid"])
         .or_else(|| expected.and_then(|p| p.pmid.clone()));
@@ -574,9 +590,12 @@ pub fn extract_canonical_from_html_with_url(
     if keywords.is_empty() && !json_ld.keywords.is_empty() {
         keywords = json_ld.keywords.clone();
     }
-    let mut abstract_text = first_meta_content(&doc, &["citation_abstract", "dc.description", "description"])
-        .filter(|s| s.len() >= 40)
-        .or_else(|| json_ld.abstract_text.clone().filter(|s| s.len() >= 40));
+    let mut abstract_text = first_meta_content(
+        &doc,
+        &["citation_abstract", "dc.description", "description"],
+    )
+    .filter(|s| s.len() >= 40)
+    .or_else(|| json_ld.abstract_text.clone().filter(|s| s.len() >= 40));
 
     let container = select_primary_html_container_for_profile(&doc, profile).ok_or_else(|| {
         FetchError::Verification("HTML document has no readable content container".into())
@@ -795,7 +814,11 @@ pub fn render_markdown(canonical: &CanonicalFulltext) -> String {
     if let Some(pmid) = &canonical.pmid {
         let _ = writeln!(out, "- **PMID:** {pmid}");
     }
-    let _ = writeln!(out, "- **Source Provenance:** {}\n", canonical.provenance_note);
+    let _ = writeln!(
+        out,
+        "- **Source Provenance:** {}\n",
+        canonical.provenance_note
+    );
 
     if !canonical.keywords.is_empty() {
         let _ = writeln!(out, "**Keywords:** {}\n", canonical.keywords.join("; "));
@@ -998,7 +1021,11 @@ pub fn render_clipper_markdown(canonical: &CanonicalFulltext, source_url: Option
     if let Some(url) = source_url.filter(|u| !u.trim().is_empty()) {
         let _ = writeln!(out, "source: {}", yaml_quote(url));
     } else if let Some(doi) = &canonical.doi {
-        let _ = writeln!(out, "source: {}", yaml_quote(&format!("https://doi.org/{doi}")));
+        let _ = writeln!(
+            out,
+            "source: {}",
+            yaml_quote(&format!("https://doi.org/{doi}"))
+        );
     }
     if let Some(doi) = &canonical.doi {
         let _ = writeln!(out, "doi: {}", yaml_quote(doi));
@@ -1030,8 +1057,16 @@ pub fn render_clipper_markdown(canonical: &CanonicalFulltext, source_url: Option
             let _ = writeln!(out, "  - {}", yaml_quote(k));
         }
     }
-    let _ = writeln!(out, "source_format: {}", format_as_str(canonical.source_format));
-    let _ = writeln!(out, "provenance: {}", yaml_quote(&canonical.provenance_note));
+    let _ = writeln!(
+        out,
+        "source_format: {}",
+        format_as_str(canonical.source_format)
+    );
+    let _ = writeln!(
+        out,
+        "provenance: {}",
+        yaml_quote(&canonical.provenance_note)
+    );
     out.push_str("---\n\n");
 
     out.push_str(&render_markdown(canonical));
@@ -1051,8 +1086,12 @@ pub fn parse_clipper_markdown(md: &str, expected: Option<&PaperRef>) -> Result<C
         .and_then(|d| normalize_doi_candidate(&d))
         .or_else(|| expected.and_then(|p| p.doi.clone()))
         .map(|s| s.to_ascii_lowercase());
-    let pmid = fm.scalar("pmid").or_else(|| expected.and_then(|p| p.pmid.clone()));
-    let pmcid = fm.scalar("pmcid").or_else(|| expected.and_then(|p| p.pmcid.clone()));
+    let pmid = fm
+        .scalar("pmid")
+        .or_else(|| expected.and_then(|p| p.pmid.clone()));
+    let pmcid = fm
+        .scalar("pmcid")
+        .or_else(|| expected.and_then(|p| p.pmcid.clone()));
     let arxiv_id = fm
         .scalar("arxiv_id")
         .or_else(|| expected.and_then(|p| p.arxiv_id.clone()));
@@ -1096,19 +1135,20 @@ pub fn parse_clipper_markdown(md: &str, expected: Option<&PaperRef>) -> Result<C
     }
     let mut mode = Mode::Normal;
 
-    let flush_to = |level: u8, stack: &mut Vec<CanonicalSection>, out: &mut Vec<CanonicalSection>| {
-        while let Some(top) = stack.last() {
-            if top.level < level {
-                break;
+    let flush_to =
+        |level: u8, stack: &mut Vec<CanonicalSection>, out: &mut Vec<CanonicalSection>| {
+            while let Some(top) = stack.last() {
+                if top.level < level {
+                    break;
+                }
+                let popped = stack.pop().unwrap();
+                if let Some(parent) = stack.last_mut() {
+                    parent.subsections.push(popped);
+                } else {
+                    out.push(popped);
+                }
             }
-            let popped = stack.pop().unwrap();
-            if let Some(parent) = stack.last_mut() {
-                parent.subsections.push(popped);
-            } else {
-                out.push(popped);
-            }
-        }
-    };
+        };
 
     let lines: Vec<&str> = body.lines().collect();
     let mut i = 0usize;
@@ -1398,7 +1438,10 @@ pub fn parse_clipper_markdown(md: &str, expected: Option<&PaperRef>) -> Result<C
         .scalar("provenance")
         .unwrap_or_else(|| build_provenance_note(source_format, doi.as_deref(), pmcid.as_deref()));
 
-    if sections.is_empty() && abstract_text.is_none() && resolved_title == "Untitled Research Article" {
+    if sections.is_empty()
+        && abstract_text.is_none()
+        && resolved_title == "Untitled Research Article"
+    {
         return Err(FetchError::InvalidInput(
             "Markdown input contained no recognizable title, abstract, or sections".into(),
         ));
@@ -1599,8 +1642,17 @@ pub fn render_printable_html(canonical: &CanonicalFulltext) -> String {
                 escape_html(label),
                 escape_html(cap)
             );
-            if let Some(href) = fig.graphic_href.as_deref().filter(|href| safe_figure_href(href)) {
-                let _ = write!(out, "<img src=\"{}\" alt=\"{}\">", escape_html(href), escape_html(cap));
+            if let Some(href) = fig
+                .graphic_href
+                .as_deref()
+                .filter(|href| safe_figure_href(href))
+            {
+                let _ = write!(
+                    out,
+                    "<img src=\"{}\" alt=\"{}\">",
+                    escape_html(href),
+                    escape_html(cap)
+                );
             }
             out.push_str("</div>");
         }
@@ -1707,17 +1759,23 @@ pub fn synthesize_pdf_from_canonical(canonical: &CanonicalFulltext) -> Result<Ve
                         indent: f32|
      -> Vec<WrappedLine> {
         let safe = sanitize_pdf_winansi(text);
-        wrap_words_by_pts(&safe, max_pts.max(72.0), size, font.is_bold(), font.is_mono())
-            .into_iter()
-            .map(|w| WrappedLine {
-                font,
-                size,
-                leading,
-                text: w,
-                rgb,
-                indent,
-            })
-            .collect()
+        wrap_words_by_pts(
+            &safe,
+            max_pts.max(72.0),
+            size,
+            font.is_bold(),
+            font.is_mono(),
+        )
+        .into_iter()
+        .map(|w| WrappedLine {
+            font,
+            size,
+            leading,
+            text: w,
+            rgb,
+            indent,
+        })
+        .collect()
     };
 
     let mut pages_streams: Vec<Vec<u8>> = Vec::new();
@@ -1796,7 +1854,15 @@ pub fn synthesize_pdf_from_canonical(canonical: &CanonicalFulltext) -> Result<Ve
     y -= 17.0;
 
     // Title
-    for line in wrap_for_pts(&canonical.title, FontRole::SerifBold, 16.5, 20.5, FULL_W, ink, 0.0) {
+    for line in wrap_for_pts(
+        &canonical.title,
+        FontRole::SerifBold,
+        16.5,
+        20.5,
+        FULL_W,
+        ink,
+        0.0,
+    ) {
         let _ = writeln!(
             cur,
             "BT {:.3} {:.3} {:.3} rg /{} {:.1} Tf 1 0 0 1 {MARGIN_X:.1} {y:.1} Tm ({}) Tj ET",
@@ -1819,7 +1885,15 @@ pub fn synthesize_pdf_from_canonical(canonical: &CanonicalFulltext) -> Result<Ve
             .map(|a| a.name.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        for line in wrap_for_pts(&auth, FontRole::Bold, 9.2, 12.8, FULL_W, (0.118, 0.161, 0.231), 0.0) {
+        for line in wrap_for_pts(
+            &auth,
+            FontRole::Bold,
+            9.2,
+            12.8,
+            FULL_W,
+            (0.118, 0.161, 0.231),
+            0.0,
+        ) {
             let _ = writeln!(
                 cur,
                 "BT {:.3} {:.3} {:.3} rg /{} {:.1} Tf 1 0 0 1 {MARGIN_X:.1} {y:.1} Tm ({}) Tj ET",
@@ -1838,7 +1912,15 @@ pub fn synthesize_pdf_from_canonical(canonical: &CanonicalFulltext) -> Result<Ve
             .filter_map(|a| a.affiliation.as_deref())
             .collect();
         if !affs.is_empty() {
-            for line in wrap_for_pts(&affs.join("; "), FontRole::Italic, 7.8, 10.6, FULL_W, slate, 0.0) {
+            for line in wrap_for_pts(
+                &affs.join("; "),
+                FontRole::Italic,
+                7.8,
+                10.6,
+                FULL_W,
+                slate,
+                0.0,
+            ) {
                 let _ = writeln!(
                     cur,
                     "BT {:.3} {:.3} {:.3} rg /{} {:.1} Tf 1 0 0 1 {MARGIN_X:.1} {y:.1} Tm ({}) Tj ET",
@@ -2017,10 +2099,7 @@ pub fn synthesize_pdf_from_canonical(canonical: &CanonicalFulltext) -> Result<Ve
     };
 
     enum BodyBlock {
-        SectionHead {
-            level: u8,
-            title: String,
-        },
+        SectionHead { level: u8, title: String },
         Paragraph(String),
     }
 
@@ -2189,8 +2268,8 @@ pub fn synthesize_pdf_from_canonical(canonical: &CanonicalFulltext) -> Result<Ve
             }
             for row in &tbl.rows {
                 for (j, cell) in row.iter().enumerate().take(cols) {
-                    let w =
-                        estimate_pdf_text_width(&sanitize_pdf_winansi(cell), 8.0, false, false) + 14.0;
+                    let w = estimate_pdf_text_width(&sanitize_pdf_winansi(cell), 8.0, false, false)
+                        + 14.0;
                     max_col_pts[j] = max_col_pts[j].max(w);
                 }
             }
@@ -2200,26 +2279,27 @@ pub fn synthesize_pdf_from_canonical(canonical: &CanonicalFulltext) -> Result<Ve
                 .map(|w| (w / total_wanted) * FULL_W)
                 .collect();
 
-            let wrap_row_cells = |cells: &[String], font: FontRole, size: f32| -> Vec<Vec<String>> {
-                (0..cols)
-                    .map(|j| {
-                        let txt = cells.get(j).map(String::as_str).unwrap_or("");
-                        let safe = sanitize_pdf_winansi(txt);
-                        let lines = wrap_words_by_pts(
-                            &safe,
-                            (col_widths[j] - 10.0).max(28.0),
-                            size,
-                            font.is_bold(),
-                            false,
-                        );
-                        if lines.is_empty() {
-                            vec![String::new()]
-                        } else {
-                            lines
-                        }
-                    })
-                    .collect()
-            };
+            let wrap_row_cells =
+                |cells: &[String], font: FontRole, size: f32| -> Vec<Vec<String>> {
+                    (0..cols)
+                        .map(|j| {
+                            let txt = cells.get(j).map(String::as_str).unwrap_or("");
+                            let safe = sanitize_pdf_winansi(txt);
+                            let lines = wrap_words_by_pts(
+                                &safe,
+                                (col_widths[j] - 10.0).max(28.0),
+                                size,
+                                font.is_bold(),
+                                false,
+                            );
+                            if lines.is_empty() {
+                                vec![String::new()]
+                            } else {
+                                lines
+                            }
+                        })
+                        .collect()
+                };
 
             let cap_lines = wrap_for_pts(&cap_full, FontRole::Bold, 8.6, 11.8, FULL_W, navy, 0.0);
             let hdr_wrapped = if !tbl.headers.is_empty() {
@@ -2413,8 +2493,15 @@ pub fn synthesize_pdf_from_canonical(canonical: &CanonicalFulltext) -> Result<Ve
                 Some(c) if !c.is_empty() => format!("{cap_prefix}. {c}"),
                 _ => cap_prefix.to_string(),
             };
-            let flines =
-                wrap_for_pts(&cap_full, FontRole::Regular, 8.3, 11.4, COL_W - 14.0, ink, 7.0);
+            let flines = wrap_for_pts(
+                &cap_full,
+                FontRole::Regular,
+                8.3,
+                11.4,
+                COL_W - 14.0,
+                ink,
+                7.0,
+            );
             let fbox_h = 6.0 + flines.iter().map(|l| l.leading).sum::<f32>() + 4.0;
             next_col_or_page(
                 &mut col,
@@ -2431,12 +2518,7 @@ pub fn synthesize_pdf_from_canonical(canonical: &CanonicalFulltext) -> Result<Ve
                 "q 0.973 0.980 0.988 rg {:.1} {fbot:.1} {COL_W:.1} {fbox_h:.1} re f \
                  0.5 w 0.796 0.835 0.882 RG {:.1} {fbot:.1} {COL_W:.1} {fbox_h:.1} re S \
                  {:.3} {:.3} {:.3} rg {:.1} {fbot:.1} 2.0 {fbox_h:.1} re f Q",
-                COL_X[col],
-                COL_X[col],
-                navy.0,
-                navy.1,
-                navy.2,
-                COL_X[col]
+                COL_X[col], COL_X[col], navy.0, navy.1, navy.2, COL_X[col]
             );
             y -= 5.0;
             for line in flines {
@@ -2471,10 +2553,7 @@ pub fn synthesize_pdf_from_canonical(canonical: &CanonicalFulltext) -> Result<Ve
         let _ = writeln!(
             cur,
             "BT {:.3} {:.3} {:.3} rg /F2 10.1 Tf 1 0 0 1 {:.1} {y:.1} Tm (References) Tj ET",
-            navy.0,
-            navy.1,
-            navy.2,
-            COL_X[col]
+            navy.0, navy.1, navy.2, COL_X[col]
         );
         y -= 13.8;
         let ry = y + 9.5;
@@ -2500,8 +2579,15 @@ pub fn synthesize_pdf_from_canonical(canonical: &CanonicalFulltext) -> Result<Ve
                     }
                 })
                 .unwrap_or_else(|| format!("[{}]", idx + 1));
-            let rlines =
-                wrap_for_pts(&r.text, FontRole::Serif, 7.8, 10.4, COL_W - 18.0, slate, 18.0);
+            let rlines = wrap_for_pts(
+                &r.text,
+                FontRole::Serif,
+                7.8,
+                10.4,
+                COL_W - 18.0,
+                slate,
+                18.0,
+            );
             let rh = rlines.iter().map(|l| l.leading).sum::<f32>();
             next_col_or_page(
                 &mut col,
@@ -2585,9 +2671,15 @@ pub fn synthesize_pdf_from_canonical(canonical: &CanonicalFulltext) -> Result<Ve
     .into_iter()
     .collect();
 
-    let short_title = fit_pdf_text_boundary(&sanitize_pdf_winansi(&canonical.title), 255.0, 7.3, false);
+    let short_title =
+        fit_pdf_text_boundary(&sanitize_pdf_winansi(&canonical.title), 255.0, 7.3, false);
     let header_doi = sanitize_pdf_winansi(canonical.doi.as_deref().unwrap_or(&journal_short));
-    let sample_pn_w = estimate_pdf_text_width(&format!("Page {total_pages} of {total_pages}"), 7.5, true, false);
+    let sample_pn_w = estimate_pdf_text_width(
+        &format!("Page {total_pages} of {total_pages}"),
+        7.5,
+        true,
+        false,
+    );
     let footer_max_w = (FULL_W - sample_pn_w - 18.0).max(220.0);
     let footer_colophon = fit_pdf_text_boundary(
         &sanitize_pdf_winansi(&canonical.provenance_note),
@@ -2946,9 +3038,8 @@ pub fn adapt_result_for_paperforge(
         let mut fulltext_path = None;
         if extract_pdf_markdown {
             if let Ok(canonical) = extract_canonical_from_pdf(&artifact.path, Some(&expected)) {
-                let dir = sidecar_dir.unwrap_or_else(|| {
-                    artifact.path.parent().unwrap_or_else(|| Path::new("."))
-                });
+                let dir = sidecar_dir
+                    .unwrap_or_else(|| artifact.path.parent().unwrap_or_else(|| Path::new(".")));
                 let stem = file_stem_or_key(&artifact.path, &expected);
                 let c_path = dir.join(format!("{stem}.canonical.json"));
                 let m_path = dir.join(format!("{stem}.md"));
@@ -2969,7 +3060,8 @@ pub fn adapt_result_for_paperforge(
         });
     }
 
-    let dir = sidecar_dir.unwrap_or_else(|| artifact.path.parent().unwrap_or_else(|| Path::new(".")));
+    let dir =
+        sidecar_dir.unwrap_or_else(|| artifact.path.parent().unwrap_or_else(|| Path::new(".")));
     let stem = file_stem_or_key(&artifact.path, &expected);
     let canonical = extract_canonical(&artifact.path, artifact.format, Some(&expected))?;
     let ensured = ensure_pdf(
@@ -3167,60 +3259,53 @@ fn export_bundle_core(
             blocks_raw_jsonl_path = Some(b_path);
         }
 
-        let (
-            pdf_path,
-            pdf_sha256,
-            pdf_origin,
-            pdf_engine,
-            synthesized_pdf_path,
-            verification,
-        ) = match art.format {
-            Format::Pdf => (
-                original_dest.clone(),
-                original_sha256.clone(),
-                PdfOrigin::NativePublisherPdf,
-                PdfSynthEngine::NativeExisting,
-                None,
-                art.verification.clone(),
-            ),
-            Format::JatsXml | Format::Html => {
-                let canonical = canonical_opt.as_ref().expect("extracted above");
-                let origin = if art.format == Format::JatsXml {
-                    PdfOrigin::SynthesizedFromJatsXml
-                } else {
-                    PdfOrigin::SynthesizedFromHtml
-                };
-                let pdf_dest = item_dir.join(format!("{stem}.rendered.pdf"));
-                let (pdf_bytes, engine) = if let Some(b_bytes) =
-                    browser_pdfs.and_then(|map| map.get(&idx))
-                {
-                    (b_bytes.clone(), PdfSynthEngine::BrowserPrintToPdf)
-                } else {
+        let (pdf_path, pdf_sha256, pdf_origin, pdf_engine, synthesized_pdf_path, verification) =
+            match art.format {
+                Format::Pdf => (
+                    original_dest.clone(),
+                    original_sha256.clone(),
+                    PdfOrigin::NativePublisherPdf,
+                    PdfSynthEngine::NativeExisting,
+                    None,
+                    art.verification.clone(),
+                ),
+                Format::JatsXml | Format::Html => {
+                    let canonical = canonical_opt.as_ref().expect("extracted above");
+                    let origin = if art.format == Format::JatsXml {
+                        PdfOrigin::SynthesizedFromJatsXml
+                    } else {
+                        PdfOrigin::SynthesizedFromHtml
+                    };
+                    let pdf_dest = item_dir.join(format!("{stem}.rendered.pdf"));
+                    let (pdf_bytes, engine) =
+                        if let Some(b_bytes) = browser_pdfs.and_then(|map| map.get(&idx)) {
+                            (b_bytes.clone(), PdfSynthEngine::BrowserPrintToPdf)
+                        } else {
+                            (
+                                synthesize_pdf_from_canonical(canonical)?,
+                                PdfSynthEngine::LopdfPureRust,
+                            )
+                        };
+                    let vref = merged_verify_ref(Some(&expected), canonical);
+                    let v = verify::verify_pdf_bytes(&pdf_bytes, &vref);
+                    if !v.ok {
+                        return Err(FetchError::Verification(format!(
+                            "synthesized PDF for {key} failed verify_pdf: {}",
+                            v.reason
+                        )));
+                    }
+                    write_atomic(&pdf_dest, &pdf_bytes)?;
+                    synthesized_pdf_count += 1;
                     (
-                        synthesize_pdf_from_canonical(canonical)?,
-                        PdfSynthEngine::LopdfPureRust,
+                        pdf_dest.clone(),
+                        sha256_hex(&pdf_bytes),
+                        origin,
+                        engine,
+                        Some(pdf_dest),
+                        v,
                     )
-                };
-                let vref = merged_verify_ref(Some(&expected), canonical);
-                let v = verify::verify_pdf_bytes(&pdf_bytes, &vref);
-                if !v.ok {
-                    return Err(FetchError::Verification(format!(
-                        "synthesized PDF for {key} failed verify_pdf: {}",
-                        v.reason
-                    )));
                 }
-                write_atomic(&pdf_dest, &pdf_bytes)?;
-                synthesized_pdf_count += 1;
-                (
-                    pdf_dest.clone(),
-                    sha256_hex(&pdf_bytes),
-                    origin,
-                    engine,
-                    Some(pdf_dest),
-                    v,
-                )
-            }
-        };
+            };
 
         let paperforge_ready = verification.ok;
         if paperforge_ready {
@@ -3233,11 +3318,10 @@ fn export_bundle_core(
 
         items.push(PaperForgeExportItem {
             key,
-            doi: res.doi.clone().or_else(|| {
-                canonical_opt
-                    .as_ref()
-                    .and_then(|c| c.doi.clone())
-            }),
+            doi: res
+                .doi
+                .clone()
+                .or_else(|| canonical_opt.as_ref().and_then(|c| c.doi.clone())),
             pmid: res.pmid.clone(),
             pmcid: res.pmcid.clone(),
             arxiv_id: res.arxiv_id.clone(),
@@ -3289,9 +3373,10 @@ fn export_bundle_core(
 /// a verified PDF path for Zotero `attach_pdf` (returns the existing path when
 /// already a PDF, or synthesizes `<stem>.pdf` when JATS XML / HTML).
 pub fn resolve_zotero_pdf_path(result: &PaperResult) -> Result<PathBuf> {
-    let art = result.artifact.as_ref().ok_or_else(|| {
-        FetchError::InvalidInput("PaperResult has no verified artifact".into())
-    })?;
+    let art = result
+        .artifact
+        .as_ref()
+        .ok_or_else(|| FetchError::InvalidInput("PaperResult has no verified artifact".into()))?;
     if art.format == Format::Pdf {
         return Ok(art.path.clone());
     }
@@ -3362,8 +3447,10 @@ impl XmlElement {
                     } else {
                         el.collect_text(out);
                     }
-                    if matches!(lname.as_str(), "surname" | "given-names" | "p" | "title" | "td" | "th")
-                        && !out.ends_with(char::is_whitespace)
+                    if matches!(
+                        lname.as_str(),
+                        "surname" | "given-names" | "p" | "title" | "td" | "th"
+                    ) && !out.ends_with(char::is_whitespace)
                     {
                         out.push(' ');
                     }
@@ -3602,10 +3689,9 @@ fn decode_xml_entities(s: &str) -> String {
                         .ok()
                         .and_then(char::from_u32)
                 }
-                _ if entity.starts_with('#') => entity[1..]
-                    .parse::<u32>()
-                    .ok()
-                    .and_then(char::from_u32),
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
                 _ => None,
             };
             if let Some(ch) = decoded {
@@ -3631,7 +3717,10 @@ fn find_child_ci<'a>(el: &'a XmlElement, name: &str) -> Option<&'a XmlElement> {
 }
 
 fn find_descendant_ci<'a>(el: &'a XmlElement, names: &[&str]) -> Option<&'a XmlElement> {
-    if names.iter().any(|n| el.local_name().eq_ignore_ascii_case(n)) {
+    if names
+        .iter()
+        .any(|n| el.local_name().eq_ignore_ascii_case(n))
+    {
         return Some(el);
     }
     for c in el.element_children() {
@@ -3875,13 +3964,20 @@ fn extract_jats_sec(
         match child.local_name().to_ascii_lowercase().as_str() {
             "p" | "disp-formula" | "formula" => {
                 push_jats_paragraph(
-                    child, &id, para_seq, &mut paragraphs, &mut content_order, None);
+                    child,
+                    &id,
+                    para_seq,
+                    &mut paragraphs,
+                    &mut content_order,
+                    None,
+                );
             }
             "list" => {
                 let ordered = child.attr("list-type").is_some_and(|t| {
                     t.eq_ignore_ascii_case("order") || t.eq_ignore_ascii_case("ordered")
                 });
-                for (idx, item) in child.element_children()
+                for (idx, item) in child
+                    .element_children()
                     .filter(|e| e.local_name().eq_ignore_ascii_case("list-item"))
                     .enumerate()
                 {
@@ -3891,13 +3987,24 @@ fn extract_jats_sec(
                         para_seq,
                         &mut paragraphs,
                         &mut content_order,
-                        Some(if ordered { format!("{}.", idx + 1) } else { "*".into() }),
+                        Some(if ordered {
+                            format!("{}.", idx + 1)
+                        } else {
+                            "*".into()
+                        }),
                     );
                 }
             }
             "statement" | "boxed-text" => {
                 extract_jats_nested_content(
-                    child, &id, para_seq, &mut paragraphs, &mut content_order, tables, figures);
+                    child,
+                    &id,
+                    para_seq,
+                    &mut paragraphs,
+                    &mut content_order,
+                    tables,
+                    figures,
+                );
             }
             "sec" => {
                 subsections.push(extract_jats_sec(
@@ -3968,19 +4075,15 @@ fn extract_jats_nested_content(
 ) {
     for child in parent.element_children() {
         match child.local_name().to_ascii_lowercase().as_str() {
-            "p" | "disp-formula" | "formula" => push_jats_paragraph(
-                child,
-                section_id,
-                para_seq,
-                paragraphs,
-                content_order,
-                None,
-            ),
+            "p" | "disp-formula" | "formula" => {
+                push_jats_paragraph(child, section_id, para_seq, paragraphs, content_order, None)
+            }
             "list" => {
                 let ordered = child.attr("list-type").is_some_and(|t| {
                     t.eq_ignore_ascii_case("order") || t.eq_ignore_ascii_case("ordered")
                 });
-                for (idx, item) in child.element_children()
+                for (idx, item) in child
+                    .element_children()
                     .filter(|e| e.local_name().eq_ignore_ascii_case("list-item"))
                     .enumerate()
                 {
@@ -3990,12 +4093,23 @@ fn extract_jats_nested_content(
                         para_seq,
                         paragraphs,
                         content_order,
-                        Some(if ordered { format!("{}.", idx + 1) } else { "*".into() }),
+                        Some(if ordered {
+                            format!("{}.", idx + 1)
+                        } else {
+                            "*".into()
+                        }),
                     );
                 }
             }
             "statement" | "boxed-text" => extract_jats_nested_content(
-                child, section_id, para_seq, paragraphs, content_order, tables, figures),
+                child,
+                section_id,
+                para_seq,
+                paragraphs,
+                content_order,
+                tables,
+                figures,
+            ),
             "table-wrap" => {
                 if let Some(tbl) = extract_jats_table_wrap(child, tables.len() + 1) {
                     tables.push(tbl);
@@ -4055,9 +4169,11 @@ fn extract_jats_table_wrap(tw: &XmlElement, seq: usize) -> Option<CanonicalTable
                     .map(|c| collapse_ws(&c.inner_text()))
                     .collect();
                 if !cells.is_empty() {
-                    if headers.is_empty() && rows.is_empty() && tr
-                        .element_children()
-                        .all(|c| c.local_name().eq_ignore_ascii_case("th"))
+                    if headers.is_empty()
+                        && rows.is_empty()
+                        && tr
+                            .element_children()
+                            .all(|c| c.local_name().eq_ignore_ascii_case("th"))
                     {
                         headers = cells;
                     } else {
@@ -4323,13 +4439,7 @@ impl PublisherHtmlProfile {
 
     fn container_selectors(self) -> &'static [&'static str] {
         match self {
-            Self::ScienceDirect => &[
-                "#body",
-                ".Body",
-                "article",
-                "main",
-                "body",
-            ],
+            Self::ScienceDirect => &["#body", ".Body", "article", "main", "body"],
             Self::Wiley => &[
                 "section.article-section__full",
                 ".article__body",
@@ -4387,9 +4497,15 @@ impl PublisherHtmlProfile {
 
     fn author_selectors(self) -> &'static [&'static str] {
         match self {
-            Self::ScienceDirect => &[".AuthorGroups .author .given-name, .AuthorGroups .author .surname", ".author-group .text"],
+            Self::ScienceDirect => &[
+                ".AuthorGroups .author .given-name, .AuthorGroups .author .surname",
+                ".author-group .text",
+            ],
             Self::Wiley => &[".loa-authors .author-name", ".accordion-tabbed__tab-mobile"],
-            Self::SpringerNature => &[".c-article-author-list a[data-test=\"author-name\"]", ".c-article-author-list .c-article-author-list__item"],
+            Self::SpringerNature => &[
+                ".c-article-author-list a[data-test=\"author-name\"]",
+                ".c-article-author-list .c-article-author-list__item",
+            ],
             Self::Bmj => &[".highwire-citation-author"],
             Self::OxfordAcademic => &[".al-author-name .linked-name"],
             Self::Lww => &[".ejp-author-name"],
@@ -4409,22 +4525,34 @@ fn detect_publisher_html_profile(doc: &Html, source_url: Option<&str>) -> Publis
             }
         }
     }
-    if hint.contains("sciencedirect.com") || first_selector_text(doc, ".AuthorGroups, #abstracts .abstract").is_some() {
+    if hint.contains("sciencedirect.com")
+        || first_selector_text(doc, ".AuthorGroups, #abstracts .abstract").is_some()
+    {
         return PublisherHtmlProfile::ScienceDirect;
     }
-    if hint.contains("onlinelibrary.wiley.com") || first_selector_text(doc, ".citation__title, .article-section__content").is_some() {
+    if hint.contains("onlinelibrary.wiley.com")
+        || first_selector_text(doc, ".citation__title, .article-section__content").is_some()
+    {
         return PublisherHtmlProfile::Wiley;
     }
-    if hint.contains("link.springer.com") || hint.contains("nature.com") || hint.contains("biomedcentral.com") || first_selector_text(doc, ".c-article-title, .c-article-body").is_some() {
+    if hint.contains("link.springer.com")
+        || hint.contains("nature.com")
+        || hint.contains("biomedcentral.com")
+        || first_selector_text(doc, ".c-article-title, .c-article-body").is_some()
+    {
         return PublisherHtmlProfile::SpringerNature;
     }
     if hint.contains("bmj.com") || first_selector_text(doc, ".highwire-cite-title").is_some() {
         return PublisherHtmlProfile::Bmj;
     }
-    if hint.contains("academic.oup.com") || first_selector_text(doc, ".wi-article-title").is_some() {
+    if hint.contains("academic.oup.com") || first_selector_text(doc, ".wi-article-title").is_some()
+    {
         return PublisherHtmlProfile::OxfordAcademic;
     }
-    if hint.contains("journals.lww.com") || hint.contains("ovid.com") || first_selector_text(doc, ".ejp-article-title").is_some() {
+    if hint.contains("journals.lww.com")
+        || hint.contains("ovid.com")
+        || first_selector_text(doc, ".ejp-article-title").is_some()
+    {
         return PublisherHtmlProfile::Lww;
     }
     if hint.contains("boneandjoint.org.uk") || first_selector_text(doc, ".bjj-article").is_some() {
@@ -4466,13 +4594,10 @@ fn extract_json_ld_metadata(doc: &Html) -> JsonLdMeta {
             _ => continue,
         };
         for item in candidates {
-            let is_article = item
-                .get("@type")
-                .and_then(|t| t.as_str())
-                .is_some_and(|t| {
-                    let tl = t.to_ascii_lowercase();
-                    tl.contains("article") || tl.contains("scholarly")
-                });
+            let is_article = item.get("@type").and_then(|t| t.as_str()).is_some_and(|t| {
+                let tl = t.to_ascii_lowercase();
+                tl.contains("article") || tl.contains("scholarly")
+            });
             if !is_article && item.get("headline").is_none() {
                 continue;
             }
@@ -4565,7 +4690,10 @@ fn extract_json_ld_metadata(doc: &Html) -> JsonLdMeta {
     out
 }
 
-fn extract_publisher_dom_authors(doc: &Html, profile: PublisherHtmlProfile) -> Vec<CanonicalAuthor> {
+fn extract_publisher_dom_authors(
+    doc: &Html,
+    profile: PublisherHtmlProfile,
+) -> Vec<CanonicalAuthor> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for sel_str in profile.author_selectors() {
@@ -4825,7 +4953,9 @@ fn is_reference_container(el: ElementRef<'_>) -> bool {
         el.value().attr("id").unwrap_or("")
     )
     .to_ascii_lowercase();
-    class_id.contains("reference") || class_id.contains("ref-list") || class_id.contains("bibliography")
+    class_id.contains("reference")
+        || class_id.contains("ref-list")
+        || class_id.contains("bibliography")
 }
 
 fn is_abstract_container(el: ElementRef<'_>) -> bool {
@@ -5122,7 +5252,11 @@ fn fit_pdf_text_boundary(s: &str, max_pts: f32, size: f32, is_bold: bool) -> Str
             last_boundary = idx;
         }
     }
-    let cut = if last_boundary > 0 { last_boundary } else { best_end };
+    let cut = if last_boundary > 0 {
+        last_boundary
+    } else {
+        best_end
+    };
     format!("{}...", s[..cut].trim_end())
 }
 
@@ -5181,7 +5315,12 @@ fn render_html_numbered_section_editorial(
             render_paragraph(out, p, lead_marked);
         }
         for (idx, sub) in sec.subsections.iter().enumerate() {
-            render_html_numbered_section_editorial(out, sub, &format!("{prefix}.{}", idx + 1), lead_marked);
+            render_html_numbered_section_editorial(
+                out,
+                sub,
+                &format!("{prefix}.{}", idx + 1),
+                lead_marked,
+            );
         }
     } else {
         for item in &sec.content_order {
@@ -5193,7 +5332,12 @@ fn render_html_numbered_section_editorial(
                 }
                 SectionItem::Subsection(i) => {
                     if let Some(sub) = sec.subsections.get(i) {
-                        render_html_numbered_section_editorial(out, sub, &format!("{prefix}.{}", i + 1), lead_marked);
+                        render_html_numbered_section_editorial(
+                            out,
+                            sub,
+                            &format!("{prefix}.{}", i + 1),
+                            lead_marked,
+                        );
                     }
                 }
             }
@@ -5456,7 +5600,10 @@ fn split_leading_ref_number(line: &str) -> (Option<String>, String) {
         if let Some(close) = rest.find(']') {
             let num = rest[..close].trim();
             if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
-                return (Some(format!("[{num}]")), rest[close + 1..].trim().to_string());
+                return (
+                    Some(format!("[{num}]")),
+                    rest[close + 1..].trim().to_string(),
+                );
             }
         }
     }
@@ -5526,7 +5673,7 @@ fn sanitize_pdf_winansi(s: &str) -> String {
             '\u{03B9}' => out.push_str("iota"),
             '\u{03BA}' => out.push_str("kappa"),
             '\u{03BB}' => out.push_str("lambda"),
-            '\u{03BC}' | '\u{00B5}' => out.push_str("u"),
+            '\u{03BC}' | '\u{00B5}' => out.push('u'),
             '\u{03BD}' => out.push_str("nu"),
             '\u{03BE}' => out.push_str("xi"),
             '\u{03BF}' => out.push_str("omicron"),
@@ -5630,7 +5777,12 @@ fn build_provenance_note(format: Format, doi: Option<&str>, pmcid: Option<&str>)
 
 fn fallback_title(expected: Option<&PaperRef>) -> String {
     expected
-        .and_then(|p| p.title.clone().or_else(|| p.doi.clone()).or_else(|| p.pmcid.clone()))
+        .and_then(|p| {
+            p.title
+                .clone()
+                .or_else(|| p.doi.clone())
+                .or_else(|| p.pmcid.clone())
+        })
         .unwrap_or_else(|| "Untitled Research Article".into())
 }
 
@@ -5978,9 +6130,7 @@ mod tests {
         assert!(md.contains("| Field | Sensitivity | Specificity |"));
         assert!(md.contains("1. First screening step."));
         assert!(md.contains("2. Second screening step."));
-        assert!(
-            md.find("First screening step").unwrap() < md.find("Clinical Motivation").unwrap()
-        );
+        assert!(md.find("First screening step").unwrap() < md.find("Clinical Motivation").unwrap());
         assert!(
             md.find("Clinical Motivation").unwrap()
                 < md.find("Follow-up after subsection").unwrap()
@@ -6023,7 +6173,9 @@ mod tests {
         let html = sample_html();
         let paper = PaperRef {
             doi: Some("10.1302/0301-620x.107b3.bjj-2024-0911".into()),
-            title: Some("Cartilage Degeneration After Anterior Cruciate Ligament Reconstruction".into()),
+            title: Some(
+                "Cartilage Degeneration After Anterior Cruciate Ligament Reconstruction".into(),
+            ),
             ..Default::default()
         };
         assert!(verify::verify_html_bytes(html.as_bytes(), &paper).ok);
@@ -6031,7 +6183,10 @@ mod tests {
         let canonical = extract_canonical_from_html(html.as_bytes(), Some(&paper)).unwrap();
         assert_eq!(canonical.source_format, Format::Html);
         assert_eq!(canonical.authors.len(), 2);
-        assert_eq!(canonical.journal.as_deref(), Some("The Bone & Joint Journal"));
+        assert_eq!(
+            canonical.journal.as_deref(),
+            Some("The Bone & Joint Journal")
+        );
         assert_eq!(canonical.year, Some(2025));
         assert!(canonical.abstract_text.is_some());
         assert!(canonical.sections.len() >= 3);
@@ -6132,14 +6287,12 @@ mod tests {
         assert_eq!(item0.pdf_origin, PdfOrigin::SynthesizedFromJatsXml);
         assert_eq!(item0.pdf_engine, PdfSynthEngine::LopdfPureRust);
         assert!(item0.pdf_path.is_file());
-        assert!(
-            item0
-                .pdf_path
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .ends_with(".rendered.pdf")
-        );
+        assert!(item0
+            .pdf_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".rendered.pdf"));
         assert!(item0.zotero_attach_path.is_file());
         assert!(item0.canonical_json_path.as_ref().unwrap().is_file());
         assert!(item0.fulltext_md_path.as_ref().unwrap().is_file());
@@ -6157,7 +6310,11 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(check0.ok, "on-disk JATS PDF verification failed: {:?}", check0);
+        assert!(
+            check0.ok,
+            "on-disk JATS PDF verification failed: {:?}",
+            check0
+        );
 
         let item1 = &bundle.items[1];
         assert_eq!(item1.original_format, Format::Html);
@@ -6170,11 +6327,18 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(check1.ok, "on-disk HTML PDF verification failed: {:?}", check1);
+        assert!(
+            check1.ok,
+            "on-disk HTML PDF verification failed: {:?}",
+            check1
+        );
 
         // Verify FormatAdaptationInfo projection matches PaperResult::format_info
         let info = item0.to_format_adaptation_info();
-        assert_eq!(info.pdf_origin.as_deref(), Some("synthesized_from_jats_xml"));
+        assert_eq!(
+            info.pdf_origin.as_deref(),
+            Some("synthesized_from_jats_xml")
+        );
         assert!(info.paperforge_ready);
         assert_eq!(info.si_paths.len(), 1);
 
@@ -6219,13 +6383,24 @@ mod tests {
             Some("https://www.sciencedirect.com/science/article/pii/S0720048X2500001X"),
         )
         .unwrap();
-        assert_eq!(canonical.title, "Automated Quantitative Knee Cartilage T2 Mapping");
-        assert_eq!(canonical.doi.as_deref(), Some("10.1016/j.ejrad.2025.111222"));
-        assert_eq!(canonical.journal.as_deref(), Some("European Journal of Radiology"));
+        assert_eq!(
+            canonical.title,
+            "Automated Quantitative Knee Cartilage T2 Mapping"
+        );
+        assert_eq!(
+            canonical.doi.as_deref(),
+            Some("10.1016/j.ejrad.2025.111222")
+        );
+        assert_eq!(
+            canonical.journal.as_deref(),
+            Some("European Journal of Radiology")
+        );
         assert_eq!(canonical.year, Some(2025));
         assert_eq!(canonical.authors.len(), 1);
         assert_eq!(canonical.authors[0].affiliation.as_deref(), Some("ZJU"));
-        assert!(canonical.sections[0].paragraphs[0].text.contains("$R_2 = 1 / T_2$"));
+        assert!(canonical.sections[0].paragraphs[0]
+            .text
+            .contains("$R_2 = 1 / T_2$"));
         let md = render_markdown(&canonical);
         assert!(!md.contains("Should be stripped as noise"));
         assert!(!md.contains("Institutional banner noise"));
@@ -6275,7 +6450,11 @@ mod tests {
         let canonical = extract_canonical_from_jats(SAMPLE_JATS.as_bytes(), Some(&paper)).unwrap();
         let rendered = render_journal_pdf_bytes(&canonical, None).await.unwrap();
         assert_eq!(rendered.engine, PdfSynthEngine::LopdfPureRust);
-        assert!(rendered.verification.ok, "journal PDF verify failed: {:?}", rendered.verification);
+        assert!(
+            rendered.verification.ok,
+            "journal PDF verify failed: {:?}",
+            rendered.verification
+        );
         assert!(rendered.verification.has_text);
         assert!(rendered.filename.ends_with(".rendered.pdf"));
 
@@ -6285,9 +6464,8 @@ mod tests {
         assert!(printable.contains("class=\"masthead\""));
         let mut with_figure = canonical.clone();
         with_figure.figures[0].graphic_href = Some("https://example.org/figure.png".into());
-        assert!(render_printable_html(&with_figure).contains(
-            "<img src=\"https://example.org/figure.png\""
-        ));
+        assert!(render_printable_html(&with_figure)
+            .contains("<img src=\"https://example.org/figure.png\""));
         assert!(printable.contains("class=\"abstract-box\""));
         assert!(printable.contains("class=\"article-columns\""));
         assert!(printable.contains("class=\"table-block\""));
@@ -6301,11 +6479,16 @@ mod tests {
         let doc = lopdf::Document::load_mem(&rendered.bytes).unwrap();
         let all_pages: Vec<u32> = doc.get_pages().keys().copied().collect();
         let extracted = doc.extract_text(&all_pages).unwrap();
-        assert!(extracted.contains("PMC11998877"), "missing full PMCID in Tier B PDF: {extracted}");
+        assert!(
+            extracted.contains("PMC11998877"),
+            "missing full PMCID in Tier B PDF: {extracted}"
+        );
 
         let tmp = tempdir().unwrap();
         let out_pdf = tmp.path().join("journal_preview.pdf");
-        let saved = render_journal_pdf_to_path(&canonical, &out_pdf, None).await.unwrap();
+        let saved = render_journal_pdf_to_path(&canonical, &out_pdf, None)
+            .await
+            .unwrap();
         assert!(out_pdf.is_file());
         assert_eq!(saved.sha256, rendered.sha256);
     }

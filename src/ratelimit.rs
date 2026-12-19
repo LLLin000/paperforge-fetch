@@ -86,11 +86,7 @@ impl RateLimiters {
             .expect("host interval map poisoned")
             .get(host)
             .copied();
-        let adaptive_extra = state
-            .pacing
-            .lock()
-            .expect("pacing poisoned")
-            .extra_interval;
+        let adaptive_extra = state.pacing.lock().expect("pacing poisoned").extra_interval;
 
         // Loopback/local hosts skip artificial static pacing unless an explicit
         // per-host floor or adaptive 429 backoff is active.
@@ -109,7 +105,8 @@ impl RateLimiters {
             }
         };
 
-        base.saturating_add(adaptive_extra).min(MAX_ADAPTIVE_INTERVAL)
+        base.saturating_add(adaptive_extra)
+            .min(MAX_ADAPTIVE_INTERVAL)
     }
 
     fn host_state(&self, host: &str) -> Arc<HostState> {
@@ -336,7 +333,11 @@ impl RateLimiters {
         let mut guard = state.cooldown.lock().expect("cooldown poisoned");
         let was_blocked = guard.until.take().is_some();
         guard.reason.clear();
-        state.pacing.lock().expect("pacing poisoned").consecutive_blocks = 0;
+        state
+            .pacing
+            .lock()
+            .expect("pacing poisoned")
+            .consecutive_blocks = 0;
         was_blocked
     }
 
@@ -394,10 +395,14 @@ mod tests {
             Duration::from_secs(60),
             "403 challenge",
         );
-        assert!(limiter.cooldown_remaining("onlinelibrary.wiley.com").is_some());
+        assert!(limiter
+            .cooldown_remaining("onlinelibrary.wiley.com")
+            .is_some());
         assert_eq!(limiter.active_cooldowns().len(), 1);
         assert!(limiter.unblock_host("onlinelibrary.wiley.com"));
-        assert!(limiter.cooldown_remaining("onlinelibrary.wiley.com").is_none());
+        assert!(limiter
+            .cooldown_remaining("onlinelibrary.wiley.com")
+            .is_none());
         assert!(limiter.active_cooldowns().is_empty());
     }
 
@@ -420,7 +425,10 @@ mod tests {
         let limiter = RateLimiters::new(8, 2, Duration::from_millis(150));
         limiter.record_rate_limit("api.elsevier.com", None);
         assert!(limiter.adaptive_backoff("api.elsevier.com") >= Duration::from_millis(500));
-        assert_eq!(limiter.adaptive_backoff("link.springer.com"), Duration::ZERO);
+        assert_eq!(
+            limiter.adaptive_backoff("link.springer.com"),
+            Duration::ZERO
+        );
 
         for _ in 0..18 {
             limiter.record_success("api.elsevier.com");

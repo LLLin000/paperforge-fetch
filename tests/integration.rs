@@ -1,3 +1,5 @@
+#![allow(clippy::field_reassign_with_default)]
+
 use paperforge_fetch::config::Config;
 use paperforge_fetch::domain::{OutcomeStatus, PaperRef, ProviderId};
 use paperforge_fetch::router::Fetcher;
@@ -170,6 +172,7 @@ fn config_for(server: &MockServer, temp: &TempDir) -> Config {
     cfg.route_timeout = Duration::from_secs(3);
     cfg.automated_deadline = Duration::from_secs(6);
     cfg.max_download_bytes = 10 * 1024 * 1024;
+    cfg.publisher_direct_enabled = false;
     cfg
 }
 

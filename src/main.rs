@@ -361,8 +361,22 @@ enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    let worker = std::thread::Builder::new()
+        .name("paperforge-main".to_string())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("build tokio runtime");
+            runtime.block_on(main_async())
+        })
+        .expect("spawn main worker");
+    worker.join().unwrap_or(ExitCode::FAILURE)
+}
+
+async fn main_async() -> ExitCode {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
     tracing_subscriber::fmt()
@@ -401,8 +415,7 @@ fn load_saved_config_env() {
         if let Some((k, v)) = trimmed.split_once('=') {
             let key = k.trim();
             let val = v.trim();
-            if !key.is_empty() && !is_forbidden_secret_key(key) && std::env::var_os(key).is_none()
-            {
+            if !key.is_empty() && !is_forbidden_secret_key(key) && std::env::var_os(key).is_none() {
                 std::env::set_var(key, val);
             }
         }
@@ -436,7 +449,8 @@ fn write_config_env_kv(data_dir: &Path, updates: &[(&str, String)]) -> Result<Pa
         }
         map.insert((*k).to_string(), v.clone());
     }
-    let mut out = String::from("# PaperForge-fetch non-secret preferences (never stores passwords)\n");
+    let mut out =
+        String::from("# PaperForge-fetch non-secret preferences (never stores passwords)\n");
     for (k, v) in map {
         out.push_str(&format!("{k}={v}\n"));
     }
@@ -689,19 +703,21 @@ async fn run() -> Result<()> {
                 let path = file.ok_or_else(|| {
                     FetchError::InvalidInput("batch requires <FILE> or --resume <JOB_ID>".into())
                 })?;
-                let papers = read_inputs_universal(Vec::new(), Some(&path), fetcher.config()).await?;
+                let papers =
+                    read_inputs_universal(Vec::new(), Some(&path), fetcher.config()).await?;
                 if papers.is_empty() {
                     fetcher.shutdown().await;
-                    return Err(FetchError::InvalidInput("no papers parsed from input".into()));
+                    return Err(FetchError::InvalidInput(
+                        "no papers parsed from input".into(),
+                    ));
                 }
                 let opts = FetchOptions {
                     interactive_manual: interactive,
                     cache_tier_hint: CacheTier::ColdNetwork,
                     ..Default::default()
                 };
-                let (summary, results) = fetcher
-                    .fetch_batch_job(job_id, name, papers, opts)
-                    .await?;
+                let (summary, results) =
+                    fetcher.fetch_batch_job(job_id, name, papers, opts).await?;
                 eprintln!(
                     "batch job={} total={} ready={} failed={} manual_required={}",
                     summary.job_id,
@@ -770,7 +786,11 @@ async fn run() -> Result<()> {
                     }
                 }
                 std::fs::write(out_path, lines.join("\n"))?;
-                eprintln!("wrote {} identifiers to {}", lines.len(), out_path.display());
+                eprintln!(
+                    "wrote {} identifiers to {}",
+                    lines.len(),
+                    out_path.display()
+                );
             }
             if json {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -792,7 +812,9 @@ async fn run() -> Result<()> {
                         "{:>2}. [{:?}] ({}) {} | {}",
                         i + 1,
                         hit.availability,
-                        hit.year.map(|y| y.to_string()).unwrap_or_else(|| "?".into()),
+                        hit.year
+                            .map(|y| y.to_string())
+                            .unwrap_or_else(|| "?".into()),
                         id,
                         hit.title
                     );
@@ -847,7 +869,8 @@ async fn run() -> Result<()> {
                 let resp = conn.send(&req).await?;
                 if !resp.ok {
                     return Err(FetchError::Provider(
-                        resp.error.unwrap_or_else(|| "daemon jobs command failed".into()),
+                        resp.error
+                            .unwrap_or_else(|| "daemon jobs command failed".into()),
                     ));
                 }
                 let val = resp.result.unwrap_or_default();
@@ -883,9 +906,9 @@ async fn run() -> Result<()> {
                     let jid = job_id.ok_or_else(|| {
                         FetchError::InvalidInput("jobs status requires --job-id".into())
                     })?;
-                    let sum = mgr
-                        .get_summary(&jid)
-                        .ok_or_else(|| FetchError::InvalidInput(format!("unknown job_id: {jid}")))?;
+                    let sum = mgr.get_summary(&jid).ok_or_else(|| {
+                        FetchError::InvalidInput(format!("unknown job_id: {jid}"))
+                    })?;
                     println!("{}", serde_json::to_string_pretty(&sum)?);
                 }
                 "pause" | "resume" | "cancel" | "retry-failed" | "retry_failed" => {
@@ -946,7 +969,10 @@ async fn run() -> Result<()> {
             for m in &resolved {
                 by_key.insert(m.query_key.clone(), CitationRecord::from(m));
                 if let Some(d) = &m.doi {
-                    by_key.insert(format!("doi:{}", d.to_ascii_lowercase()), CitationRecord::from(m));
+                    by_key.insert(
+                        format!("doi:{}", d.to_ascii_lowercase()),
+                        CitationRecord::from(m),
+                    );
                 }
             }
             let records: Vec<CitationRecord> = refs
@@ -1014,9 +1040,13 @@ async fn run() -> Result<()> {
             } else {
                 None
             };
-            let bundle =
-                format_adapter::export_for_paperforge_with_options(&results, &bundle_dir, &opts, bm)
-                    .await?;
+            let bundle = format_adapter::export_for_paperforge_with_options(
+                &results,
+                &bundle_dir,
+                &opts,
+                bm,
+            )
+            .await?;
             fetcher.shutdown().await;
             if json {
                 println!("{}", serde_json::to_string_pretty(&bundle)?);
@@ -1047,7 +1077,12 @@ async fn run() -> Result<()> {
                 let out_path = out.unwrap_or_else(|| target_path.with_extension("journal.pdf"));
                 if browser_pdf {
                     let fetcher = Fetcher::new(config)?;
-                    (canonical, out_path, Some(fetcher.browser_manager().clone()), Some(fetcher))
+                    (
+                        canonical,
+                        out_path,
+                        Some(fetcher.browser_manager().clone()),
+                        Some(fetcher),
+                    )
                 } else {
                     (canonical, out_path, None, None)
                 }
@@ -1156,9 +1191,11 @@ async fn run() -> Result<()> {
             if ensure_pdf {
                 updates.push(("PAPERFORGE_FETCH_ENSURE_PDF", "1".into()));
             }
-            let matched_preset = school
-                .as_deref()
-                .and_then(|q| institution::search_school_presets(Some(q)).into_iter().next());
+            let matched_preset = school.as_deref().and_then(|q| {
+                institution::search_school_presets(Some(q))
+                    .into_iter()
+                    .next()
+            });
             if let Some(preset) = &matched_preset {
                 updates.push(("PAPERFORGE_FETCH_INSTITUTION_ENABLED", "1".into()));
                 updates.push(("PAPERFORGE_FETCH_SCHOOL_ID", preset.id.clone()));
@@ -1202,7 +1239,10 @@ async fn run() -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
             } else {
-                println!("Initialized PaperForge-fetch preferences -> {}", env_path.display());
+                println!(
+                    "Initialized PaperForge-fetch preferences -> {}",
+                    env_path.display()
+                );
                 if let Some(p) = matched_preset {
                     println!("Configured school preset: {} ({})", p.name, p.webvpn_base);
                 } else {
@@ -1280,7 +1320,7 @@ async fn run() -> Result<()> {
             fetcher.shutdown().await;
             Ok(())
         }
-        Command::Doctor { json } => doctor(json).await,
+        Command::Doctor { json } => Box::pin(doctor(json)).await,
         Command::Daemon {
             listen,
             ui_port,
@@ -1390,9 +1430,7 @@ async fn run() -> Result<()> {
             daemon_addr,
             json,
         } => {
-            let paper = doi
-                .as_deref()
-                .and_then(|d| PaperRef::parse_input(d).ok());
+            let paper = doi.as_deref().and_then(|d| PaperRef::parse_input(d).ok());
             if use_daemon {
                 let mut conn = DaemonConnection::connect(&daemon_addr).await?;
                 let resp = conn
@@ -1538,14 +1576,12 @@ async fn run() -> Result<()> {
                 let mut domains = vec![host.clone()];
                 let parts: Vec<&str> = host.split('.').collect();
                 if parts.len() >= 2 {
-                    let parent =
-                        format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+                    let parent = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
                     if !domains.contains(&parent) {
                         domains.push(parent);
                     }
                 }
-                let profile_dir =
-                    profile_dir.unwrap_or_else(|| config.browser_profile_dir());
+                let profile_dir = profile_dir.unwrap_or_else(|| config.browser_profile_dir());
                 let cookies = paperforge_fetch::browser::interactive_publisher_login(
                     &profile_dir,
                     browser_executable.as_deref(),
@@ -1560,8 +1596,7 @@ async fn run() -> Result<()> {
                 }
                 let cookie_count = cookies.len();
                 let vault_path = config.session_vault_path();
-                let vault =
-                    paperforge_fetch::session_vault::SessionVault::open(vault_path)?;
+                let vault = paperforge_fetch::session_vault::SessionVault::open(vault_path)?;
                 let summary = vault.upsert_publisher_cookies(
                     &publisher_label,
                     &publisher_label,
@@ -1749,7 +1784,10 @@ async fn read_inputs_universal(
         raw_items.extend(batch.items);
     }
 
-    if raw_items.iter().any(|it| !it.has_primary_id() && it.title.is_some()) {
+    if raw_items
+        .iter()
+        .any(|it| !it.has_primary_id() && it.title.is_some())
+    {
         if let Ok(pctx) = build_provider_context(config) {
             for item in &mut raw_items {
                 if !item.has_primary_id() && item.title.is_some() {
@@ -1911,10 +1949,7 @@ fn print_results(results: Vec<PaperResult>, jsonl: bool) -> Result<()> {
                 }
             }
             if let Some(guide) = &result.manual_download {
-                println!(
-                    "  [HOW TO GET] {} — {}",
-                    guide.reason_kind, guide.summary
-                );
+                println!("  [HOW TO GET] {} — {}", guide.reason_kind, guide.summary);
                 println!("  open: {}", guide.open_url);
                 for alt in &guide.alternate_urls {
                     println!("  try:  {alt}");
@@ -1990,8 +2025,23 @@ async fn attach_results_to_zotero(
 
 async fn doctor(json: bool) -> Result<()> {
     let config = Config::from_env()?;
-    let ledger_ok = Ledger::open(&config.ledger_path()).is_ok();
-    let output_dir_ok = std::fs::create_dir_all(&config.output_dir).is_ok();
+    let data_dir_result = std::fs::create_dir_all(&config.data_dir);
+    let data_dir_ok = data_dir_result.is_ok();
+    let data_dir_error = data_dir_result.err().map(|error| error.to_string());
+    let (ledger_ok, ledger_error) = if data_dir_ok {
+        match Ledger::open(&config.ledger_path()) {
+            Ok(_) => (true, None),
+            Err(error) => (false, Some(error.to_string())),
+        }
+    } else {
+        (
+            false,
+            Some("data directory could not be created".to_string()),
+        )
+    };
+    let output_dir_result = std::fs::create_dir_all(&config.output_dir);
+    let output_dir_ok = output_dir_result.is_ok();
+    let output_dir_error = output_dir_result.err().map(|error| error.to_string());
     let client = paperforge_fetch::http::build_client_with_config(&config)?;
     let institution = InstitutionClient::new(&config)?;
     let webvpn_probe = if config.institution_enabled
@@ -2020,12 +2070,16 @@ async fn doctor(json: bool) -> Result<()> {
         Err(error) => serde_json::json!({"reachable": false, "error": error.to_string()}),
     };
     let report = serde_json::json!({
-        "ok": ledger_ok && output_dir_ok,
+        "ok": data_dir_ok && ledger_ok && output_dir_ok,
         "version": env!("CARGO_PKG_VERSION"),
         "output_dir": config.output_dir,
         "data_dir": config.data_dir,
+        "data_dir_ok": data_dir_ok,
+        "data_dir_error": data_dir_error,
         "output_dir_ok": output_dir_ok,
+        "output_dir_error": output_dir_error,
         "ledger_ok": ledger_ok,
+        "ledger_error": ledger_error,
         "session_vault_path": config.session_vault_path(),
         "school_id": config.school_id,
         "school_name": config.school_name,

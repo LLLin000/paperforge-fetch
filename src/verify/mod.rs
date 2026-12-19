@@ -19,7 +19,31 @@ pub fn verify_pdf(path: &Path, expected: &PaperRef) -> Verification {
     verify_pdf_bytes(&bytes, expected)
 }
 
+/// Like [`verify_pdf`], with the candidate download URL available as an
+/// identity hint. Used only when the caller supplied a DOI but no title and
+/// the PDF's text-layer lacks a printed DOI (common for older OA PDFs).
+/// Body completeness checks stay identical; a wrong-title preview still fails.
+pub fn verify_pdf_with_source_url(
+    path: &Path,
+    expected: &PaperRef,
+    source_url: Option<&str>,
+) -> Verification {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => return fail(format!("cannot read file: {e}"), 0),
+    };
+    verify_pdf_bytes_impl(&bytes, expected, source_url)
+}
+
 pub fn verify_pdf_bytes(bytes: &[u8], expected: &PaperRef) -> Verification {
+    verify_pdf_bytes_impl(bytes, expected, None)
+}
+
+fn verify_pdf_bytes_impl(
+    bytes: &[u8],
+    expected: &PaperRef,
+    source_url: Option<&str>,
+) -> Verification {
     if !crate::domain::looks_like_pdf(bytes) {
         return fail("not a PDF".into(), 0);
     }
@@ -49,35 +73,67 @@ pub fn verify_pdf_bytes(bytes: &[u8], expected: &PaperRef) -> Verification {
         },
         None => String::new(),
     };
-    let combined = if second.is_empty() { first.clone() } else { format!("{first} {second}") };
+    let combined = if second.is_empty() {
+        first.clone()
+    } else {
+        format!("{first} {second}")
+    };
     let head: String = first.chars().take(FIRST_PAGE_CHARS).collect();
     if looks_like_supporting(&head) {
         return Verification {
-            ok: false, reason: "supporting information / supplementary material detected".into(),
-            pages, title_match: None, has_text: true,
+            ok: false,
+            reason: "supporting information / supplementary material detected".into(),
+            pages,
+            title_match: None,
+            has_text: true,
         };
     }
     if looks_like_template_document(&head) && !identifier_present(&combined, expected) {
         return Verification {
-            ok: false, reason: "publisher author/permission template document detected".into(),
-            pages, title_match: Some(false), has_text: true,
+            ok: false,
+            reason: "publisher author/permission template document detected".into(),
+            pages,
+            title_match: Some(false),
+            has_text: true,
         };
     }
-    let title_match = expected.title.as_ref().map(|title| title_matches(&combined, title));
+    let title_match = expected
+        .title
+        .as_ref()
+        .map(|title| title_matches(&combined, title));
     let identity_ok = if expected.title.is_some() {
         title_match == Some(true)
+    } else if identifier_present(&combined, expected) {
+        true
     } else {
-        identifier_present(&combined, expected)
+        expected
+            .doi
+            .as_deref()
+            .is_some_and(|doi| source_url_contains_doi(source_url, doi))
     };
     if !identity_ok {
         return Verification {
             ok: false,
-            reason: if expected.title.is_some() { "title mismatch" } else { "expected identifier required" }.into(),
-            pages, title_match, has_text: true,
+            reason: if expected.title.is_some() {
+                "title mismatch"
+            } else {
+                "expected identifier required"
+            }
+            .into(),
+            pages,
+            title_match,
+            has_text: true,
         };
     }
-    let body_marker = ["introduction", "methods", "results", "discussion", "references"]
-        .iter().any(|marker| contains_word(&first, marker) || contains_word(&second, marker));
+    let body_marker = [
+        "introduction",
+        "methods",
+        "results",
+        "discussion",
+        "references",
+    ]
+    .iter()
+    .any(|marker| contains_word(&first, marker) || contains_word(&second, marker));
     let complete = if pages >= 2 {
         let body_chars = second.chars().filter(|c| c.is_alphanumeric()).count();
         body_chars >= 120 || body_marker
@@ -89,13 +145,19 @@ pub fn verify_pdf_bytes(bytes: &[u8], expected: &PaperRef) -> Verification {
     };
     if !complete {
         return Verification {
-            ok: false, reason: "PDF appears to be a first-page preview, not full text".into(),
-            pages, title_match, has_text: true,
+            ok: false,
+            reason: "PDF appears to be a first-page preview, not full text".into(),
+            pages,
+            title_match,
+            has_text: true,
         };
     }
     Verification {
-        ok: true, reason: "identity and fulltext body verified".into(),
-        pages, title_match, has_text: true,
+        ok: true,
+        reason: "identity and fulltext body verified".into(),
+        pages,
+        title_match,
+        has_text: true,
     }
 }
 
@@ -124,24 +186,76 @@ pub fn verify_jats_xml_bytes(bytes: &[u8], expected: &PaperRef) -> Verification 
     ) {
         return fail("missing <article> or <TEI> root".into(), 0);
     }
-    if xml.body_text.chars().filter(|c| c.is_alphanumeric()).count() < 120 {
+    if xml
+        .body_text
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .count()
+        < 120
+    {
         return fail("XML body is empty or not substantive".into(), 0);
     }
-    let title_match = expected.title.as_ref().map(|title| title_matches(&xml.title, title));
+    let title_match = expected
+        .title
+        .as_ref()
+        .map(|title| title_matches(&xml.title, title));
     if title_match == Some(false) {
-        return Verification { ok: false, reason: "title mismatch".into(), pages: 0, title_match, has_text: true };
+        return Verification {
+            ok: false,
+            reason: "title mismatch".into(),
+            pages: 0,
+            title_match,
+            has_text: true,
+        };
     }
     if let Some(doi) = &expected.doi {
-        if !xml.doi.as_deref().is_some_and(|found| found.eq_ignore_ascii_case(doi)) {
-            return Verification { ok: false, reason: "expected DOI not found in article metadata".into(), pages: 0, title_match, has_text: true };
+        if !xml
+            .doi
+            .as_deref()
+            .is_some_and(|found| found.eq_ignore_ascii_case(doi))
+        {
+            return Verification {
+                ok: false,
+                reason: "expected DOI not found in article metadata".into(),
+                pages: 0,
+                title_match,
+                has_text: true,
+            };
         }
-    } else if expected.title.is_none() && !identifier_present(&xml.doi.clone().unwrap_or_default(), expected) {
+    } else if expected.title.is_none()
+        && !identifier_present(&xml.doi.clone().unwrap_or_default(), expected)
+    {
         return fail("expected identifier required".into(), 0);
     }
-    Verification { ok: true, reason: "JATS XML identity and body verified".into(), pages: 0, title_match, has_text: true }
+    Verification {
+        ok: true,
+        reason: "JATS XML identity and body verified".into(),
+        pages: 0,
+        title_match,
+        has_text: true,
+    }
 }
 
-struct ParsedArticleXml { root: String, body_text: String, title: String, doi: Option<String> }
+fn source_url_contains_doi(source_url: Option<&str>, doi: &str) -> bool {
+    let Some(url) = source_url else {
+        return false;
+    };
+    if doi.trim().len() < 6 {
+        return false;
+    }
+    let normalized = url
+        .to_ascii_lowercase()
+        .replace("%2f", "/")
+        .replace("%2F", "/");
+    normalized.contains(&doi.trim().to_ascii_lowercase())
+}
+
+struct ParsedArticleXml {
+    root: String,
+    body_text: String,
+    title: String,
+    doi: Option<String>,
+}
 
 fn parse_article_xml(bytes: &[u8]) -> Result<ParsedArticleXml, String> {
     let source = std::str::from_utf8(bytes).map_err(|_| "XML is not valid UTF-8".to_string())?;
@@ -155,80 +269,158 @@ fn parse_article_xml(bytes: &[u8]) -> Result<ParsedArticleXml, String> {
             let end = source[i..].find('<').map_or(source.len(), |n| i + n);
             let raw = &source[i..end];
             if stack.is_empty() {
-                if !raw.trim().is_empty() { return Err("text outside XML root".into()); }
+                if !raw.trim().is_empty() {
+                    return Err("text outside XML root".into());
+                }
             } else {
                 let decoded = decode_xml_text(raw)?;
-                if body_depth.is_some() { body_text.push_str(&decoded); body_text.push(' '); }
-                if stack.last().is_some_and(|n| n == "article-title" || (matches!(root.as_deref(), Some("TEI" | "tei")) && n == "title")) {
+                if body_depth.is_some() {
+                    body_text.push_str(&decoded);
+                    body_text.push(' ');
+                }
+                if stack.last().is_some_and(|n| {
+                    n == "article-title"
+                        || (matches!(root.as_deref(), Some("TEI" | "tei")) && n == "title")
+                }) {
                     title.push_str(&decoded);
                 }
                 if doi_depth == Some(stack.len()) {
-                    if let Some(value) = doi.as_mut() { value.push_str(&decoded); }
+                    if let Some(value) = doi.as_mut() {
+                        value.push_str(&decoded);
+                    }
                 }
             }
             i = end;
             continue;
         }
         if source[i..].starts_with("<!--") {
-            i += 4; i = source[i..].find("-->").map(|n| i + n + 3).ok_or("malformed XML comment")?; continue;
+            i += 4;
+            i = source[i..]
+                .find("-->")
+                .map(|n| i + n + 3)
+                .ok_or("malformed XML comment")?;
+            continue;
         }
         if source[i..].starts_with("<![CDATA[") {
-            i += 9; let end = source[i..].find("]]>").map(|n| i + n).ok_or("malformed XML CDATA")?;
-            if body_depth.is_some() { body_text.push_str(&source[i..end]); body_text.push(' '); }
-            if stack.last().is_some_and(|n| n == "article-title" || (matches!(root.as_deref(), Some("TEI" | "tei")) && n == "title")) {
+            i += 9;
+            let end = source[i..]
+                .find("]]>")
+                .map(|n| i + n)
+                .ok_or("malformed XML CDATA")?;
+            if body_depth.is_some() {
+                body_text.push_str(&source[i..end]);
+                body_text.push(' ');
+            }
+            if stack.last().is_some_and(|n| {
+                n == "article-title"
+                    || (matches!(root.as_deref(), Some("TEI" | "tei")) && n == "title")
+            }) {
                 title.push_str(&source[i..end]);
             }
             if doi_depth == Some(stack.len()) {
-                if let Some(value) = doi.as_mut() { value.push_str(&source[i..end]); }
+                if let Some(value) = doi.as_mut() {
+                    value.push_str(&source[i..end]);
+                }
             }
-            i = end + 3; continue;
+            i = end + 3;
+            continue;
         }
         if source[i..].starts_with("<?") {
-            i += 2; i = source[i..].find("?>").map(|n| i + n + 2).ok_or("malformed XML processing instruction")?; continue;
+            i += 2;
+            i = source[i..]
+                .find("?>")
+                .map(|n| i + n + 2)
+                .ok_or("malformed XML processing instruction")?;
+            continue;
         }
         if source[i..].starts_with("<!") {
-            let (mut quote, mut subset) = (None, 0usize); i += 2;
+            let (mut quote, mut subset) = (None, 0usize);
+            i += 2;
             while i < source.len() {
                 let b = source.as_bytes()[i];
-                if let Some(q) = quote { if b == q { quote = None; } }
-                else { match b { b'\'' | b'"' => quote = Some(b), b'[' => subset += 1, b']' => subset = subset.saturating_sub(1), b'>' if subset == 0 => break, _ => {} } }
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else {
+                    match b {
+                        b'\'' | b'"' => quote = Some(b),
+                        b'[' => subset += 1,
+                        b']' => subset = subset.saturating_sub(1),
+                        b'>' if subset == 0 => break,
+                        _ => {}
+                    }
+                }
                 i += 1;
             }
-            if i == source.len() { return Err("truncated XML declaration".into()); }
-            i += 1; continue;
+            if i == source.len() {
+                return Err("truncated XML declaration".into());
+            }
+            i += 1;
+            continue;
         }
         let end = xml_tag_end(source, i + 1).ok_or("truncated XML tag")?;
         let mut tag = source[i + 1..end].trim();
         if let Some(closing) = tag.strip_prefix('/') {
             let name = closing.trim();
             let local = name.rsplit(':').next().unwrap_or(name);
-            if name.is_empty() || name.contains(char::is_whitespace) || stack.pop().as_deref() != Some(local) {
+            if name.is_empty()
+                || name.contains(char::is_whitespace)
+                || stack.pop().as_deref() != Some(local)
+            {
                 return Err("mismatched XML closing tag".into());
             }
-            if doi_depth == Some(stack.len() + 1) { doi_depth = None; }
-            if body_depth == Some(stack.len() + 1) { body_depth = None; }
-            if stack.is_empty() { root_closed = true; }
+            if doi_depth == Some(stack.len() + 1) {
+                doi_depth = None;
+            }
+            if body_depth == Some(stack.len() + 1) {
+                body_depth = None;
+            }
+            if stack.is_empty() {
+                root_closed = true;
+            }
         } else {
             let self_closing = tag.ends_with('/');
-            if self_closing { tag = tag[..tag.len() - 1].trim_end(); }
+            if self_closing {
+                tag = tag[..tag.len() - 1].trim_end();
+            }
             let split = tag.find(char::is_whitespace).unwrap_or(tag.len());
             let qualified = &tag[..split];
             if !valid_xml_name(qualified) || !valid_xml_attributes(&tag[split..]) {
                 return Err("malformed XML element or attributes".into());
             }
-            let local = qualified.rsplit(':').next().unwrap_or(qualified).to_string();
+            let local = qualified
+                .rsplit(':')
+                .next()
+                .unwrap_or(qualified)
+                .to_string();
             let parent = stack.last().map(String::as_str);
-            if root_closed || (root.is_some() && stack.is_empty()) { return Err("multiple XML root elements".into()); }
-            if root.is_none() { root = Some(local.clone()); }
-            if local == "body" && body_depth.is_none() { body_depth = Some(stack.len() + 1); }
-            if local == "article-title" { title.clear(); }
-            if local == "title" && matches!(root.as_deref(), Some("TEI" | "tei")) { title.clear(); }
-            if local == "article-id" && parent == Some("article-meta")
-                && xml_attribute(&tag[split..], "pub-id-type").is_some_and(|v| v.eq_ignore_ascii_case("doi")) {
+            if root_closed || (root.is_some() && stack.is_empty()) {
+                return Err("multiple XML root elements".into());
+            }
+            if root.is_none() {
+                root = Some(local.clone());
+            }
+            if local == "body" && body_depth.is_none() {
+                body_depth = Some(stack.len() + 1);
+            }
+            if local == "article-title" {
+                title.clear();
+            }
+            if local == "title" && matches!(root.as_deref(), Some("TEI" | "tei")) {
+                title.clear();
+            }
+            if local == "article-id"
+                && parent == Some("article-meta")
+                && xml_attribute(&tag[split..], "pub-id-type")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("doi"))
+            {
                 doi = Some(String::new());
                 doi_depth = Some(stack.len() + 1);
             }
-            if !self_closing { stack.push(local); }
+            if !self_closing {
+                stack.push(local);
+            }
         }
         i = end + 1;
     }
@@ -239,12 +431,19 @@ fn parse_article_xml(bytes: &[u8]) -> Result<ParsedArticleXml, String> {
     if !matches!(root.as_str(), "article" | "TEI" | "tei" | "pmc-articleset") {
         return Err("missing <article> or <TEI> root".into());
     }
-    Ok(ParsedArticleXml { root, body_text, title, doi: doi.map(|s| s.trim().to_string()) })
+    Ok(ParsedArticleXml {
+        root,
+        body_text,
+        title,
+        doi: doi.map(|s| s.trim().to_string()),
+    })
 }
 
 fn valid_xml_name(name: &str) -> bool {
     let mut chars = name.chars();
-    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == ':')
+    chars
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || c == '_' || c == ':')
         && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | '-' | '.'))
 }
 
@@ -254,20 +453,36 @@ fn valid_xml_attributes(mut tail: &str) -> bool {
         let trimmed = tail.trim_start();
         let consumed = tail.len() - trimmed.len();
         tail = &tail[consumed..];
-        let name_end = tail.find(|c: char| c.is_whitespace() || c == '=').unwrap_or(tail.len());
-        if name_end == 0 || !valid_xml_name(&tail[..name_end]) { return false; }
+        let name_end = tail
+            .find(|c: char| c.is_whitespace() || c == '=')
+            .unwrap_or(tail.len());
+        if name_end == 0 || !valid_xml_name(&tail[..name_end]) {
+            return false;
+        }
         let name = &tail[..name_end];
-        if !names.insert(name) { return false; }
+        if !names.insert(name) {
+            return false;
+        }
         tail = tail[name_end..].trim_start();
-        let Some(value) = tail.strip_prefix('=') else { return false; };
+        let Some(value) = tail.strip_prefix('=') else {
+            return false;
+        };
         tail = value.trim_start();
-        let Some(quote) = tail.chars().next().filter(|c| matches!(c, '\'' | '"')) else { return false; };
+        let Some(quote) = tail.chars().next().filter(|c| matches!(c, '\'' | '"')) else {
+            return false;
+        };
         tail = &tail[quote.len_utf8()..];
-        let Some(end) = tail.find(quote) else { return false; };
+        let Some(end) = tail.find(quote) else {
+            return false;
+        };
         let value = &tail[..end];
-        if value.contains('<') || decode_xml_text(value).is_err() { return false; }
+        if value.contains('<') || decode_xml_text(value).is_err() {
+            return false;
+        }
         tail = &tail[end + quote.len_utf8()..];
-        if !tail.is_empty() && !tail.starts_with(char::is_whitespace) { return false; }
+        if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+            return false;
+        }
     }
     true
 }
@@ -277,7 +492,9 @@ fn xml_tag_end(source: &str, mut i: usize) -> Option<usize> {
     while i < source.len() {
         let byte = source.as_bytes()[i];
         if let Some(q) = quote {
-            if byte == q { quote = None; }
+            if byte == q {
+                quote = None;
+            }
         } else {
             match byte {
                 b'\'' | b'"' => quote = Some(byte),
@@ -294,20 +511,42 @@ fn xml_attribute(tag_tail: &str, wanted: &str) -> Option<String> {
     let bytes = tag_tail.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
         let start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' { i += 1; }
-        if start == i { break; }
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        if start == i {
+            break;
+        }
         let name = &tag_tail[start..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
-        if i == bytes.len() || bytes[i] != b'=' { return None; }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i == bytes.len() || bytes[i] != b'=' {
+            return None;
+        }
         i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
-        if i == bytes.len() || !matches!(bytes[i], b'\'' | b'"') { return None; }
-        let quote = bytes[i]; i += 1; let start = i;
-        while i < bytes.len() && bytes[i] != quote { i += 1; }
-        if i == bytes.len() { return None; }
-        if name == wanted { return Some(tag_tail[start..i].to_string()); }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i == bytes.len() || !matches!(bytes[i], b'\'' | b'"') {
+            return None;
+        }
+        let quote = bytes[i];
+        i += 1;
+        let start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        if i == bytes.len() {
+            return None;
+        }
+        if name == wanted {
+            return Some(tag_tail[start..i].to_string());
+        }
         i += 1;
     }
     None
@@ -322,12 +561,26 @@ fn decode_xml_text(text: &str) -> Result<String, String> {
         let end = tail.find(';').ok_or("unterminated XML entity")?;
         let entity = &tail[..end];
         let ch = match entity {
-            "amp" => '&', "lt" => '<', "gt" => '>', "quot" => '"', "apos" => '\'',
-            _ if entity.starts_with("#x") => char::from_u32(u32::from_str_radix(&entity[2..], 16).map_err(|_| "invalid XML character reference")?).ok_or("invalid XML character reference")?,
-            _ if entity.starts_with('#') => char::from_u32(entity[1..].parse().map_err(|_| "invalid XML character reference")?).ok_or("invalid XML character reference")?,
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ if entity.starts_with("#x") => char::from_u32(
+                u32::from_str_radix(&entity[2..], 16)
+                    .map_err(|_| "invalid XML character reference")?,
+            )
+            .ok_or("invalid XML character reference")?,
+            _ if entity.starts_with('#') => char::from_u32(
+                entity[1..]
+                    .parse()
+                    .map_err(|_| "invalid XML character reference")?,
+            )
+            .ok_or("invalid XML character reference")?,
             _ => return Err("unknown XML entity".into()),
         };
-        out.push(ch); rest = &tail[end + 1..];
+        out.push(ch);
+        rest = &tail[end + 1..];
     }
     out.push_str(rest);
     Ok(out)
@@ -557,7 +810,9 @@ fn collect_clean_element_text(
 }
 
 fn contains_word(haystack: &str, word: &str) -> bool {
-    haystack.split(|c: char| !c.is_alphanumeric()).any(|tok| tok == word)
+    haystack
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| tok == word)
 }
 
 fn looks_like_login_or_paywall_only(
@@ -752,19 +1007,28 @@ mod tests {
             format!(" {doi}")
         };
         if !text.is_empty() {
-            doc.add_page_contents(page, format!("BT /F1 12 Tf 72 720 Td ({t}{d}) Tj ET").into_bytes())
-                .expect("add page content");
+            doc.add_page_contents(
+                page,
+                format!("BT /F1 12 Tf 72 720 Td ({t}{d}) Tj ET").into_bytes(),
+            )
+            .expect("add page content");
         }
         let page2 = doc.add_object(doc.get_object(page).expect("page").clone());
         let second = second.replace('(', "[").replace(')', "]");
         if !second.is_empty() {
-            doc.add_page_contents(page2, format!("BT /F1 12 Tf 72 720 Td ({second}) Tj ET").into_bytes())
-                .expect("add second page content");
+            doc.add_page_contents(
+                page2,
+                format!("BT /F1 12 Tf 72 720 Td ({second}) Tj ET").into_bytes(),
+            )
+            .expect("add second page content");
         }
         let page3 = doc.add_object(doc.get_object(page).expect("page").clone());
         if !second.is_empty() {
-            doc.add_page_contents(page3, format!("BT /F1 12 Tf 72 720 Td ({second}) Tj ET").into_bytes())
-                .expect("add third page content");
+            doc.add_page_contents(
+                page3,
+                format!("BT /F1 12 Tf 72 720 Td ({second}) Tj ET").into_bytes(),
+            )
+            .expect("add third page content");
         }
         let pages: lopdf::ObjectId = doc.add_object(Object::Dictionary(
             [
@@ -772,7 +1036,11 @@ mod tests {
                 (b"Count".to_vec(), 3.into()),
                 (
                     b"Kids".to_vec(),
-                    Object::Array(vec![Object::Reference(page), Object::Reference(page2), Object::Reference(page3)]),
+                    Object::Array(vec![
+                        Object::Reference(page),
+                        Object::Reference(page2),
+                        Object::Reference(page3),
+                    ]),
                 ),
             ]
             .into_iter()
@@ -811,7 +1079,10 @@ mod tests {
         let wrong_title = build_test_pdf("Unrelated tea article", "10.1000/xyz");
         assert!(!verify_pdf_bytes(&wrong_title, &ref_all("A Study of Sleep")).ok);
 
-        let no_identity = PaperRef { title: None, ..Default::default() };
+        let no_identity = PaperRef {
+            title: None,
+            ..Default::default()
+        };
         let valid_body = build_test_pdf("Some article", "");
         assert!(!verify_pdf_bytes(&valid_body, &no_identity).ok);
 
@@ -864,9 +1135,7 @@ mod tests {
         );
         let v = verify_jats_xml_bytes(wrapped.as_bytes(), &expected);
         assert!(v.ok, "pmc-articleset wrapper should verify: {}", v.reason);
-        let wrapped_no_body = format!(
-            "<pmc-articleset><article><front><article-meta><article-id pub-id-type=\"doi\">10.1000/xyz</article-id><title-group><article-title>A study of sleep</article-title></title-group></article-meta></front><!-- publisher does not allow XML full text --></article></pmc-articleset>"
-        );
+        let wrapped_no_body = "<pmc-articleset><article><front><article-meta><article-id pub-id-type=\"doi\">10.1000/xyz</article-id><title-group><article-title>A study of sleep</article-title></title-group></article-meta></front><!-- publisher does not allow XML full text --></article></pmc-articleset>";
         let v = verify_jats_xml_bytes(wrapped_no_body.as_bytes(), &expected);
         assert!(!v.ok && v.reason.contains("body"), "got: {}", v.reason);
     }
@@ -880,10 +1149,7 @@ mod tests {
 
     #[test]
     fn author_permission_template_pdf_rejected() {
-        let bytes = build_test_pdf(
-            "Wolters Kluwer Health Author Permission Request Form",
-            "",
-        );
+        let bytes = build_test_pdf("Wolters Kluwer Health Author Permission Request Form", "");
         let v = verify_pdf_bytes(&bytes, &ref_all("Achilles Tendinopathy Outcomes"));
         assert!(!v.ok, "template PDF must be rejected: {}", v.reason);
         assert!(v.reason.contains("template"));

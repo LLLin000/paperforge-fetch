@@ -152,7 +152,7 @@ impl JobCheckpointStore {
     pub fn open(path: &std::path::Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).ok();
+                std::fs::create_dir_all(parent)?;
             }
         }
         let conn = Connection::open(path)?;
@@ -301,7 +301,7 @@ impl Ledger {
     pub fn open(path: &std::path::Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).ok();
+                std::fs::create_dir_all(parent)?;
             }
         }
         let conn = Connection::open(path)?;
@@ -390,7 +390,7 @@ impl Ledger {
             provider,
             redact_url(&attempt.url),
             status,
-            attempt.http_status.map(|v| i32::from(v)),
+            attempt.http_status.map(i32::from),
             attempt.elapsed_ms as i64,
             attempt.bytes as i64,
             attempt.reason,
@@ -533,7 +533,10 @@ impl Ledger {
     /// Clear negative cache entries for one paper (e.g. after auth reload).
     pub fn clear_negative_for_paper(&self, key: &str) -> Result<()> {
         let conn = self.lock()?;
-        conn.execute("DELETE FROM negative_cache WHERE paper_key=?1", params![key])?;
+        conn.execute(
+            "DELETE FROM negative_cache WHERE paper_key=?1",
+            params![key],
+        )?;
         drop(conn);
         if let Ok(mut hot) = self.hot.write() {
             hot.negative.retain(|(k, _), _| k != key);
@@ -583,17 +586,19 @@ impl Ledger {
             )
             .ok();
         drop(conn);
-        let parsed = row.and_then(|(path, size, mtime_ns, sha256, verification_json, version)| {
-            let verification: Verification = serde_json::from_str(&verification_json).ok()?;
-            Some(LocalCacheEntry {
-                path,
-                size: size.max(0) as u64,
-                mtime_ns: mtime_ns.max(0) as u64,
-                sha256,
-                version: version.and_then(|v| from_enum_str(&v).ok()),
-                verification,
-            })
-        });
+        let parsed = row.and_then(
+            |(path, size, mtime_ns, sha256, verification_json, version)| {
+                let verification: Verification = serde_json::from_str(&verification_json).ok()?;
+                Some(LocalCacheEntry {
+                    path,
+                    size: size.max(0) as u64,
+                    mtime_ns: mtime_ns.max(0) as u64,
+                    sha256,
+                    version: version.and_then(|v| from_enum_str(&v).ok()),
+                    verification,
+                })
+            },
+        );
         if let Ok(mut hot) = self.hot.write() {
             if hot.local.len() > 8192 {
                 hot.local.clear();
@@ -604,6 +609,7 @@ impl Ledger {
     }
 
     /// Cache verification + content hash for a verified local artifact.
+    #[allow(clippy::too_many_arguments)]
     pub fn put_local_cache(
         &self,
         paper_key: &str,
@@ -670,8 +676,10 @@ impl Ledger {
         )?;
         drop(conn);
         if let Ok(mut hot) = self.hot.write() {
-            hot.negative
-                .insert((key.to_string(), provider), Some((status, expires_at_epoch_secs)));
+            hot.negative.insert(
+                (key.to_string(), provider),
+                Some((status, expires_at_epoch_secs)),
+            );
         }
         Ok(())
     }
@@ -742,7 +750,6 @@ mod tests {
     use super::*;
     use crate::domain::{Attempt, AttemptStatus, PaperRef, PaperResult, ProviderId, Verification};
 
-
     fn sample_attempt() -> Attempt {
         Attempt {
             provider: ProviderId::OpenAlex,
@@ -773,9 +780,7 @@ mod tests {
         )
         .unwrap();
         Ledger::migrate_local_cache_version(&conn).unwrap();
-        assert!(conn
-            .prepare("SELECT version FROM local_cache")
-            .is_ok());
+        assert!(conn.prepare("SELECT version FROM local_cache").is_ok());
 
         let ledger = Ledger::open_in_memory().unwrap();
         let verification = Verification {

@@ -308,7 +308,10 @@ impl OutcomeStatus {
 
     /// True when a one-shot user action in a real browser can legally unlock access.
     pub fn is_manual_solvable(self) -> bool {
-        matches!(self, Self::NeedsLogin | Self::ManualRequired | Self::Challenge)
+        matches!(
+            self,
+            Self::NeedsLogin | Self::ManualRequired | Self::Challenge
+        )
     }
 
     /// True for transient transport/rate-limit errors (distinct from entitlement & login).
@@ -398,6 +401,10 @@ pub struct FetchOptions {
     /// Optional per-request institutional access override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_institution: Option<bool>,
+    /// Batch executor sets this so manual unlock actions are scheduled in the
+    /// background instead of blocking a download worker slot.
+    #[serde(default)]
+    pub defer_manual_unlock: bool,
 }
 
 /// Actionable descriptor for a one-shot manual unlock (SSO/MFA/WebVPN/legal challenge).

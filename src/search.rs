@@ -499,8 +499,15 @@ async fn search_openalex(
         } else if let Some(yt) = query.year_to {
             filters.push(format!("publication_year:<{}", yt.saturating_add(1)));
         }
-        if let Some(journal) = query.journal.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            filters.push(format!("primary_location.source.display_name.search:{journal}"));
+        if let Some(journal) = query
+            .journal
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            filters.push(format!(
+                "primary_location.source.display_name.search:{journal}"
+            ));
         }
         if !filters.is_empty() {
             qp.append_pair("filter", &filters.join(","));
@@ -538,7 +545,8 @@ async fn search_openalex(
     if let Some(results) = json.get("results").and_then(|v| v.as_array()) {
         for (idx, work) in results.iter().enumerate() {
             if let Some(mut hit) = openalex_work_to_hit(work) {
-                hit.score = (results.len().saturating_sub(idx)) as f64 / results.len().max(1) as f64;
+                hit.score =
+                    (results.len().saturating_sub(idx)) as f64 / results.len().max(1) as f64;
                 hits.push(hit);
             }
         }
@@ -557,10 +565,20 @@ async fn search_crossref(
         let mut qp = url.query_pairs_mut();
         qp.append_pair("query", &query.query);
         qp.append_pair("rows", &per_source.to_string());
-        if let Some(author) = query.author.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(author) = query
+            .author
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             qp.append_pair("query.author", author);
         }
-        if let Some(journal) = query.journal.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(journal) = query
+            .journal
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             qp.append_pair("query.container-title", journal);
         }
         let mut filters = Vec::new();
@@ -619,10 +637,20 @@ async fn search_pubmed(
     ep: &SearchEndpoints,
 ) -> Result<(Option<u64>, Vec<SearchHit>)> {
     let mut term_parts = vec![query.query.clone()];
-    if let Some(author) = query.author.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(author) = query
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         term_parts.push(format!("{author}[Author]"));
     }
-    if let Some(journal) = query.journal.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(journal) = query
+        .journal
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         term_parts.push(format!("\"{journal}\"[Journal]"));
     }
     if query.oa_only {
@@ -651,8 +679,8 @@ async fn search_pubmed(
     }
 
     let esearch_str = esearch_url.to_string();
-    let host =
-        crate::http::host_from_url(&esearch_str).unwrap_or_else(|| "eutils.ncbi.nlm.nih.gov".into());
+    let host = crate::http::host_from_url(&esearch_str)
+        .unwrap_or_else(|| "eutils.ncbi.nlm.nih.gov".into());
     let Some(esearch_json) = crate::providers::get_json(
         &ctx.client,
         &ctx.limiter,
@@ -742,10 +770,7 @@ async fn search_pubmed(
                         .get("idtype")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    let val = id_entry
-                        .get("value")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
+                    let val = id_entry.get("value").and_then(|v| v.as_str()).unwrap_or("");
                     if idtype == "doi" && doi.is_none() {
                         doi = normalize_doi(val);
                     } else if (idtype == "pmc" || idtype == "pmcid") && pmcid.is_none() {
@@ -777,9 +802,21 @@ async fn search_pubmed(
                 year,
                 journal: journal.clone(),
                 venue: journal,
-                volume: doc.get("volume").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from),
-                issue: doc.get("issue").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from),
-                pages: doc.get("pages").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from),
+                volume: doc
+                    .get("volume")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+                issue: doc
+                    .get("issue")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+                pages: doc
+                    .get("pages")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
                 abstract_text: None,
                 citation_count: None,
                 is_oa: pmcid.is_some(),
@@ -802,10 +839,20 @@ async fn search_europepmc(
     preprint_override: Option<SearchSource>,
 ) -> Result<(Option<u64>, Vec<SearchHit>)> {
     let mut clauses = vec![format!("({})", query.query)];
-    if let Some(author) = query.author.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(author) = query
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         clauses.push(format!("AUTH:\"{author}\""));
     }
-    if let Some(journal) = query.journal.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(journal) = query
+        .journal
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         clauses.push(format!("JOURNAL:\"{journal}\""));
     }
     if query.oa_only && preprint_override.is_none() {
@@ -855,10 +902,14 @@ async fn search_europepmc(
     let total = json.get("hitCount").and_then(|v| v.as_u64());
     let source_tag = preprint_override.unwrap_or(SearchSource::EuropePmc);
     let mut hits = Vec::new();
-    if let Some(results) = json.pointer("/resultList/result").and_then(|v| v.as_array()) {
+    if let Some(results) = json
+        .pointer("/resultList/result")
+        .and_then(|v| v.as_array())
+    {
         for (idx, item) in results.iter().enumerate() {
             if let Some(mut hit) = europepmc_result_to_hit(item, source_tag) {
-                hit.score = (results.len().saturating_sub(idx)) as f64 / results.len().max(1) as f64;
+                hit.score =
+                    (results.len().saturating_sub(idx)) as f64 / results.len().max(1) as f64;
                 hits.push(hit);
             }
         }
@@ -873,7 +924,12 @@ async fn search_arxiv(
     ep: &SearchEndpoints,
 ) -> Result<(Option<u64>, Vec<SearchHit>)> {
     let mut q_expr = format!("all:{}", query.query.trim());
-    if let Some(author) = query.author.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(author) = query
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         q_expr.push_str(&format!(" AND au:\"{author}\""));
     }
     let mut url = url::Url::parse(&ep.arxiv_base)?;
@@ -901,8 +957,8 @@ async fn search_arxiv(
 }
 
 fn parse_arxiv_atom(xml: &str) -> (Option<u64>, Vec<SearchHit>) {
-    let total = extract_xml_tag(xml, "opensearch:totalResults")
-        .and_then(|s| s.trim().parse::<u64>().ok());
+    let total =
+        extract_xml_tag(xml, "opensearch:totalResults").and_then(|s| s.trim().parse::<u64>().ok());
     let mut hits = Vec::new();
     let mut pos = 0;
     let mut idx = 0usize;
@@ -1066,10 +1122,7 @@ async fn search_semantic_scholar(
                 arxiv_id,
                 title,
                 authors,
-                year: item
-                    .get("year")
-                    .and_then(|v| v.as_u64())
-                    .map(|y| y as u16),
+                year: item.get("year").and_then(|v| v.as_u64()).map(|y| y as u16),
                 journal: venue.clone(),
                 venue,
                 abstract_text: item
@@ -1092,7 +1145,12 @@ async fn search_semantic_scholar(
 
 fn build_combined_query(query: &SearchQuery) -> String {
     let mut parts = vec![query.query.trim().to_string()];
-    if let Some(author) = query.author.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(author) = query
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         parts.push(author.to_string());
     }
     parts.join(" ")
@@ -1119,7 +1177,11 @@ pub fn deduplicate_and_fuse_hits(hits: Vec<SearchHit>) -> Vec<SearchHit> {
             .and_then(|d| doi_idx.get(d).copied())
             .or_else(|| hit.pmid.as_ref().and_then(|p| pmid_idx.get(p).copied()))
             .or_else(|| hit.pmcid.as_ref().and_then(|p| pmcid_idx.get(p).copied()))
-            .or_else(|| hit.arxiv_id.as_ref().and_then(|a| arxiv_idx.get(a).copied()))
+            .or_else(|| {
+                hit.arxiv_id
+                    .as_ref()
+                    .and_then(|a| arxiv_idx.get(a).copied())
+            })
             .or_else(|| {
                 if norm_title.len() >= 12 {
                     title_idx.get(&norm_title).copied().filter(|&idx| {
@@ -1187,10 +1249,10 @@ fn merge_hit(target: &mut SearchHit, incoming: SearchHit) {
     if target.arxiv_id.is_none() {
         target.arxiv_id = incoming.arxiv_id;
     }
-    if target.title.is_empty() || incoming.title.len() > target.title.len() + 10 {
-        if !incoming.title.is_empty() {
-            target.title = incoming.title;
-        }
+    if (target.title.is_empty() || incoming.title.len() > target.title.len() + 10)
+        && !incoming.title.is_empty()
+    {
+        target.title = incoming.title;
     }
     if incoming.authors.len() > target.authors.len() {
         target.authors = incoming.authors;
@@ -1248,7 +1310,11 @@ fn sort_hits(hits: &mut [SearchHit], sort: SearchSort) {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.citation_count.unwrap_or(0).cmp(&a.citation_count.unwrap_or(0)))
+                .then_with(|| {
+                    b.citation_count
+                        .unwrap_or(0)
+                        .cmp(&a.citation_count.unwrap_or(0))
+                })
         }),
         SearchSort::Citations => hits.sort_by(|a, b| {
             b.citation_count
@@ -1261,14 +1327,11 @@ fn sort_hits(hits: &mut [SearchHit], sort: SearchSort) {
                 })
         }),
         SearchSort::YearDesc => hits.sort_by(|a, b| {
-            b.year
-                .unwrap_or(0)
-                .cmp(&a.year.unwrap_or(0))
-                .then_with(|| {
-                    b.score
-                        .partial_cmp(&a.score)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
+            b.year.unwrap_or(0).cmp(&a.year.unwrap_or(0)).then_with(|| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
         }),
     }
 }
@@ -1337,12 +1400,10 @@ pub async fn resolve_batch_metadata_with_endpoints(
         .into_iter()
         .map(|chunk| fetch_openalex_doi_chunk(chunk, ctx, ep));
     let oa_results = join_all(oa_futs).await;
-    for chunk_res in oa_results {
-        if let Ok(items) = chunk_res {
-            for meta in items {
-                if let Some(d) = &meta.doi {
-                    doi_to_meta.insert(d.clone(), meta);
-                }
+    for items in oa_results.into_iter().flatten() {
+        for meta in items {
+            if let Some(d) = &meta.doi {
+                doi_to_meta.insert(d.clone(), meta);
             }
         }
     }
@@ -1408,7 +1469,11 @@ pub async fn resolve_batch_metadata_with_endpoints(
             .as_ref()
             .and_then(|d| doi_to_meta.get(d).cloned())
             .or_else(|| p.pmid.as_ref().and_then(|id| pmid_to_meta.get(id).cloned()))
-            .or_else(|| norm_pmc.as_ref().and_then(|id| pmcid_to_meta.get(id).cloned()))
+            .or_else(|| {
+                norm_pmc
+                    .as_ref()
+                    .and_then(|id| pmcid_to_meta.get(id).cloned())
+            })
             .unwrap_or_else(|| ResolvedPaperMetadata {
                 query_key: p.key(),
                 doi: norm_doi.clone(),
@@ -1447,7 +1512,10 @@ async fn fetch_openalex_doi_chunk(
     if dois.is_empty() {
         return Ok(Vec::new());
     }
-    let filter_vals: Vec<String> = dois.iter().map(|d| format!("https://doi.org/{d}")).collect();
+    let filter_vals: Vec<String> = dois
+        .iter()
+        .map(|d| format!("https://doi.org/{d}"))
+        .collect();
     let mut url = url::Url::parse(&format!("{}/works", ep.openalex_base))?;
     {
         let mut qp = url.query_pairs_mut();
@@ -1545,7 +1613,10 @@ async fn fetch_europepmc_id_batch(
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
-    if let Some(arr) = json.pointer("/resultList/result").and_then(|v| v.as_array()) {
+    if let Some(arr) = json
+        .pointer("/resultList/result")
+        .and_then(|v| v.as_array())
+    {
         for item in arr {
             if let Some(hit) = europepmc_result_to_hit(item, SearchSource::EuropePmc) {
                 out.push(hit_to_resolved(hit));
@@ -1595,7 +1666,8 @@ pub async fn resolve_parsed_item_with_endpoints(
     ep: &SearchEndpoints,
 ) -> Result<Option<ResolvedPaperMetadata>> {
     if item.has_primary_id() {
-        let mut res = resolve_batch_metadata_with_endpoints(&[item.to_paper_ref()], ctx, ep).await?;
+        let mut res =
+            resolve_batch_metadata_with_endpoints(&[item.to_paper_ref()], ctx, ep).await?;
         if let Some(mut first) = res.pop() {
             first.title_similarity = Some(1.0);
             return Ok(Some(first));
@@ -1627,10 +1699,7 @@ pub async fn resolve_parsed_item_with_endpoints(
     }
     let fused = deduplicate_and_fuse_hits(candidates);
 
-    let expected_first_author_surname = item
-        .authors
-        .first()
-        .and_then(|a| extract_surname(a));
+    let expected_first_author_surname = item.authors.first().and_then(|a| extract_surname(a));
 
     let mut best: Option<(f64, SearchHit)> = None;
     for hit in fused {
@@ -1640,18 +1709,17 @@ pub async fn resolve_parsed_item_with_endpoints(
             _ => false,
         };
         let author_match = expected_first_author_surname.as_ref().is_some_and(|exp| {
-            hit.authors.iter().any(|a| {
-                extract_surname(a).is_some_and(|s| s.eq_ignore_ascii_case(exp))
-            })
+            hit.authors
+                .iter()
+                .any(|a| extract_surname(a).is_some_and(|s| s.eq_ignore_ascii_case(exp)))
         });
 
         let passes = sim >= 0.82 || (sim >= 0.72 && year_match && author_match);
         if !passes {
             continue;
         }
-        let composite = sim
-            + if year_match { 0.05 } else { 0.0 }
-            + if author_match { 0.05 } else { 0.0 };
+        let composite =
+            sim + if year_match { 0.05 } else { 0.0 } + if author_match { 0.05 } else { 0.0 };
         if best.as_ref().is_none_or(|(b, _)| composite > *b) {
             best = Some((composite, hit));
         }
@@ -2228,13 +2296,14 @@ fn crossref_work_to_hit(item: &serde_json::Value) -> Option<SearchHit> {
         year,
         journal: venue.clone(),
         venue,
-        volume: item.get("volume").and_then(|v| v.as_str()).map(String::from),
+        volume: item
+            .get("volume")
+            .and_then(|v| v.as_str())
+            .map(String::from),
         issue: item.get("issue").and_then(|v| v.as_str()).map(String::from),
         pages: item.get("page").and_then(|v| v.as_str()).map(String::from),
         abstract_text,
-        citation_count: item
-            .get("is-referenced-by-count")
-            .and_then(|v| v.as_u64()),
+        citation_count: item.get("is-referenced-by-count").and_then(|v| v.as_u64()),
         is_oa,
         oa_pdf_url,
         landing_url: item.get("URL").and_then(|v| v.as_str()).map(String::from),
@@ -2286,7 +2355,10 @@ fn europepmc_result_to_hit(item: &serde_json::Value, source: SearchSource) -> Op
     let venue = item
         .get("journalTitle")
         .or_else(|| item.pointer("/journalInfo/journal/title"))
-        .or_else(|| item.get("bookOrReportDetails").and_then(|b| b.get("publisher")))
+        .or_else(|| {
+            item.get("bookOrReportDetails")
+                .and_then(|b| b.get("publisher"))
+        })
         .and_then(|v| v.as_str())
         .map(String::from);
 

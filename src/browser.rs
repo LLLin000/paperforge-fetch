@@ -205,8 +205,7 @@ pub async fn close_browser(browser: &mut Browser) {
     let pid = browser.get_mut_child().and_then(|c| c.inner.id());
     let _ = tokio::time::timeout(Duration::from_secs(2), browser.close()).await;
     let waited = tokio::time::timeout(Duration::from_secs(2), browser.wait()).await;
-    let exited = matches!(waited, Ok(Ok(Some(_))))
-        || browser.try_wait().ok().flatten().is_some();
+    let exited = matches!(waited, Ok(Ok(Some(_)))) || browser.try_wait().ok().flatten().is_some();
     if !exited {
         let _ = tokio::time::timeout(Duration::from_secs(2), browser.kill()).await;
     }
@@ -228,14 +227,46 @@ pub async fn launch_browser_session(
     std::fs::create_dir_all(profile_dir)
         .map_err(|e| FetchError::Provider(format!("browser: create profile dir: {e}")))?;
     let timeout = timeout.max(Duration::from_secs(30));
+    // Do NOT ship Chromiumoxide's default `--enable-automation` flag: visible
+    // manual-unlock windows are presented as a normal browser session where
+    // the user completes one-time verification. Keeping that flag sets
+    // `navigator.webdriver = true`, which makes Cloudflare/Turnstile issue a
+    // fresh challenge immediately after the user solves the previous one.
     let mut builder = BrowserConfig::builder()
+        .disable_default_args()
         .user_data_dir(profile_dir)
         .launch_timeout(timeout.max(Duration::from_secs(20)))
-        .request_timeout(timeout);
+        .request_timeout(timeout)
+        .args([
+            "disable-background-networking",
+            "disable-background-timer-throttling",
+            "disable-backgrounding-occluded-windows",
+            "disable-breakpad",
+            "disable-component-extensions-with-background-pages",
+            "disable-default-apps",
+            "disable-dev-shm-usage",
+            "disable-hang-monitor",
+            "disable-ipc-flooding-protection",
+            "disable-popup-blocking",
+            "disable-prompt-on-repost",
+            "disable-renderer-backgrounding",
+            "disable-sync",
+            "disable-blink-features=AutomationControlled",
+            "password-store=basic",
+            "use-mock-keychain",
+            "no-first-run",
+            "metrics-recording-only",
+        ])
+        .arg(("disable-features", "TranslateUI"));
     if headless {
         builder = builder.new_headless_mode();
     } else {
-        builder = builder.with_head();
+        // Manual-unlock browser: compact, non-maximized window leaves a
+        // stable column for the companion prompt instead of covering it.
+        builder = builder
+            .with_head()
+            .window_size(700, 760)
+            .arg(("window-position", "20,30"));
     }
     if let Some(ex) = executable {
         builder = builder.chrome_executable(ex);
@@ -329,8 +360,9 @@ pub async fn interactive_publisher_login(
     start_url: &str,
     timeout: Duration,
 ) -> Result<Vec<SavedCookie>> {
-    let parsed = crate::providers::parse_url(start_url)
-        .ok_or_else(|| FetchError::InvalidInput(format!("invalid publisher login URL: {start_url}")))?;
+    let parsed = crate::providers::parse_url(start_url).ok_or_else(|| {
+        FetchError::InvalidInput(format!("invalid publisher login URL: {start_url}"))
+    })?;
     if parsed.host_str().is_none() {
         return Err(FetchError::InvalidInput(format!(
             "publisher login URL has no host: {start_url}"
@@ -597,7 +629,9 @@ pub async fn interactive_manual_unlock(
         Err(e) => return InteractiveUnlockResult::Failed(format!("create browser page: {e}")),
     };
 
-    let _ = page.execute(SetLifecycleEventsEnabledParams::new(true)).await;
+    let _ = page
+        .execute(SetLifecycleEventsEnabledParams::new(true))
+        .await;
     let Ok(mut load_events) = page.event_listener::<EventLoadEventFired>().await else {
         let _ = page.close().await;
         return InteractiveUnlockResult::Failed("subscribe CDP load events failed".into());
@@ -623,12 +657,17 @@ pub async fn interactive_manual_unlock(
         let _ = page.close().await;
         return InteractiveUnlockResult::Failed(format!("navigate to {url}: {e}"));
     }
+    let _ = page.bring_to_front().await;
 
     let deadline = tokio::time::Instant::now() + timeout.max(Duration::from_secs(5));
     let mut detected_pdf_response_url: Option<String> = None;
+    let mut pdf_nav_attempts = 0usize;
+    let mut last_pdf_nav: Option<(String, tokio::time::Instant)> = None;
 
     let outcome = loop {
-        // Wait strictly for a real CDP event, cancellation, or timeout — NO polling!
+        // Event-driven plus a low-frequency safety tick: after a human solves
+        // a challenge, late JS content or a failed in-page PDF fetch used to
+        // leave the loop waiting for an event that never arrives.
         let should_inspect = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
@@ -681,6 +720,7 @@ pub async fn interactive_manual_unlock(
                     }
                 }
             }
+            _ = tokio::time::sleep(Duration::from_millis(1500)) => true,
         };
 
         if !should_inspect {
@@ -697,7 +737,8 @@ pub async fn interactive_manual_unlock(
         if let Some(pdf_resp_url) = detected_pdf_response_url.clone() {
             if let Ok(bytes) = fetch_url_in_page(&page, &pdf_resp_url).await {
                 if crate::domain::looks_like_pdf(&bytes) {
-                    let cookies = collect_relevant_cookies(browser, &current_url, scope_domains).await;
+                    let cookies =
+                        collect_relevant_cookies(browser, &current_url, scope_domains).await;
                     break InteractiveUnlockResult::Fetched(BrowserDocument {
                         bytes,
                         format: Format::Pdf,
@@ -713,6 +754,11 @@ pub async fn interactive_manual_unlock(
         let Ok(ex) = extract_dom(&page).await else {
             continue;
         };
+        if ex.hard_block {
+            break InteractiveUnlockResult::Failed(
+                "host_blocked: site refused access without a solvable verification step".into(),
+            );
+        }
         let res = classify(&current_url, &ex);
         match res.status {
             BrowserStatus::NeedsLogin | BrowserStatus::Challenge => {
@@ -731,14 +777,32 @@ pub async fn interactive_manual_unlock(
                     final_url: current_url.clone(),
                     direct_pdf_url: detected_pdf_response_url.clone().or(res.pdf_url.clone()),
                 };
-                match fetch_from_settled_page_with_domains(browser, &page, &nav, scope_domains).await {
+                match fetch_from_settled_page_with_domains(browser, &page, &nav, scope_domains)
+                    .await
+                {
                     Ok(doc) => break InteractiveUnlockResult::Fetched(doc),
                     Err(_) if kind == ManualUnlockKind::WebVpnLogin => {
                         // WebVPN portal finished login; wait if redirecting or return cookies if ready
                         continue;
                     }
                     Err(_) => {
-                        // Page might still be finishing post-SSO JS redirect; wait for next CDP event.
+                        // The page contains a PDF target but the in-page fetch was
+                        // rejected (challenge/CORS). Navigate the real tab to it
+                        // so a human can finish verification if needed.
+                        if let Some(pdf_url) = nav.direct_pdf_url.clone() {
+                            let now = tokio::time::Instant::now();
+                            let fresh = last_pdf_nav
+                                .as_ref()
+                                .map(|(u, t)| {
+                                    u != &pdf_url || now.duration_since(*t) > Duration::from_secs(8)
+                                })
+                                .unwrap_or(true);
+                            if fresh && pdf_nav_attempts < 4 {
+                                pdf_nav_attempts += 1;
+                                last_pdf_nav = Some((pdf_url.clone(), now));
+                                let _ = page.goto(pdf_url).await;
+                            }
+                        }
                         continue;
                     }
                 }
@@ -775,7 +839,9 @@ async fn navigate_and_settle(
         SetLifecycleEventsEnabledParams,
     };
 
-    let _ = page.execute(SetLifecycleEventsEnabledParams::new(true)).await;
+    let _ = page
+        .execute(SetLifecycleEventsEnabledParams::new(true))
+        .await;
     let mut load_events = page
         .event_listener::<EventLoadEventFired>()
         .await
@@ -837,11 +903,10 @@ async fn navigate_and_settle(
             ev = lifecycle_events.next() => {
                 match ev {
                     None => break,
-                    Some(e) if e.name == "networkIdle" || e.name == "networkAlmostIdle" => {
-                        if saw_load {
+                    Some(e) if (e.name == "networkIdle" || e.name == "networkAlmostIdle")
+                        && saw_load => {
                             settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(250));
                         }
-                    }
                     _ => {}
                 }
             }
@@ -964,7 +1029,9 @@ async fn fetch_from_settled_page_with_domains(
     // capture the HTML document so router can strictly verify it.
     if ex.html_fulltext {
         let html: String = page
-            .evaluate_expression("document.documentElement ? document.documentElement.outerHTML : ''")
+            .evaluate_expression(
+                "document.documentElement ? document.documentElement.outerHTML : ''",
+            )
             .await
             .map_err(|e| FetchError::Provider(format!("browser capture HTML: {e}")))?
             .into_value()
@@ -1189,9 +1256,7 @@ pub fn resolve_pdf_url_raw(page_url: &str, pdf: Option<&str>) -> Option<String> 
     if pdf.is_empty() {
         return None;
     }
-    let resolved = if url::Url::parse(pdf)
-        .is_ok_and(|u| matches!(u.scheme(), "https" | "http"))
-    {
+    let resolved = if url::Url::parse(pdf).is_ok_and(|u| matches!(u.scheme(), "https" | "http")) {
         pdf.to_string()
     } else {
         url::Url::parse(page_url).ok()?.join(pdf).ok()?.to_string()
@@ -1210,8 +1275,15 @@ pub struct DomExtraction {
     pub login: bool,
     #[serde(default)]
     pub challenge: bool,
+    /// Hard block (e.g. Access Denied / "you have been blocked") where no
+    /// interactive verification widget is available; waiting will not help.
+    #[serde(default)]
+    pub hard_block: bool,
     #[serde(default)]
     pub not_entitled: bool,
+    /// A real institutional session marker was observed ("Access provided by ...").
+    #[serde(default)]
+    pub institutional_access: bool,
     #[serde(default)]
     pub html_fulltext: bool,
     #[serde(default)]
@@ -1229,13 +1301,28 @@ pub struct DomExtraction {
 /// 5. Verified HTML fulltext body -> `CandidateFound` with `html_available: true`
 /// 6. Otherwise -> `Unsupported`
 pub fn classify(page_url: &str, ex: &DomExtraction) -> BrowserResolution {
+    if ex.hard_block {
+        return BrowserResolution {
+            status: BrowserStatus::Error,
+            final_url: Some(page_url.to_string()),
+            pdf_url: None,
+            title: ex.title.clone(),
+            message: Some(
+                "host_blocked: site refused access without a solvable verification step; wait or switch network and open the article manually"
+                    .into(),
+            ),
+            html_available: false,
+        };
+    }
     if ex.login {
         return BrowserResolution {
             status: BrowserStatus::NeedsLogin,
             final_url: Some(page_url.to_string()),
             pdf_url: None,
             title: ex.title.clone(),
-            message: Some("login or SSO page detected; one-shot institutional sign-in required".into()),
+            message: Some(
+                "login or SSO page detected; one-shot institutional sign-in required".into(),
+            ),
             html_available: false,
         };
     }
@@ -1260,12 +1347,17 @@ pub fn classify(page_url: &str, ex: &DomExtraction) -> BrowserResolution {
         };
     }
     if ex.not_entitled {
+        let msg = if ex.institutional_access {
+            "institutional session is active (Access provided by ...), but this journal/article is not in the subscription (confirmed NOT_ENTITLED)"
+        } else {
+            "publisher paywall has no active institutional-access marker; either the school has no subscription or the login/VPN session was not applied (NOT_ENTITLED)"
+        };
         return BrowserResolution {
             status: BrowserStatus::NotEntitled,
             final_url: Some(page_url.to_string()),
             pdf_url: None,
             title: ex.title.clone(),
-            message: Some("publisher paywall indicates no institutional subscription (NOT_ENTITLED)".into()),
+            message: Some(msg.into()),
             html_available: false,
         };
     }
@@ -1359,10 +1451,18 @@ const EXTRACT_JS: &str = r#"(() => {
   const text = (title + ' ' + bodyText).toLowerCase();
   const inUrl = /ezproxy|shibboleth|openathens|\/sso\b|\/login\b|sign[-_ ]?in|\/auth\b|auth\.|idp\b|wayf|oauth/.test(url);
   const hasPassword = !!document.querySelector('input[type=password]');
+  const institutionalAccess = /access provided by\s+[a-z0-9\u4e00-\u9fff]/i.test(text)
+    || /access through\s+[^\n]{1,80}(university|college|hospital|institute|library)/i.test(text)
+    || /logged in (as|via)[^\n]{0,60}(institution|university|hospital|library)/i.test(text)
+    || /访问由[^\n]{0,40}(大学|学院|医院|图书馆)/.test(text);
+  const hasInstitutionLogin = /sign in via your institution|institutional sign in|access through your institution|sign in through your institution|institution login|select your institution|sign in to my account|机构登录|通过机构登录|登录机构/i.test(text);
   const loginText = /wengine-vpn|institutional sign in|sign in via your institution|shibboleth login/.test(text) && !pdf;
-  const login = inUrl || hasPassword || loginText;
+  const login = inUrl || hasPassword || loginText || (hasInstitutionLogin && !institutionalAccess && !pdf);
   const challenge = /just a moment|cloudflare|turnstile|recaptcha|hcaptcha|access denied|verify you( are)? (a )?human|checking your browser|unusual traffic|cf-browser-verification|attention required/i.test(text + ' ' + url);
-  const notEntitled = !login && !challenge && !pdf && (
+  const hasInteractiveCaptcha = !!document.querySelector('iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], .cf-turnstile, #cf-turnstile, input[name="cf-turnstile-response"]');
+  const hardBlockText = /sorry, you have been blocked|you are unable to access|access denied|error 1020|request blocked|the request could not be satisfied|unusual activity|automated queries|blocked by|403 forbidden|security check failed|please contact support|incapsula incident|imperva|akamai reference|could not be satisfied|checking your browser before accessing/i.test(text + ' ' + url);
+  const hard_block = hardBlockText && !hasInteractiveCaptcha && !pdf;
+  const notEntitled = !login && !challenge && !pdf && (institutionalAccess || !hasInstitutionLogin) && (
     /your institution does not have access|not subscribed to this|purchase pdf|buy this article|rent this article|purchase access|subscribe to read full|buy article|instant access to the full article pdf/i.test(text)
   );
   const articleEl = document.querySelector('article, .article-body, .article__body, #bodymatter, .fulltext-view');
@@ -1374,7 +1474,9 @@ const EXTRACT_JS: &str = r#"(() => {
     pdf_url: pdf,
     login,
     challenge,
+    hard_block,
     not_entitled: notEntitled,
+    institutional_access: institutionalAccess,
     html_fulltext: htmlFulltext,
     redirecting,
     title: title || null
@@ -1443,7 +1545,12 @@ mod tests {
         assert_eq!(names, vec!["sess", "sub"]);
         // Fallback: no relevant cookie -> all live cookies.
         let got = filter_login_cookies(
-            vec![SavedCookie::simple("x", "v", Some("unrelated.example".into()), None)],
+            vec![SavedCookie::simple(
+                "x",
+                "v",
+                Some("unrelated.example".into()),
+                None,
+            )],
             "https://www.publisher.org/login",
             2_000_000,
         );
@@ -1461,7 +1568,9 @@ mod tests {
             pdf_url: pdf.map(str::to_string),
             login,
             challenge,
+            hard_block: false,
             not_entitled,
+            institutional_access: false,
             html_fulltext,
             redirecting: false,
             title: Some("T".into()),
@@ -1535,6 +1644,40 @@ mod tests {
         let r = error_resolution("boom", None);
         assert_eq!(r.status, BrowserStatus::Error);
         assert_eq!(r.message.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn hard_host_block_is_not_treated_as_solvable_challenge() {
+        let ex = DomExtraction {
+            hard_block: true,
+            challenge: true,
+            title: Some("Access Denied".into()),
+            ..Default::default()
+        };
+        let r = classify("https://publisher.example/article/pdf", &ex);
+        assert_eq!(r.status, BrowserStatus::Error);
+        assert!(r
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("host_blocked"));
+    }
+
+    #[test]
+    fn not_entitled_reports_active_institution_session() {
+        let mut ex = ex(None, false, false, true, false);
+        ex.institutional_access = true;
+        let r = classify("https://publisher.example/article", &ex);
+        assert_eq!(r.status, BrowserStatus::NotEntitled);
+        let msg = r.message.unwrap_or_default().to_ascii_lowercase();
+        assert!(msg.contains("institutional session is active"));
+        assert!(msg.contains("confirmed not_entitled"));
+        ex.institutional_access = false;
+        let r2 = classify("https://publisher.example/article", &ex);
+        assert!(r2
+            .message
+            .unwrap_or_default()
+            .contains("no active institutional-access marker"));
     }
 
     #[cfg(feature = "browser")]

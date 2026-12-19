@@ -41,8 +41,7 @@ impl ZoteroClient {
         let seg = parsed
             .path()
             .split('/')
-            .filter(|c| !c.is_empty())
-            .last()
+            .rfind(|c| !c.is_empty())
             .unwrap_or("api");
         let base = format!("{}://{}/{}", parsed.scheme(), parsed.authority(), seg);
         Ok(Self {
@@ -467,22 +466,38 @@ pub fn journal_article_payload_from_canonical(
         .doi
         .clone()
         .filter(|d| !d.trim().is_empty())
-        .or_else(|| canonical.and_then(|c| c.doi.clone()).filter(|d| !d.trim().is_empty()));
+        .or_else(|| {
+            canonical
+                .and_then(|c| c.doi.clone())
+                .filter(|d| !d.trim().is_empty())
+        });
     let pmid = paper
         .pmid
         .clone()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| canonical.and_then(|c| c.pmid.clone()).filter(|s| !s.trim().is_empty()));
+        .or_else(|| {
+            canonical
+                .and_then(|c| c.pmid.clone())
+                .filter(|s| !s.trim().is_empty())
+        });
     let pmcid = paper
         .pmcid
         .clone()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| canonical.and_then(|c| c.pmcid.clone()).filter(|s| !s.trim().is_empty()));
+        .or_else(|| {
+            canonical
+                .and_then(|c| c.pmcid.clone())
+                .filter(|s| !s.trim().is_empty())
+        });
     let arxiv_id = paper
         .arxiv_id
         .clone()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| canonical.and_then(|c| c.arxiv_id.clone()).filter(|s| !s.trim().is_empty()));
+        .or_else(|| {
+            canonical
+                .and_then(|c| c.arxiv_id.clone())
+                .filter(|s| !s.trim().is_empty())
+        });
 
     let title = paper
         .title
@@ -546,7 +561,12 @@ pub fn journal_article_payload_from_canonical(
                 obj["creators"] = serde_json::Value::Array(creators);
             }
         }
-        if let Some(journal) = c.journal.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(journal) = c
+            .journal
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             obj["publicationTitle"] = serde_json::json!(journal);
         }
         if let Some(abs) = c
@@ -794,7 +814,10 @@ mod tests {
         assert_eq!(v["itemType"], "journalArticle");
         assert_eq!(v["title"], "My Paper");
         assert_eq!(v["DOI"], "10.1000/xyz");
-        assert!(v.get("doi").is_none(), "Zotero API v3 requires uppercase DOI");
+        assert!(
+            v.get("doi").is_none(),
+            "Zotero API v3 requires uppercase DOI"
+        );
         assert_eq!(v["url"], "https://doi.org/10.1000/xyz");
         assert_eq!(v["date"], "2024");
         assert!(v.get("creators").is_none());

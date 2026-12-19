@@ -732,11 +732,7 @@ pub fn publisher_fast_urls(
             }
         }
         PublisherId::Acm => {
-            out.push((
-                format!("https://dl.acm.org/doi/pdf/{doi}"),
-                Format::Pdf,
-                64,
-            ));
+            out.push((format!("https://dl.acm.org/doi/pdf/{doi}"), Format::Pdf, 64));
         }
         PublisherId::Acs => {
             out.push((
@@ -1323,7 +1319,10 @@ mod tests {
             b"<html><title>406 Not Acceptable</title>Access Blocked</html>",
             Some("webvpn.zju.edu.cn"),
         );
-        assert!(matches!(decision, AccessDecision::WebVpnEgressBlocked { .. }));
+        assert!(matches!(
+            decision,
+            AccessDecision::WebVpnEgressBlocked { .. }
+        ));
     }
 
     #[test]

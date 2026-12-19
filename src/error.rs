@@ -40,7 +40,10 @@ pub enum FetchError {
     #[error("manual action required ({action_id}): {reason}")]
     ManualRequired { action_id: String, reason: String },
     #[error("manual action timed out ({action_id}) after {elapsed_secs}s")]
-    ManualTimeout { action_id: String, elapsed_secs: u64 },
+    ManualTimeout {
+        action_id: String,
+        elapsed_secs: u64,
+    },
     #[error("browser error: {0}")]
     Browser(String),
     #[error("auth error: {0}")]

@@ -22,9 +22,7 @@ use crate::browser::{
     BrowserDocument, BrowserResolution, BrowserStatus, InteractiveUnlockResult, ManualUnlockKind,
 };
 use crate::config::Config;
-use crate::domain::{
-    ManualUnlockRequest, PendingManualAction, SessionHealthEntry,
-};
+use crate::domain::{ManualUnlockRequest, PendingManualAction, SessionHealthEntry};
 use crate::error::{FetchError, Result};
 use crate::events::{now_ms, EventBus};
 use crate::session_vault::{canonical_publisher_key, SessionVault};
@@ -101,6 +99,12 @@ pub trait BrowserBackend: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Vec<u8>>>;
 
     fn close_session<'a>(&'a self, session: Box<dyn ManagedBrowserSession>) -> BoxFuture<'a, ()>;
+
+    /// True only for the real visible-browser backend that can show a
+    /// companion prompt window alongside the one-shot unlock browser.
+    fn prompt_capable(&self) -> bool {
+        false
+    }
 }
 
 /// Real Chromium CDP backend (compiled with `--features browser`).
@@ -136,6 +140,9 @@ impl ManagedBrowserSession for ChromiumSession {
 
 #[cfg(feature = "browser")]
 impl BrowserBackend for ChromiumBackend {
+    fn prompt_capable(&self) -> bool {
+        true
+    }
     fn launch_session<'a>(
         &'a self,
         profile_dir: &'a Path,
@@ -363,10 +370,7 @@ impl ManualUnlockTask {
             .ok()
             .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
         let publisher = req.publisher.clone().or_else(|| host.clone());
-        let channel = req
-            .channel
-            .clone()
-            .unwrap_or_else(|| "browser".to_string());
+        let channel = req.channel.clone().unwrap_or_else(|| "browser".to_string());
         let kind = match channel.to_ascii_lowercase().as_str() {
             "webvpn" => ManualUnlockKind::WebVpnLogin,
             "challenge" => ManualUnlockKind::Challenge,
@@ -398,7 +402,10 @@ impl ManualUnlockTask {
             .paper
             .as_ref()
             .map(|p| p.key())
-            .or_else(|| doi.as_deref().map(|d| format!("doi:{}", d.to_ascii_lowercase())))
+            .or_else(|| {
+                doi.as_deref()
+                    .map(|d| format!("doi:{}", d.to_ascii_lowercase()))
+            })
             .unwrap_or_else(|| scope.clone());
         let timeout = req
             .timeout_secs
@@ -420,10 +427,7 @@ impl ManualUnlockTask {
     }
 
     pub fn to_pending_action(&self, action_id: &str) -> PendingManualAction {
-        let publisher_label = self
-            .publisher
-            .as_deref()
-            .unwrap_or("the publisher");
+        let publisher_label = self.publisher.as_deref().unwrap_or("the publisher");
         let instructions = match self.kind {
             ManualUnlockKind::WebVpnLogin => format!(
                 "Sign in once to your school WebVPN ({publisher_label}). PaperForge-fetch will save the gateway session cookie and continue automatically."
@@ -567,6 +571,7 @@ impl Default for ManualCoordinator {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum BrowserCommand {
     Resolve {
         doi: String,
@@ -607,6 +612,7 @@ pub struct BrowserManager {
     stats: Arc<BrowserCounters>,
     manual: Arc<ManualCoordinator>,
     shutdown_token: CancellationToken,
+    prompt_capable: bool,
 }
 
 impl BrowserManager {
@@ -614,8 +620,10 @@ impl BrowserManager {
     /// (`ChromiumBackend` when compiled with `--features browser`).
     pub fn start(config: &Config, events: Arc<EventBus>) -> Self {
         let vault = Arc::new(
-            SessionVault::open(config.session_vault_path())
-                .unwrap_or_else(|_| SessionVault::open(std::env::temp_dir().join("paperforge-vault.json")).expect("temp vault")),
+            SessionVault::open(config.session_vault_path()).unwrap_or_else(|_| {
+                SessionVault::open(std::env::temp_dir().join("paperforge-vault.json"))
+                    .expect("temp vault")
+            }),
         );
         Self::start_with_vault(config, events, vault)
     }
@@ -646,6 +654,7 @@ impl BrowserManager {
         let stats = Arc::new(BrowserCounters::default());
         let manual = Arc::new(ManualCoordinator::default());
         let shutdown_token = CancellationToken::new();
+        let prompt_capable = backend.prompt_capable();
 
         let actor_config = config_arc.clone();
         let actor_events = events.clone();
@@ -672,7 +681,14 @@ impl BrowserManager {
             stats,
             manual,
             shutdown_token,
+            prompt_capable,
         }
+    }
+
+    /// True when the real visible Chromium backend is available to show a
+    /// manual-assist prompt alongside the unlock browser.
+    pub fn prompt_capable(&self) -> bool {
+        self.prompt_capable
     }
 
     pub fn session_vault(&self) -> &Arc<SessionVault> {
@@ -771,9 +787,7 @@ impl BrowserManager {
         let res = match deadline {
             Some(d) => tokio::time::timeout_at(d, reply_rx)
                 .await
-                .map_err(|_| {
-                    FetchError::Browser(format!("browser resolve timed out for {doi}"))
-                })?
+                .map_err(|_| FetchError::Browser(format!("browser resolve timed out for {doi}")))?
                 .map_err(|_| FetchError::Browser("browser manager dropped request".into()))??,
             None => reply_rx
                 .await
@@ -815,7 +829,8 @@ impl BrowserManager {
         url: &str,
         deadline: tokio::time::Instant,
     ) -> Result<(BrowserDocument, u32)> {
-        self.fetch_document_with_opens_inner(url, Some(deadline)).await
+        self.fetch_document_with_opens_inner(url, Some(deadline))
+            .await
     }
 
     async fn fetch_document_with_opens_inner(
@@ -927,13 +942,16 @@ impl BrowserManager {
     /// Trigger a previously registered pending manual action (e.g., when the
     /// user clicks "Unlock Once in Browser" in the Floating HUD).
     pub async fn trigger_pending_manual(&self, action_id: &str) -> Result<ManualUnlockOutcome> {
-        let task = self
-            .pending_manual_task(action_id)
-            .ok_or_else(|| FetchError::InvalidInput(format!("unknown manual action_id: {action_id}")))?;
+        let task = self.pending_manual_task(action_id).ok_or_else(|| {
+            FetchError::InvalidInput(format!("unknown manual action_id: {action_id}"))
+        })?;
         Ok(self.manual_unlock_and_fetch(task).await)
     }
 
-    pub async fn manual_unlock_from_request(&self, req: &ManualUnlockRequest) -> ManualUnlockOutcome {
+    pub async fn manual_unlock_from_request(
+        &self,
+        req: &ManualUnlockRequest,
+    ) -> ManualUnlockOutcome {
         if let Some(action_id) = req.action_id.as_deref() {
             if let Some(mut task) = self.pending_manual_task(action_id) {
                 if let Some(secs) = req.timeout_secs {
@@ -1120,7 +1138,9 @@ impl BrowserManager {
         let action = self.register_pending_manual(task.clone());
         let action_id = action.action_id.clone();
 
-        self.stats.manual_interventions.fetch_add(1, Ordering::SeqCst);
+        self.stats
+            .manual_interventions
+            .fetch_add(1, Ordering::SeqCst);
         self.stats.interactive_active.store(true, Ordering::SeqCst);
         self.events.manual_started(
             &action_id,
@@ -1382,7 +1402,12 @@ impl BrowserManager {
             self.events.manual_dismissed(&id, "daemon shutdown");
         }
         let (reply, rx) = oneshot::channel();
-        if self.tx.send(BrowserCommand::Shutdown { reply }).await.is_ok() {
+        if self
+            .tx
+            .send(BrowserCommand::Shutdown { reply })
+            .await
+            .is_ok()
+        {
             let _ = rx.await;
         }
     }
@@ -1645,13 +1670,12 @@ async fn browser_actor(
                                             ),
                                         );
                                     }
-                                    BrowserStatus::Error => {
-                                        if current.handle.is_exited() {
+                                    BrowserStatus::Error
+                                        if current.handle.is_exited() => {
                                             session = None;
                                             stats.active_sessions.store(0, Ordering::SeqCst);
                                             emit_metrics(&events, &stats);
                                         }
-                                    }
                                     _ => {}
                                 }
                                 let _ = reply.send(Ok(resolution));
@@ -2554,7 +2578,8 @@ mod tests {
         }));
         backend.set_fetch_document(doc2.clone());
 
-        let mgr = BrowserManager::with_backend(&config, events.clone(), vault.clone(), backend.clone());
+        let mgr =
+            BrowserManager::with_backend(&config, events.clone(), vault.clone(), backend.clone());
 
         // Paper 1: triggers ONE visible browser launch + ONE manual unlock, fetches in same session, persists cookies.
         let out1 = mgr
@@ -2796,11 +2821,7 @@ mod tests {
         );
     }
 
-    fn test_mgr() -> (
-        tempfile::TempDir,
-        BrowserManager,
-        Arc<MockBrowserBackend>,
-    ) {
+    fn test_mgr() -> (tempfile::TempDir, BrowserManager, Arc<MockBrowserBackend>) {
         let dir = tempfile::TempDir::new().unwrap();
         let mut config = Config::default();
         config.data_dir = dir.path().to_path_buf();
@@ -2838,13 +2859,11 @@ mod tests {
         wait_until(|| backend.fetch_calls.load(Ordering::SeqCst) >= 1).await;
         handle.abort();
 
-        let (doc, _) = tokio::time::timeout(
-            Duration::from_secs(2),
-            mgr.fetch_document_with_opens(url),
-        )
-        .await
-        .expect("actor must be freed by dropped fetch")
-        .unwrap();
+        let (doc, _) =
+            tokio::time::timeout(Duration::from_secs(2), mgr.fetch_document_with_opens(url))
+                .await
+                .expect("actor must be freed by dropped fetch")
+                .unwrap();
         assert!(doc.bytes.starts_with(b"%PDF-"));
 
         mgr.shutdown().await;

@@ -17,6 +17,7 @@
 //!   daemon `ReloadAuth`.
 
 use crate::error::{FetchError, Result};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -27,6 +28,8 @@ use uuid::Uuid;
 
 pub const TICKET_PREFIX: &str = "wengine_vpn_ticket";
 const VAULT_SCHEMA_VERSION: u32 = 1;
+const VAULT_ENVELOPE_SCHEMA: u32 = 2;
+const VAULT_PROTECTION_DPAPI: &str = "windows_dpapi_user";
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -180,6 +183,128 @@ struct VaultFile {
     publishers: BTreeMap<String, PublisherSession>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct EncryptedVaultEnvelope {
+    schema: u32,
+    encrypted: bool,
+    protection: String,
+    payload: String,
+}
+
+#[cfg(windows)]
+mod dpapi {
+    use std::ffi::c_void;
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    const ENTROPY: &[u8] = b"paperforge-fetch.session-vault.v2";
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *const c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *const c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    fn blob(bytes: &[u8]) -> DataBlob {
+        DataBlob {
+            cb_data: bytes.len() as u32,
+            pb_data: bytes.as_ptr() as *mut u8,
+        }
+    }
+
+    fn take_out(out: DataBlob) -> Result<Vec<u8>, String> {
+        if out.pb_data.is_null() || out.cb_data == 0 {
+            return Err("DPAPI returned an empty buffer".into());
+        }
+        let bytes =
+            unsafe { std::slice::from_raw_parts(out.pb_data, out.cb_data as usize).to_vec() };
+        unsafe {
+            LocalFree(out.pb_data as *mut c_void);
+        }
+        Ok(bytes)
+    }
+
+    pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+        let input = blob(plain);
+        let entropy = blob(ENTROPY);
+        let mut out = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                std::ptr::null(),
+                &entropy,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "CryptProtectData failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        take_out(out)
+    }
+
+    pub fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+        let input = blob(cipher);
+        let entropy = blob(ENTROPY);
+        let mut out = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &input,
+                std::ptr::null_mut(),
+                &entropy,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "CryptUnprotectData failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        take_out(out)
+    }
+}
+
 impl Default for VaultFile {
     fn default() -> Self {
         Self {
@@ -327,6 +452,7 @@ impl SessionVault {
     }
 
     /// Persist gateway cookies for a school/WebVPN profile. Never stores passwords.
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_school_cookies(
         &self,
         school_id: &str,
@@ -393,6 +519,7 @@ impl SessionVault {
 
     /// Persist authenticated session cookies for a publisher (e.g., after a
     /// one-shot manual unlock in the browser). Never stores passwords.
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_publisher_cookies(
         &self,
         publisher: &str,
@@ -551,13 +678,7 @@ impl SessionVault {
                     continue;
                 }
                 if let Ok(target_url) = url::Url::parse(&format!("https://{domain}/")) {
-                    add_cookies_to_jar(
-                        jar,
-                        &target_url,
-                        domain,
-                        std::slice::from_ref(cookie),
-                        now,
-                    );
+                    add_cookies_to_jar(jar, &target_url, domain, std::slice::from_ref(cookie), now);
                 }
             }
         }
@@ -827,17 +948,103 @@ fn load_vault_file(path: &Path) -> Result<(VaultFile, Option<FileStamp>)> {
     if !path.exists() {
         return Ok((VaultFile::default(), None));
     }
-    let raw = std::fs::read_to_string(path)?;
+    let bytes = read_secret_file_bytes(path)?;
+    let raw = String::from_utf8(bytes).map_err(|e| {
+        FetchError::Config(format!("invalid session vault {}: {e}", path.display()))
+    })?;
     if raw.trim().is_empty() {
         return Ok((VaultFile::default(), file_stamp(path)));
     }
-    let parsed: VaultFile = serde_json::from_str(&raw)
-        .map_err(|e| FetchError::Config(format!("invalid session vault {}: {e}", path.display())))?;
+    let parsed: VaultFile = serde_json::from_str(&raw).map_err(|e| {
+        FetchError::Config(format!("invalid session vault {}: {e}", path.display()))
+    })?;
     Ok((parsed, file_stamp(path)))
 }
 
-/// Write any cookie/vault JSON atomically with restricted file permissions.
+fn decrypt_secret_payload(raw: &[u8], path: &Path) -> Result<Vec<u8>> {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(raw) else {
+        return Ok(raw.to_vec());
+    };
+    if value.get("encrypted").and_then(|v| v.as_bool()) != Some(true) {
+        return Ok(raw.to_vec());
+    }
+    let envelope: EncryptedVaultEnvelope = serde_json::from_value(value).map_err(|e| {
+        FetchError::Config(format!(
+            "invalid encrypted secret file {}: {e}",
+            path.display()
+        ))
+    })?;
+    if envelope.schema != VAULT_ENVELOPE_SCHEMA {
+        return Err(FetchError::Config(format!(
+            "unsupported secret file schema {} in {}",
+            envelope.schema,
+            path.display()
+        )));
+    }
+    if envelope.protection != VAULT_PROTECTION_DPAPI {
+        return Err(FetchError::Config(format!(
+            "unsupported secret file protection '{}' in {}",
+            envelope.protection,
+            path.display()
+        )));
+    }
+    #[cfg(windows)]
+    {
+        let cipher = BASE64.decode(envelope.payload.as_bytes()).map_err(|e| {
+            FetchError::Config(format!(
+                "invalid encrypted secret file {}: {e}",
+                path.display()
+            ))
+        })?;
+        dpapi::unprotect(&cipher).map_err(|e| {
+            FetchError::Config(format!(
+                "cannot decrypt secret file {}: {e}",
+                path.display()
+            ))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = envelope;
+        Err(FetchError::Config(format!(
+            "secret file {} is protected with Windows DPAPI and cannot be decrypted on this platform",
+            path.display()
+        )))
+    }
+}
+
+/// Read a secret JSON/file written by `write_secret_file_atomic`, transparently
+/// decrypting the Windows DPAPI envelope and accepting legacy plaintext files.
+pub fn read_secret_file_bytes(path: &Path) -> Result<Vec<u8>> {
+    let raw = std::fs::read(path)?;
+    decrypt_secret_payload(&raw, path)
+}
+
+/// Write any cookie/vault JSON atomically with restricted file permissions and
+/// Windows DPAPI at-rest encryption.
 pub fn write_secret_file_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    let content = {
+        #[cfg(windows)]
+        {
+            let cipher = dpapi::protect(content)
+                .map_err(|e| FetchError::Config(format!("cannot encrypt secret file: {e}")))?;
+            let envelope = EncryptedVaultEnvelope {
+                schema: VAULT_ENVELOPE_SCHEMA,
+                encrypted: true,
+                protection: VAULT_PROTECTION_DPAPI.to_string(),
+                payload: BASE64.encode(cipher),
+            };
+            serde_json::to_vec_pretty(&envelope)?
+        }
+        #[cfg(not(windows))]
+        {
+            content.to_vec()
+        }
+    };
+    write_secret_file_atomic_raw(path, &content)
+}
+
+fn write_secret_file_atomic_raw(path: &Path, content: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -865,7 +1072,10 @@ pub fn write_secret_file_atomic(path: &Path, content: &[u8]) -> Result<()> {
         file.sync_all()?;
     }
     #[cfg(windows)]
-    if let Some(username) = std::env::var("USERNAME").ok().filter(|name| !name.is_empty()) {
+    if let Some(username) = std::env::var("USERNAME")
+        .ok()
+        .filter(|name| !name.is_empty())
+    {
         let principal = std::env::var("USERDOMAIN")
             .ok()
             .filter(|domain| !domain.is_empty())
@@ -1082,6 +1292,70 @@ mod tests {
         let jar_hdr = jar
             .cookies(&url::Url::parse("https://onlinelibrary.wiley.com/doi/10.1002/test").unwrap())
             .unwrap();
-        assert!(jar_hdr.to_str().unwrap().contains("JSESSIONID=wiley-token-123456"));
+        assert!(jar_hdr
+            .to_str()
+            .unwrap()
+            .contains("JSESSIONID=wiley-token-123456"));
+    }
+
+    #[test]
+    fn vault_round_trips_legacy_plaintext_and_never_writes_secret_plaintext_on_windows() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("session-vault.json");
+        let secret = "vault-secret-token-roundtrip-12345";
+
+        let legacy = r#"{
+            "schema": 1,
+            "updated_at_ms": 1,
+            "schools": {},
+            "publishers": {
+                "example.org": {
+                    "publisher": "example.org",
+                    "display_name": "Example",
+                    "domains": ["example.org"],
+                    "cookies": [{"name": "sid", "value": "legacy-secret", "path": "/"}],
+                    "source": "legacy",
+                    "updated_at_ms": 1
+                }
+            }
+        }"#;
+        std::fs::write(&path, legacy).unwrap();
+        let vault = SessionVault::open(&path).unwrap();
+        assert_eq!(
+            vault
+                .cookie_header_for_url("https://example.org/x")
+                .as_deref(),
+            Some("sid=legacy-secret")
+        );
+
+        vault
+            .upsert_publisher_cookies(
+                "example.org",
+                "Example",
+                vec!["example.org".into()],
+                vec![SavedCookie::simple(
+                    "sid",
+                    secret,
+                    Some(".example.org".into()),
+                    Some("/".into()),
+                )],
+                "test",
+                Some(true),
+                None,
+            )
+            .unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        #[cfg(windows)]
+        {
+            assert!(raw.contains("\"encrypted\": true"));
+            assert!(!raw.contains(secret));
+        }
+        let reopened = SessionVault::open(&path).unwrap();
+        assert_eq!(
+            reopened
+                .cookie_header_for_url("https://example.org/x")
+                .as_deref(),
+            Some(format!("sid={secret}").as_str())
+        );
     }
 }

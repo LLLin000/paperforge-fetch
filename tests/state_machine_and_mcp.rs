@@ -1,3 +1,5 @@
+#![allow(clippy::field_reassign_with_default)]
+
 use paperforge_fetch::browser::{BrowserDocument, BrowserResolution, BrowserStatus};
 use paperforge_fetch::browser_manager::{MockBrowserBackend, MockManualBehavior};
 use paperforge_fetch::config::Config;
@@ -100,8 +102,13 @@ fn fsm_transitions_checkpoint_reload_and_job_controls() {
     let papers: Vec<PaperRef> = (1..=4)
         .map(|i| PaperRef::parse_input(&format!("10.1016/j.fsm.{i}")).unwrap())
         .collect();
-    jm.create_job(Some("job-ckpt".into()), Some("FSM Test".into()), papers.clone(), None)
-        .unwrap();
+    jm.create_job(
+        Some("job-ckpt".into()),
+        Some("FSM Test".into()),
+        papers.clone(),
+        None,
+    )
+    .unwrap();
 
     // Paper 1 -> Ready; Paper 2 -> Failed; Paper 3 -> ManualRequired; Paper 4 -> stays RacingLanes (in-flight)
     jm.transition_paper(
@@ -165,9 +172,13 @@ fn fsm_transitions_checkpoint_reload_and_job_controls() {
     .unwrap();
 
     // Pause -> Resume -> RetryFailed
-    let paused = jm.control_job("job-ckpt", JobControlCommand::Pause).unwrap();
+    let paused = jm
+        .control_job("job-ckpt", JobControlCommand::Pause)
+        .unwrap();
     assert_eq!(paused.state, JobState::Paused);
-    let resumed = jm.control_job("job-ckpt", JobControlCommand::Resume).unwrap();
+    let resumed = jm
+        .control_job("job-ckpt", JobControlCommand::Resume)
+        .unwrap();
     assert_eq!(resumed.state, JobState::Running);
     let retried = jm
         .control_job("job-ckpt", JobControlCommand::RetryFailed)
@@ -194,6 +205,53 @@ fn fsm_transitions_checkpoint_reload_and_job_controls() {
         .control_job("job-ckpt", JobControlCommand::Cancel)
         .unwrap();
     assert_eq!(cancelled.state, JobState::Cancelled);
+}
+
+#[test]
+fn thousand_paper_incremental_checkpoints_survive_restart() {
+    let temp = TempDir::new().unwrap();
+    let jm = JobManager::open(temp.path(), None).unwrap();
+    let papers: Vec<PaperRef> = (0..1000)
+        .map(|i| PaperRef::parse_input(&format!("10.5555/soak.{i:04}")).unwrap())
+        .collect();
+    jm.create_job(
+        Some("job-soak".into()),
+        Some("1000 paper soak".into()),
+        papers.clone(),
+        None,
+    )
+    .unwrap();
+    for paper in &papers {
+        jm.transition_paper(
+            "job-soak",
+            &paper.key(),
+            PaperLifecycleState::RacingLanes,
+            Some(LaneMask::OPENALEX),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        jm.transition_paper(
+            "job-soak",
+            &paper.key(),
+            PaperLifecycleState::Ready,
+            Some(LaneMask::OPENALEX),
+            Some("ok".into()),
+            None,
+            None,
+        )
+        .unwrap();
+    }
+    let reloaded = JobManager::open(temp.path(), None).unwrap();
+    let job = reloaded.get_job("job-soak").expect("soak job reloads");
+    assert_eq!(job.state, JobState::Completed);
+    assert_eq!(job.papers.len(), 1000);
+    assert!(job
+        .papers
+        .values()
+        .all(|p| p.state == PaperLifecycleState::Ready));
+    assert!(reloaded.pending_papers_for_resume("job-soak").is_empty());
 }
 
 /// Collapses 4 same-publisher Elsevier DOIs into ONE grouped unlock card, then unlocks
@@ -238,6 +296,7 @@ async fn publisher_grouped_unlock_collapses_four_dois_and_cascades_zero_extra_br
     cfg.browser_headless = false;
     cfg.manual_unlock_enabled = false;
     cfg.manual_unlock_timeout = Duration::from_secs(5);
+    cfg.publisher_direct_enabled = false;
 
     let dois = [
         "10.1016/j.group.001",
@@ -268,7 +327,10 @@ async fn publisher_grouped_unlock_collapses_four_dois_and_cascades_zero_extra_br
             d,
             BrowserResolution {
                 status: BrowserStatus::NeedsLogin,
-                final_url: Some(format!("https://www.sciencedirect.com/science/article/pii/SG{}", i + 1)),
+                final_url: Some(format!(
+                    "https://www.sciencedirect.com/science/article/pii/SG{}",
+                    i + 1
+                )),
                 pdf_url: None,
                 title: Some("Sign in".into()),
                 message: Some("Elsevier SSO required".into()),
@@ -301,7 +363,9 @@ async fn publisher_grouped_unlock_collapses_four_dois_and_cascades_zero_extra_br
         .await
         .unwrap();
     assert_eq!(summary.total, 4);
-    assert!(results.iter().all(|r| r.status == OutcomeStatus::NeedsLogin));
+    assert!(results
+        .iter()
+        .all(|r| r.status == OutcomeStatus::NeedsLogin));
     assert_eq!(
         backend.manual_calls.load(Ordering::SeqCst),
         0,
@@ -321,7 +385,11 @@ async fn publisher_grouped_unlock_collapses_four_dois_and_cascades_zero_extra_br
         .manual_waiting_dois
         .get(&action_id)
         .expect("manual_waiting_dois populated");
-    assert_eq!(waiting.len(), 4, "all 4 waiting DOIs must be listed: {waiting:?}");
+    assert_eq!(
+        waiting.len(),
+        4,
+        "all 4 waiting DOIs must be listed: {waiting:?}"
+    );
 
     // Now configure backend so subsequent fetches on the unlocked session return CandidateFound + PDFs
     let doc_cascade = BrowserDocument {
@@ -338,8 +406,14 @@ async fn publisher_grouped_unlock_collapses_four_dois_and_cascades_zero_extra_br
             d,
             BrowserResolution {
                 status: BrowserStatus::CandidateFound,
-                final_url: Some(format!("https://www.sciencedirect.com/science/article/pii/SG{}", i + 1)),
-                pdf_url: Some(format!("https://www.sciencedirect.com/science/article/pii/SG{}/pdfft", i + 1)),
+                final_url: Some(format!(
+                    "https://www.sciencedirect.com/science/article/pii/SG{}",
+                    i + 1
+                )),
+                pdf_url: Some(format!(
+                    "https://www.sciencedirect.com/science/article/pii/SG{}/pdfft",
+                    i + 1
+                )),
                 title: Some("Group Unlock Paper".into()),
                 message: None,
                 html_available: false,
@@ -350,7 +424,10 @@ async fn publisher_grouped_unlock_collapses_four_dois_and_cascades_zero_extra_br
     let launches_before = backend.launches.load(Ordering::SeqCst);
     let unlock_val = fetcher.confirm_manual_action(&action_id).await.unwrap();
     assert_eq!(unlock_val["ok"], true, "unlock_val={unlock_val}");
-    assert_eq!(unlock_val["cascaded_count"], 3, "remaining 3 DOIs must cascade automatically");
+    assert_eq!(
+        unlock_val["cascaded_count"], 3,
+        "remaining 3 DOIs must cascade automatically"
+    );
     let unlocked: paperforge_fetch::PaperResult =
         serde_json::from_value(unlock_val["result"].clone()).unwrap();
     assert_eq!(unlocked.status, OutcomeStatus::FetchedBrowser);
@@ -359,7 +436,11 @@ async fn publisher_grouped_unlock_collapses_four_dois_and_cascades_zero_extra_br
         serde_json::from_value(unlock_val["cascaded_results"].clone()).unwrap();
     assert_eq!(cascaded.len(), 3);
     for c in &cascaded {
-        assert_eq!(c.status, OutcomeStatus::FetchedBrowser, "cascaded paper failed: {c:?}");
+        assert_eq!(
+            c.status,
+            OutcomeStatus::FetchedBrowser,
+            "cascaded paper failed: {c:?}"
+        );
         assert_eq!(c.telemetry.manual_interventions, 0);
         assert_eq!(c.telemetry.browser_opens, 0);
     }

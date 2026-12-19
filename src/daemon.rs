@@ -294,8 +294,8 @@ impl State {
 
     fn provider_context(&self) -> ProviderContext {
         let cfg = Arc::new(self.fetcher.config().clone());
-        let client = crate::http::build_client_with_config(&cfg)
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let client =
+            crate::http::build_client_with_config(&cfg).unwrap_or_else(|_| reqwest::Client::new());
         let limiter = Arc::new(RateLimiters::new(
             cfg.max_global_concurrency,
             cfg.max_host_concurrency,
@@ -392,7 +392,7 @@ impl State {
                 .fetch_many_with_options(batch, &job_id, options)
                 .await;
             let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
-            for ((idx, paper), result) in misses.into_iter().zip(fetched.into_iter()) {
+            for ((idx, paper), result) in misses.into_iter().zip(fetched) {
                 if let Some(artifact) = &result.artifact {
                     if let Some(s) = stamp(&artifact.path) {
                         cache.insert(
@@ -639,8 +639,14 @@ impl State {
         let cmd = parse_job_control_command(cmd_raw)?;
         let summary = self.fetcher.control_job(&job_id, cmd)?;
 
-        if matches!(cmd, JobControlCommand::Resume | JobControlCommand::RetryFailed) {
-            let pending = self.fetcher.job_manager().pending_papers_for_resume(&job_id);
+        if matches!(
+            cmd,
+            JobControlCommand::Resume | JobControlCommand::RetryFailed
+        ) {
+            let pending = self
+                .fetcher
+                .job_manager()
+                .pending_papers_for_resume(&job_id);
             if !pending.is_empty() {
                 let fetcher = self.fetcher.clone();
                 let jid = job_id.clone();
@@ -725,7 +731,10 @@ impl State {
         for m in &resolved {
             by_key.insert(m.query_key.clone(), CitationRecord::from(m));
             if let Some(d) = &m.doi {
-                by_key.insert(format!("doi:{}", d.to_ascii_lowercase()), CitationRecord::from(m));
+                by_key.insert(
+                    format!("doi:{}", d.to_ascii_lowercase()),
+                    CitationRecord::from(m),
+                );
             }
         }
         let records: Vec<CitationRecord> = refs
@@ -841,9 +850,13 @@ impl State {
         } else {
             None
         };
-        let bundle =
-            format_adapter::export_for_paperforge_with_options(&targets, &bundle_dir, &opts, browser_ref)
-                .await?;
+        let bundle = format_adapter::export_for_paperforge_with_options(
+            &targets,
+            &bundle_dir,
+            &opts,
+            browser_ref,
+        )
+        .await?;
         let manifest_path = bundle_dir.join("paperforge-manifest.v2.json");
         Ok(json!({
             "manifest_path": manifest_path,
@@ -871,7 +884,11 @@ impl State {
         let paper_opt: Option<PaperRef> = params
             .get("paper")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .or_else(|| doi_opt.as_deref().and_then(|d| PaperRef::parse_input(d).ok()));
+            .or_else(|| {
+                doi_opt
+                    .as_deref()
+                    .and_then(|d| PaperRef::parse_input(d).ok())
+            });
         let save_path = params
             .get("save_path")
             .and_then(|v| v.as_str())
@@ -885,7 +902,11 @@ impl State {
             let lookup_key = paper_opt
                 .as_ref()
                 .map(|p| p.key())
-                .or_else(|| doi_opt.as_deref().map(|d| format!("doi:{}", d.to_ascii_lowercase())))
+                .or_else(|| {
+                    doi_opt
+                        .as_deref()
+                        .map(|d| format!("doi:{}", d.to_ascii_lowercase()))
+                })
                 .ok_or_else(|| {
                     FetchError::InvalidInput("render_pdf requires `path`, `doi`, or `paper`".into())
                 })?;
@@ -916,7 +937,9 @@ impl State {
             // 2. Otherwise fetch on demand if we have a PaperRef.
             if candidate_path.as_ref().is_none_or(|p| !p.is_file()) {
                 let pref = paper_opt.clone().ok_or_else(|| {
-                    FetchError::InvalidInput("render_pdf could not resolve a local file or PaperRef".into())
+                    FetchError::InvalidInput(
+                        "render_pdf could not resolve a local file or PaperRef".into(),
+                    )
                 })?;
                 let fetched = self
                     .fetch_papers(vec![pref], Uuid::new_v4().to_string(), false)
@@ -1051,9 +1074,10 @@ impl State {
             },
             DaemonRequest::ControlJob {
                 job_id, command, ..
-            } => self
-                .control_job(json!({ "job_id": job_id, "command": command }))
-                .await,
+            } => {
+                self.control_job(json!({ "job_id": job_id, "command": command }))
+                    .await
+            }
             DaemonRequest::ExportCitations {
                 format,
                 dois,
@@ -1315,7 +1339,9 @@ fn predict_quick_channel(item: &input_parser::ParsedInputItem) -> &'static str {
         }
     }
     if let Some(doi) = item.doi.as_deref() {
-        if doi.starts_with("10.3390/") || doi.starts_with("10.1101/") || doi.starts_with("10.48550/")
+        if doi.starts_with("10.3390/")
+            || doi.starts_with("10.1101/")
+            || doi.starts_with("10.48550/")
         {
             return "oa_direct";
         }

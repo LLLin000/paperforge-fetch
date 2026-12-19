@@ -1,3 +1,5 @@
+#![allow(clippy::field_reassign_with_default)]
+
 use paperforge_fetch::browser::{
     is_process_alive, kill_process_tree, BrowserDocument, BrowserResolution, BrowserStatus,
     ManualUnlockKind,
@@ -58,8 +60,11 @@ fn build_valid_pdf(title: &str, doi: &str) -> Vec<u8> {
     let body = format!(
         "{safe_title} {doi} Background methods results conclusion clinical outcomes verified study text"
     );
-    doc.add_page_contents(page, format!("BT /F1 12 Tf 72 720 Td ({body}) Tj ET").into_bytes())
-        .expect("add page contents");
+    doc.add_page_contents(
+        page,
+        format!("BT /F1 12 Tf 72 720 Td ({body}) Tj ET").into_bytes(),
+    )
+    .expect("add page contents");
     let pages = doc.add_object(Object::Dictionary(
         [
             (b"Type".to_vec(), Object::Name(b"Pages".to_vec())),
@@ -124,45 +129,46 @@ impl OfflineMockApi {
                         .unwrap_or("/");
                     let path = target.split('?').next().unwrap_or("/");
 
-                    let (status, extra_headers, ctype, body): (&str, &str, &str, Vec<u8>) =
-                        if path.starts_with("/elsevier-not-entitled/") {
-                            (
-                                "200 OK",
-                                "X-ELS-Status: RESOURCE_NOT_FOUND - LIMITED_TO_FIRST_PAGE\r\n",
-                                "application/pdf",
-                                b"%PDF-1.4\nfirst page only".to_vec(),
-                            )
-                        } else if path.starts_with("/works/") {
-                            (
+                    let (status, extra_headers, ctype, body): (&str, &str, &str, Vec<u8>) = if path
+                        .starts_with("/elsevier-not-entitled/")
+                    {
+                        (
+                            "200 OK",
+                            "X-ELS-Status: RESOURCE_NOT_FOUND - LIMITED_TO_FIRST_PAGE\r\n",
+                            "application/pdf",
+                            b"%PDF-1.4\nfirst page only".to_vec(),
+                        )
+                    } else if path.starts_with("/works/") {
+                        (
                                 "200 OK",
                                 "",
                                 "application/json",
                                 br#"{"has_content":{"pdf":false},"best_oa_location":null,"locations":[]}"#.to_vec(),
                             )
-                        } else if path == "/idconv" {
-                            (
-                                "200 OK",
-                                "",
-                                "application/json",
-                                br#"{"records":[]}"#.to_vec(),
-                            )
-                        } else if path == "/search" {
-                            (
-                                "200 OK",
-                                "",
-                                "application/json",
-                                br#"{"list":{"entry":[]}}"#.to_vec(),
-                            )
-                        } else if path.starts_with("/v2/") {
-                            (
-                                "200 OK",
-                                "",
-                                "application/json",
-                                br#"{"best_oa_location":null,"oa_locations":[]}"#.to_vec(),
-                            )
-                        } else {
-                            ("404 Not Found", "", "text/plain", b"not found".to_vec())
-                        };
+                    } else if path == "/idconv" {
+                        (
+                            "200 OK",
+                            "",
+                            "application/json",
+                            br#"{"records":[]}"#.to_vec(),
+                        )
+                    } else if path == "/search" {
+                        (
+                            "200 OK",
+                            "",
+                            "application/json",
+                            br#"{"list":{"entry":[]}}"#.to_vec(),
+                        )
+                    } else if path.starts_with("/v2/") {
+                        (
+                            "200 OK",
+                            "",
+                            "application/json",
+                            br#"{"best_oa_location":null,"oa_locations":[]}"#.to_vec(),
+                        )
+                    } else {
+                        ("404 Not Found", "", "text/plain", b"not found".to_vec())
+                    };
 
                     let resp = format!(
                         "HTTP/1.1 {status}\r\n{extra_headers}Content-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -200,6 +206,7 @@ impl OfflineMockApi {
         cfg.manual_unlock_enabled = true;
         cfg.manual_unlock_timeout = Duration::from_secs(3);
         cfg.institution_enabled = false;
+        cfg.publisher_direct_enabled = false;
         cfg
     }
 }
@@ -293,7 +300,9 @@ async fn one_shot_manual_unlock_verifies_pdf_persists_auth_and_reuses_for_second
         cache_tier_hint: CacheTier::ColdNetwork,
         ..Default::default()
     };
-    let res1 = fetcher.fetch_paper_with_options(p1, "job-1", opts.clone()).await;
+    let res1 = fetcher
+        .fetch_paper_with_options(p1, "job-1", opts.clone())
+        .await;
     assert_eq!(res1.status, OutcomeStatus::FetchedBrowser, "res1={res1:?}");
     let art1 = res1.artifact.as_ref().expect("verified artifact 1");
     assert!(art1.path.is_file());
@@ -335,8 +344,14 @@ async fn one_shot_manual_unlock_verifies_pdf_persists_auth_and_reuses_for_second
     let art2 = res2.artifact.as_ref().expect("verified artifact 2");
     assert!(art2.path.is_file());
     assert!(art2.verification.ok);
-    assert_eq!(res2.telemetry.browser_opens, 0, "2nd paper must open 0 new browsers");
-    assert_eq!(res2.telemetry.manual_interventions, 0, "2nd paper must need 0 manual actions");
+    assert_eq!(
+        res2.telemetry.browser_opens, 0,
+        "2nd paper must open 0 new browsers"
+    );
+    assert_eq!(
+        res2.telemetry.manual_interventions, 0,
+        "2nd paper must need 0 manual actions"
+    );
     assert_eq!(
         backend.launches.load(Ordering::SeqCst),
         launches_after_p1,
@@ -432,7 +447,10 @@ async fn deferred_manual_unlock_registers_pending_action_then_confirms_cleanly()
     let confirmed: paperforge_fetch::PaperResult =
         serde_json::from_value(confirmed_json).expect("PaperResult json");
     assert_eq!(confirmed.status, OutcomeStatus::FetchedBrowser);
-    assert!(confirmed.artifact.as_ref().is_some_and(|a| a.path.is_file()));
+    assert!(confirmed
+        .artifact
+        .as_ref()
+        .is_some_and(|a| a.path.is_file()));
     assert_eq!(confirmed.telemetry.manual_interventions, 1);
     assert_eq!(backend.manual_calls.load(Ordering::SeqCst), 1);
     assert!(
@@ -642,7 +660,10 @@ async fn browser_lifecycle_single_launch_idle_close_and_zero_orphan_shutdown() {
         mgr.manual_unlock_and_fetch(mk("10.1016/j.coal.3")),
     );
     for r in [&r1, &r2, &r3] {
-        assert!(matches!(r, ManualUnlockOutcome::Fetched { .. }), "got {r:?}");
+        assert!(
+            matches!(r, ManualUnlockOutcome::Fetched { .. }),
+            "got {r:?}"
+        );
     }
     assert_eq!(backend.launches.load(Ordering::SeqCst), 1);
     assert_eq!(backend.visible_launches.load(Ordering::SeqCst), 1);
@@ -683,7 +704,10 @@ async fn browser_lifecycle_single_launch_idle_close_and_zero_orphan_shutdown() {
         .expect("spawn dummy child");
 
     let pid = child.id();
-    assert!(is_process_alive(pid).await, "spawned dummy child should be alive");
+    assert!(
+        is_process_alive(pid).await,
+        "spawned dummy child should be alive"
+    );
     kill_process_tree(pid).await;
     let _ = child.wait();
     assert!(
@@ -713,7 +737,10 @@ async fn smoke_real_chrome_one_shot_lifecycle() {
 
     let fetcher = Fetcher::new(cfg).expect("fetcher");
     // Trigger real browser launch via resolve on a local mock DOI
-    let _ = fetcher.browser_manager().resolve("10.1016/j.smoke.orphan").await;
+    let _ = fetcher
+        .browser_manager()
+        .resolve("10.1016/j.smoke.orphan")
+        .await;
     assert_eq!(
         fetcher.browser_manager().active_sessions(),
         1,
@@ -741,6 +768,110 @@ async fn smoke_real_chrome_one_shot_lifecycle() {
         survivors.is_empty() && remaining_by_profile.is_empty(),
         "real Chrome shutdown left orphan processes! initial={active_pids:?} survivors={survivors:?} remaining_by_profile={remaining_by_profile:?}"
     );
+}
+
+/// Batch mode must defer solvable manual work to a background prompt so other
+/// papers keep downloading, then merge the unlocked result back into the batch.
+#[tokio::test]
+async fn batch_interactive_defers_manual_unlock_and_merges_result() {
+    let api = OfflineMockApi::start().await;
+    let temp = TempDir::new().unwrap();
+    let mut cfg = api.base_config(&temp);
+    cfg.browser_headless = true;
+    cfg.manual_unlock_enabled = false;
+
+    let doi1 = "10.1016/j.batch.manual.001";
+    let doi2 = "10.1002/batch.auto.002";
+    let pdf1 = build_valid_pdf("Batch Manual Article", doi1);
+    let pdf2 = build_valid_pdf("Batch Auto Article", doi2);
+    let doc1 = BrowserDocument {
+        bytes: pdf1,
+        format: Format::Pdf,
+        final_url: "https://www.sciencedirect.com/science/article/pii/SB1".into(),
+        pdf_url: Some("https://www.sciencedirect.com/science/article/pii/SB1/pdfft".into()),
+        title: Some("Batch Manual Article".into()),
+        cookies: vec![SavedCookie::simple(
+            "sd_session",
+            "batch-cookie",
+            Some(".sciencedirect.com".into()),
+            Some("/".into()),
+        )],
+    };
+    let doc2 = BrowserDocument {
+        bytes: pdf2,
+        format: Format::Pdf,
+        final_url: "https://onlinelibrary.wiley.com/doi/10.1002/batch.auto.002".into(),
+        pdf_url: Some("https://onlinelibrary.wiley.com/doi/pdf/10.1002/batch.auto.002".into()),
+        title: Some("Batch Auto Article".into()),
+        cookies: vec![],
+    };
+    let backend = Arc::new(MockBrowserBackend::new(MockManualBehavior::SucceedAfter {
+        delay: Duration::from_millis(80),
+        document: doc1,
+    }));
+    backend.set_resolve(
+        doi1,
+        BrowserResolution {
+            status: BrowserStatus::NeedsLogin,
+            final_url: Some("https://www.sciencedirect.com/science/article/pii/SB1".into()),
+            pdf_url: None,
+            title: Some("Login".into()),
+            message: Some("institutional SSO required".into()),
+            html_available: false,
+        },
+    );
+    backend.set_resolve(
+        doi2,
+        BrowserResolution {
+            status: BrowserStatus::CandidateFound,
+            final_url: Some("https://onlinelibrary.wiley.com/doi/10.1002/batch.auto.002".into()),
+            pdf_url: Some("https://onlinelibrary.wiley.com/doi/pdf/10.1002/batch.auto.002".into()),
+            title: Some("Batch Auto Article".into()),
+            message: None,
+            html_available: false,
+        },
+    );
+    backend.set_fetch_document(doc2);
+
+    let fetcher = Fetcher::with_browser_backend(cfg, backend.clone()).expect("fetcher");
+    let mut p1 = PaperRef::parse_input(doi1).unwrap();
+    p1.title = Some("Batch Manual Article".into());
+    let mut p2 = PaperRef::parse_input(doi2).unwrap();
+    p2.title = Some("Batch Auto Article".into());
+
+    let results = fetcher
+        .fetch_many_with_options(
+            vec![p1, p2],
+            "job-batch-deferred",
+            FetchOptions {
+                interactive_manual: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(results.len(), 2);
+    assert_eq!(
+        results[0].status,
+        OutcomeStatus::FetchedBrowser,
+        "r0={:?}",
+        results[0]
+    );
+    assert!(results[0]
+        .artifact
+        .as_ref()
+        .is_some_and(|a| a.path.is_file()));
+    assert_eq!(
+        results[1].status,
+        OutcomeStatus::FetchedBrowser,
+        "r1={:?}",
+        results[1]
+    );
+    assert!(results[1]
+        .artifact
+        .as_ref()
+        .is_some_and(|a| a.path.is_file()));
+    assert_eq!(backend.manual_calls.load(Ordering::SeqCst), 1);
+    fetcher.shutdown().await;
 }
 
 #[cfg(feature = "browser")]

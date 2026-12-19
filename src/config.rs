@@ -76,6 +76,9 @@ pub struct Config {
     pub network_proxy: Option<String>,
     /// Explicit opt-in to accept self-signed certificates on private campus gateways.
     pub accept_invalid_certs: bool,
+    /// Race direct publisher PDF URLs for known publishers alongside OA APIs.
+    /// Disable in offline/mock harnesses so they never touch real publisher hosts.
+    pub publisher_direct_enabled: bool,
 }
 
 impl Default for Config {
@@ -111,7 +114,7 @@ impl Default for Config {
             zotero_base_url: "http://localhost:23119/api".to_string(),
             zotero_auto_attach: false,
             browser_enabled: false,
-            browser_headless: false,
+            browser_headless: true,
             browser_executable: None,
             browser_timeout: Duration::from_secs(45),
             browser_idle_timeout: Duration::from_secs(30),
@@ -141,6 +144,7 @@ impl Default for Config {
             shibboleth_wayf: None,
             network_proxy: None,
             accept_invalid_certs: false,
+            publisher_direct_enabled: true,
         }
     }
 }
@@ -227,7 +231,9 @@ impl Config {
         }
         cfg.zotero_auto_attach = env_bool("PAPERFORGE_FETCH_ZOTERO_AUTO_ATTACH");
         cfg.browser_enabled = env_bool("PAPERFORGE_FETCH_BROWSER_ENABLED");
-        cfg.browser_headless = env_bool("PAPERFORGE_FETCH_BROWSER_HEADLESS");
+        if env_nonempty("PAPERFORGE_FETCH_BROWSER_HEADLESS").is_some() {
+            cfg.browser_headless = env_bool("PAPERFORGE_FETCH_BROWSER_HEADLESS");
+        }
         if let Some(v) = env_nonempty("PAPERFORGE_FETCH_BROWSER_EXECUTABLE") {
             cfg.browser_executable = Some(PathBuf::from(v));
         }
@@ -299,6 +305,12 @@ impl Config {
         cfg.shibboleth_wayf = env_nonempty("PAPERFORGE_FETCH_SHIBBOLETH_WAYF");
         cfg.network_proxy = env_nonempty("PAPERFORGE_FETCH_NETWORK_PROXY");
         cfg.accept_invalid_certs = env_bool("PAPERFORGE_FETCH_ACCEPT_INVALID_CERTS");
+        if let Some(v) = env_nonempty("PAPERFORGE_FETCH_PUBLISHER_DIRECT") {
+            cfg.publisher_direct_enabled = matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
+        }
 
         Ok(cfg)
     }

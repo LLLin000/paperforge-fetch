@@ -24,7 +24,10 @@ use crate::domain::{
 };
 use crate::error::{FetchError, Result};
 pub use crate::session_vault::SavedCookie;
-use crate::session_vault::{write_secret_file_atomic, SessionVault, TICKET_PREFIX as VAULT_TICKET_PREFIX};
+use crate::session_vault::{
+    read_secret_file_bytes, write_secret_file_atomic, SessionVault,
+    TICKET_PREFIX as VAULT_TICKET_PREFIX,
+};
 use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
 use aes::Aes128;
 use serde::{Deserialize, Serialize};
@@ -203,7 +206,10 @@ pub fn search_school_presets(query: Option<&str>) -> Vec<SchoolPreset> {
             url_style: None,
         },
     ];
-    let Some(q) = query.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) else {
+    let Some(q) = query
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    else {
         return presets;
     };
     presets
@@ -224,17 +230,17 @@ pub fn carsi_wayfless_url(real_url: &str, idp_entity: &str) -> Result<String> {
         .host_str()
         .ok_or_else(|| FetchError::Config("URL has no host".into()))?
         .to_ascii_lowercase();
-    let target_encoded = url::form_urlencoded::byte_serialize(real_url.as_bytes()).collect::<String>();
-    let idp_encoded = url::form_urlencoded::byte_serialize(idp_entity.as_bytes()).collect::<String>();
+    let target_encoded =
+        url::form_urlencoded::byte_serialize(real_url.as_bytes()).collect::<String>();
+    let idp_encoded =
+        url::form_urlencoded::byte_serialize(idp_entity.as_bytes()).collect::<String>();
 
     let initiation = if host.contains("sciencedirect.com") || host.contains("elsevier.com") {
         format!(
             "https://www.sciencedirect.com/user/institution/login?targetURL={target_encoded}&entityID={idp_encoded}"
         )
     } else if host.contains("springer.com") || host.contains("nature.com") {
-        format!(
-            "https://wayf.springernature.com/?redirect_uri={target_encoded}&idp={idp_encoded}"
-        )
+        format!("https://wayf.springernature.com/?redirect_uri={target_encoded}&idp={idp_encoded}")
     } else if host.contains("wiley.com") {
         format!(
             "https://onlinelibrary.wiley.com/action/ssostart?idp={idp_encoded}&redirectUri={target_encoded}"
@@ -255,7 +261,7 @@ pub fn carsi_wayfless_url(real_url: &str, idp_entity: &str) -> Result<String> {
         format!("https://carsi.cqvip.com/?returnurl={target_encoded}")
     } else {
         // Generic Shibboleth DS/WAYF initiation
-        format!("{real_url}")
+        real_url.to_string()
     };
     Ok(initiation)
 }
@@ -472,10 +478,7 @@ impl InstitutionClient {
     }
 
     fn auth_snapshot(&self) -> AuthState {
-        self.auth
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.auth.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn has_credentials(&self, state: &AuthState) -> bool {
@@ -631,7 +634,10 @@ impl InstitutionClient {
                 }
                 Some(header)
             }
-            WebVpnKind::EzProxy | WebVpnKind::Custom | WebVpnKind::Carsi | WebVpnKind::Shibboleth => {
+            WebVpnKind::EzProxy
+            | WebVpnKind::Custom
+            | WebVpnKind::Carsi
+            | WebVpnKind::Shibboleth => {
                 if state.cookies.is_empty() {
                     None
                 } else {
@@ -658,13 +664,14 @@ impl InstitutionClient {
                 self.url_style,
             ),
             WebVpnKind::EzProxy | WebVpnKind::Custom => {
-                let template = self.template.as_deref().unwrap_or(
-                    if self.kind == WebVpnKind::EzProxy {
-                        "{base}/login?url={url_encoded}"
-                    } else {
-                        "{base}/https/{url}"
-                    },
-                );
+                let template =
+                    self.template
+                        .as_deref()
+                        .unwrap_or(if self.kind == WebVpnKind::EzProxy {
+                            "{base}/login?url={url_encoded}"
+                        } else {
+                            "{base}/https/{url}"
+                        });
                 apply_url_template(template, &self.webvpn_base, real_url)
             }
             WebVpnKind::Carsi | WebVpnKind::Shibboleth => {
@@ -730,8 +737,7 @@ impl InstitutionClient {
             auth.session_valid = if present { Some(true) } else { Some(false) };
             auth.generation = auth.generation.wrapping_add(1);
         }
-        *self.file_stamp.lock().unwrap_or_else(|e| e.into_inner()) =
-            file_stamp(&self.ticket_file);
+        *self.file_stamp.lock().unwrap_or_else(|e| e.into_inner()) = file_stamp(&self.ticket_file);
         *self.last_event.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.clear_publisher_webvpn_blocks();
         self.publish_webvpn(
@@ -902,10 +908,7 @@ impl InstitutionClient {
                 state: pub_entry.state.clone(),
                 valid: pub_entry.session_valid,
                 cookie_count: pub_entry.cookie_count,
-                base_url: pub_entry
-                    .domains
-                    .first()
-                    .map(|d| format!("https://{d}")),
+                base_url: pub_entry.domains.first().map(|d| format!("https://{d}")),
                 updated_at_ms: Some(pub_entry.updated_at_ms),
                 message: pub_entry.last_message.clone(),
             });
@@ -960,12 +963,7 @@ impl InstitutionClient {
         let present = self.ticket_present();
         self.publish_webvpn("expired", present, Some(false), Some(message));
         if let Some(events) = &self.events {
-            events.login_required(
-                "webvpn",
-                Some(self.webvpn_base.as_str()),
-                doi,
-                message,
-            );
+            events.login_required("webvpn", Some(self.webvpn_base.as_str()), doi, message);
         }
         true
     }
@@ -1393,7 +1391,8 @@ fn load_auth_state(
                 Some("/".to_string()),
             ));
         }
-    } else if let Ok(raw) = std::fs::read_to_string(config.webvpn_ticket_path()) {
+    } else if let Ok(bytes) = read_secret_file_bytes(&config.webvpn_ticket_path()) {
+        let raw = String::from_utf8_lossy(&bytes);
         cookies = parse_saved_cookies(&raw, &fallback_ticket_name);
     }
 
@@ -1663,7 +1662,9 @@ pub async fn interactive_webvpn_login_with_vault(
         Err(e) => {
             crate::browser::close_browser(&mut browser).await;
             handler_task.abort();
-            return Err(FetchError::Provider(format!("create WebVPN login page: {e}")));
+            return Err(FetchError::Provider(format!(
+                "create WebVPN login page: {e}"
+            )));
         }
     };
     let mut load_events = match page.event_listener::<EventLoadEventFired>().await {
@@ -1969,7 +1970,11 @@ mod tests {
     #[test]
     fn classifies_gateway_responses_honestly() {
         assert_eq!(
-            classify_gateway_response(406, "https://webvpn.zju.edu.cn/https/abc", b"Access Blocked"),
+            classify_gateway_response(
+                406,
+                "https://webvpn.zju.edu.cn/https/abc",
+                b"Access Blocked"
+            ),
             GatewayResponseClass::PublisherBlockedOnWebVpn
         );
         assert_eq!(
@@ -2081,7 +2086,10 @@ mod tests {
         assert!(client.sync_auth_if_changed());
         assert!(client.ticket_present());
         assert_eq!(client.session_valid(), None);
-        assert!(client.cookie_header().unwrap().contains("second-ticket-longer"));
+        assert!(client
+            .cookie_header()
+            .unwrap()
+            .contains("second-ticket-longer"));
     }
 
     #[test]

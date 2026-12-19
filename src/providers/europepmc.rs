@@ -130,11 +130,14 @@ mod tests {
             let c = pmcid_candidates(raw, &format!("{BASE}/"));
             assert_eq!(c.len(), 2, "raw={raw:?}");
             assert_eq!(
-                c[0].url,
-                "https://europepmc.org/articles/PMC12345?pdf=render",
+                c[0].url, "https://europepmc.org/articles/PMC12345?pdf=render",
                 "raw={raw:?}"
             );
-            assert_eq!(c[1].url, format!("{BASE}/PMC12345/fullTextXML"), "raw={raw:?}");
+            assert_eq!(
+                c[1].url,
+                format!("{BASE}/PMC12345/fullTextXML"),
+                "raw={raw:?}"
+            );
         }
         // Search-path normalization too.
         let j = json!({ "list": { "entry": [ { "pmcid": "pmc999" } ] } });

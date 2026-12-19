@@ -102,10 +102,7 @@ impl McpContext {
     }
 
     fn get_cached_result(&self, key_or_doi: &str) -> Option<PaperResult> {
-        let cache = self
-            .results_cache
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let cache = self.results_cache.read().unwrap_or_else(|e| e.into_inner());
         let normalized = key_or_doi.trim().to_ascii_lowercase();
         cache
             .get(&normalized)
@@ -144,9 +141,8 @@ pub async fn run_mcp_stdio(config: Config, fetcher: Arc<Fetcher>) -> Result<()> 
                         let len: usize = match len_str.trim().parse() {
                             Ok(n) => n,
                             Err(_) => {
-                                let _ = tx.send(Err(format!(
-                                    "invalid Content-Length header: {trimmed}"
-                                )));
+                                let _ = tx
+                                    .send(Err(format!("invalid Content-Length header: {trimmed}")));
                                 break;
                             }
                         };
@@ -183,19 +179,13 @@ pub async fn run_mcp_stdio(config: Config, fetcher: Arc<Fetcher>) -> Result<()> 
         }
     });
 
-    let (responses_tx, mut responses_rx) =
-        mpsc::unbounded_channel::<(String, bool)>();
+    let (responses_tx, mut responses_rx) = mpsc::unbounded_channel::<(String, bool)>();
     let writer = tokio::spawn(async move {
         while let Some((resp, framed)) = responses_rx.recv().await {
             let stdout = std::io::stdout();
             let mut out = stdout.lock();
             if framed {
-                write!(
-                    out,
-                    "Content-Length: {}\r\n\r\n{}",
-                    resp.len(),
-                    resp
-                )?;
+                write!(out, "Content-Length: {}\r\n\r\n{}", resp.len(), resp)?;
             } else {
                 writeln!(out, "{resp}")?;
             }
@@ -229,7 +219,9 @@ pub async fn run_mcp_stdio(config: Config, fetcher: Arc<Fetcher>) -> Result<()> 
 
     while requests.join_next().await.is_some() {}
     drop(responses_tx);
-    let write_result = writer.await.map_err(|e| FetchError::InvalidInput(e.to_string()))?;
+    let write_result = writer
+        .await
+        .map_err(|e| FetchError::InvalidInput(e.to_string()))?;
     ctx.fetcher.shutdown().await;
     if let Some(err) = input_error {
         return Err(err);
@@ -331,7 +323,8 @@ fn redact_mcp_value(value: &mut Value, api_key: Option<&str>) {
             }
             if let Some(key) = api_key.filter(|key| !key.is_empty()) {
                 *text = text.replace(key, "REDACTED");
-                let encoded: String = url::form_urlencoded::byte_serialize(key.as_bytes()).collect();
+                let encoded: String =
+                    url::form_urlencoded::byte_serialize(key.as_bytes()).collect();
                 *text = text.replace(&encoded, "REDACTED");
             }
         }
@@ -412,12 +405,7 @@ async fn handle_tools_call(
         "zotero_push" => tool_zotero_push(&args, ctx).await,
         "schools" => tool_schools(&args),
         "doctor" => tool_doctor(ctx).await,
-        other => {
-            return Err((
-                JSONRPC_METHOD_NOT_FOUND,
-                format!("unknown tool: {other}"),
-            ))
-        }
+        other => return Err((JSONRPC_METHOD_NOT_FOUND, format!("unknown tool: {other}"))),
     };
 
     match outcome {
@@ -437,7 +425,8 @@ async fn handle_tools_call(
                 "error": err.to_string(),
                 "tool": name,
             });
-            let text = serde_json::to_string_pretty(&err_payload).unwrap_or_else(|_| err.to_string());
+            let text =
+                serde_json::to_string_pretty(&err_payload).unwrap_or_else(|_| err.to_string());
             Ok(json!({
                 "content": [{
                     "type": "text",
@@ -849,6 +838,7 @@ async fn tool_fetch_papers(args: &Value, ctx: &McpContext) -> Result<Value> {
         manual_timeout_secs: None,
         allow_browser: args.get("allow_browser").and_then(|v| v.as_bool()),
         allow_institution: args.get("allow_institution").and_then(|v| v.as_bool()),
+        defer_manual_unlock: false,
     };
 
     let job_id_opt = args
@@ -971,7 +961,10 @@ async fn tool_control_job(args: &Value, ctx: &McpContext) -> Result<Value> {
         .unwrap_or(false);
 
     if auto_execute
-        && matches!(cmd, JobControlCommand::Resume | JobControlCommand::RetryFailed)
+        && matches!(
+            cmd,
+            JobControlCommand::Resume | JobControlCommand::RetryFailed
+        )
         && !pending.is_empty()
     {
         for p in &pending {
@@ -985,8 +978,10 @@ async fn tool_control_job(args: &Value, ctx: &McpContext) -> Result<Value> {
                 None,
             );
         }
-        let mut opts = FetchOptions::default();
-        opts.cache_tier_hint = CacheTier::WarmDaemon;
+        let opts = FetchOptions {
+            cache_tier_hint: CacheTier::WarmDaemon,
+            ..Default::default()
+        };
         let results = ctx
             .fetcher
             .fetch_many_with_options(pending, job_id, opts)
@@ -1102,9 +1097,11 @@ async fn tool_trigger_manual_unlock(args: &Value, ctx: &McpContext) -> Result<Va
                 Vec::new()
             };
             if !waiting.is_empty() {
-                let mut opts = FetchOptions::default();
-                opts.cache_tier_hint = CacheTier::WarmDaemon;
-                opts.allow_institution = Some(true);
+                let opts = FetchOptions {
+                    cache_tier_hint: CacheTier::WarmDaemon,
+                    allow_institution: Some(true),
+                    ..Default::default()
+                };
                 let cascaded = ctx
                     .fetcher
                     .fetch_many_with_options(waiting, job_id, opts)
@@ -1160,7 +1157,10 @@ async fn tool_export_citations(args: &Value, ctx: &McpContext) -> Result<Value> 
             for m in &resolved {
                 by_key.insert(m.query_key.clone(), CitationRecord::from(m));
                 if let Some(d) = &m.doi {
-                    by_key.insert(format!("doi:{}", d.to_ascii_lowercase()), CitationRecord::from(m));
+                    by_key.insert(
+                        format!("doi:{}", d.to_ascii_lowercase()),
+                        CitationRecord::from(m),
+                    );
                 }
             }
             for r in &refs {
@@ -1350,7 +1350,8 @@ async fn tool_zotero_push(args: &Value, ctx: &McpContext) -> Result<Value> {
 
     if items.is_empty() {
         return Err(FetchError::InvalidInput(
-            "zotero_push found no verified local artifacts for the specified `dois` or `job_id`".into(),
+            "zotero_push found no verified local artifacts for the specified `dois` or `job_id`"
+                .into(),
         ));
     }
 
@@ -1541,7 +1542,10 @@ fn collect_papers_from_args(args: &Value) -> Result<Vec<PaperRef>> {
     }
     if args.get("text").and_then(|v| v.as_str()).is_some()
         || args.get("file_path").and_then(|v| v.as_str()).is_some()
-        || args.get("content_base64").and_then(|v| v.as_str()).is_some()
+        || args
+            .get("content_base64")
+            .and_then(|v| v.as_str())
+            .is_some()
     {
         let batch = parse_batch_from_args(args)?;
         papers.extend(input_parser::batch_to_paper_refs(&batch));
@@ -1707,7 +1711,10 @@ mod tests {
         let init_resp = handle_mcp_request(init_req, &ctx).await.unwrap();
         assert_eq!(init_resp["id"], 1);
         assert_eq!(init_resp["result"]["protocolVersion"], "2024-11-05");
-        assert_eq!(init_resp["result"]["serverInfo"]["name"], "paperforge-fetch");
+        assert_eq!(
+            init_resp["result"]["serverInfo"]["name"],
+            "paperforge-fetch"
+        );
 
         // Ping
         let ping_req = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
@@ -1725,10 +1732,7 @@ mod tests {
         .await
         .unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        let names: Vec<&str> = tools
-            .iter()
-            .filter_map(|t| t["name"].as_str())
-            .collect();
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for expected in [
             "search_papers",
             "parse_references",
@@ -1797,7 +1801,10 @@ mod tests {
             let content = exp_resp["result"]["structuredContent"]["content"]
                 .as_str()
                 .unwrap();
-            assert!(content.contains(marker), "missing {marker} in {fmt}: {content}");
+            assert!(
+                content.contains(marker),
+                "missing {marker} in {fmt}: {content}"
+            );
         }
     }
 
@@ -1809,7 +1816,12 @@ mod tests {
             PaperRef::parse_input("10.1016/j.surge.2017.04.004").unwrap(),
         ];
         ctx.job_manager
-            .create_job(Some("job_mcp_1".into()), Some("MCP Test".into()), papers, None)
+            .create_job(
+                Some("job_mcp_1".into()),
+                Some("MCP Test".into()),
+                papers,
+                None,
+            )
             .unwrap();
 
         let status_resp = handle_mcp_request(

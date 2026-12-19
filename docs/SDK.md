@@ -58,15 +58,25 @@ paperforge-fetch fetch <identifiers...> [--input file] [--output-dir dir]
   [--collection ...] [--institution] [--use-daemon] [--daemon-addr ...] --jsonl
 ```
 
-- stdout: one `PaperResult` JSON object per line (or check objects with `--dry-run`).
-- SDK treats each line as a progress event result and collects `metadata.results`.
-- Success statuses: `FOUND_LOCAL`, `FETCHED_OA`, `FETCHED_TDM`, `FETCHED_INSTITUTION`,
-  `FETCHED_BROWSER`. All success → `succeeded`; mix → `partial`; none → `failed` with
-  mapped error (`not_entitled`, `manual_required`, `rate_limited`, `timeout`,
-  `network_error`, `verification_failed`, `provider_error`).
-- Artifacts extracted from `artifact` (`path`, `sha256`, `bytes`, `format`, `source`,
-  `verification`) and `format_info` (`synthesized_pdf_path`, `canonical_json_path`,
-  `fulltext_md_path`, `si_paths`).
+ - stdout: one `PaperResult` JSON object per line (or check objects with `--dry-run`).
+ - SDK treats each line as a progress event result and collects `metadata.results`.
+ - Result fields available to hosts include `doi`, `pmid`, `pmcid`, `arxiv_id`, `input`,
+   `status`, `message`, `source`, `attempts`, `telemetry`, `manual_action`,
+   `manual_download`, `source_failures`, `agent_hint`, and `format_info`.
+ - Success statuses: `FOUND_LOCAL`, `FETCHED_OA`, `FETCHED_TDM`, `FETCHED_INSTITUTION`,
+   `FETCHED_BROWSER`. All success → `succeeded`; mix → `partial`; none → `failed`.
+ - Failure mapping: `NOT_ENTITLED` → `not_entitled`; `NEEDS_LOGIN` / `MANUAL_REQUIRED` /
+   `MANUAL_TIMEOUT` / `CHALLENGE` → `manual_required`; `NO_OA_VERSION` →
+   `no_oa_version`; `BLOCKED_BY_HOST` → `blocked_by_host` (retryable); `RATE_LIMITED` →
+   `rate_limited`; `TIMEOUT` → `timeout`; `NETWORK_ERROR` → `network_error`;
+   `VERIFY_REJECTED` → `verification_failed`; `UNSUPPORTED` → `unsupported`; unknown →
+   `provider_error`. `manual_download.summary` is exposed as `error.remediation`.
+ - Artifacts extracted from `artifact` (`path`, `sha256`, `bytes`, `format`, `source`,
+   `verification`) and `format_info` (`synthesized_pdf_path`, `canonical_json_path`,
+   `fulltext_md_path`, `si_paths`).
+ - Machine modes must keep stdout free of diagnostics; `paperforge-fetch` writes
+   warnings/progress diagnostics to stderr. `manual_download` is retained on failures
+   (including `NOT_ENTITLED` and host cooldowns) so hosts can show the next legal action.
 
 ### `fetch.render_pdf`
 
@@ -98,9 +108,13 @@ paperforge-fetch export-paperforge <identifiers...> [--input file] [--job-id id]
 paperforge-fetch doctor --json
 ```
 
-- stdout: doctor report JSON with `ok` and version/config fields.
-- Non-zero exit on failing checks; the SDK still parses the report and returns
-  `failed` with `config_error` and report details.
+ - stdout: doctor report JSON with `ok`, `version`, config fields, and explicit
+   `data_dir_ok`, `data_dir_error`, `output_dir_ok`, `output_dir_error`,
+   `ledger_ok`, `ledger_error`.
+ - Fresh installations must create `data_dir` (and nested parents) before opening SQLite;
+   creation failures are reported in `data_dir_error` / `ledger_error`.
+ - Non-zero exit on failing checks; the SDK still parses the report and returns
+   `failed` with `config_error` and report details.
 
 ## Change checklist
 

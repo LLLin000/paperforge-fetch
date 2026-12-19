@@ -83,10 +83,7 @@ impl ParsedInputItem {
     }
 
     pub fn has_primary_id(&self) -> bool {
-        self.doi.is_some()
-            || self.pmid.is_some()
-            || self.pmcid.is_some()
-            || self.arxiv_id.is_some()
+        self.doi.is_some() || self.pmid.is_some() || self.pmcid.is_some() || self.arxiv_id.is_some()
     }
 }
 
@@ -150,10 +147,9 @@ pub fn normalize_doi(raw: &str) -> Option<String> {
     if let Some(rest) = strip_prefix_ignore_ascii_case(s, "doi:") {
         s = rest.trim();
     }
-    if let Some(pos) = s.find("10.") {
+    {
+        let pos = s.find("10.")?;
         s = &s[pos..];
-    } else {
-        return None;
     }
 
     // Stop at whitespace or illegal DOI delimiter (preserve `<` / `>` for SICI DOIs,
@@ -195,7 +191,7 @@ fn trim_doi_trailing_punct(mut s: &str) -> &str {
             let opens = trimmed.matches('(').count();
             let closes = trimmed.matches(')').count();
             if closes > opens {
-                &trimmed[..trimmed.len() - 1]
+                trimmed.strip_suffix(')').unwrap_or(trimmed)
             } else {
                 trimmed
             }
@@ -203,7 +199,7 @@ fn trim_doi_trailing_punct(mut s: &str) -> &str {
             let opens = trimmed.matches('[').count();
             let closes = trimmed.matches(']').count();
             if closes > opens {
-                &trimmed[..trimmed.len() - 1]
+                trimmed.strip_suffix(']').unwrap_or(trimmed)
             } else {
                 trimmed
             }
@@ -211,7 +207,7 @@ fn trim_doi_trailing_punct(mut s: &str) -> &str {
             let opens = trimmed.matches('<').count();
             let closes = trimmed.matches('>').count();
             if closes > opens {
-                &trimmed[..trimmed.len() - 1]
+                trimmed.strip_suffix('>').unwrap_or(trimmed)
             } else {
                 trimmed
             }
@@ -287,7 +283,7 @@ fn find_first_url(s: &str) -> Option<String> {
             let end = tail
                 .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\''))
                 .unwrap_or(tail.len());
-            let candidate = tail[..end].trim_end_matches(|c: char| matches!(c, '.' | ',' | ';'));
+            let candidate = tail[..end].trim_end_matches(['.', ',', ';']);
             if url::Url::parse(candidate).is_ok() {
                 return Some(candidate.to_string());
             }
@@ -425,7 +421,10 @@ fn find_inline_pmcid(s: &str) -> Option<String> {
         while let Some(pos) = lower[idx..].find(marker) {
             let start = idx + pos + marker.len();
             let rest = s[start..].trim_start();
-            let rest = rest.strip_prefix("PMC").or_else(|| rest.strip_prefix("pmc")).unwrap_or(rest);
+            let rest = rest
+                .strip_prefix("PMC")
+                .or_else(|| rest.strip_prefix("pmc"))
+                .unwrap_or(rest);
             let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
             if digits.len() >= 4 {
                 return Some(format!("PMC{digits}"));
@@ -821,7 +820,11 @@ fn parse_citation_fields(citation: &str, item: &mut ParsedInputItem) {
     }
 
     // Vancouver: Author AA, Author BB. Title of paper. Journal. 2022;10(2):12-20.
-    let segs: Vec<&str> = body.split(". ").map(str::trim).filter(|s| !s.is_empty()).collect();
+    let segs: Vec<&str> = body
+        .split(". ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
     if segs.len() >= 2 {
         if item.authors.is_empty() {
             item.authors = split_authors_loose(segs[0]);
@@ -1043,7 +1046,12 @@ pub fn parse_bibtex(raw: &str) -> ParsedInputBatch {
     }
 }
 
-fn extract_balanced_block(s: &str, open_idx: usize, open_ch: char, close_ch: char) -> Option<(&str, usize)> {
+fn extract_balanced_block(
+    s: &str,
+    open_idx: usize,
+    open_ch: char,
+    close_ch: char,
+) -> Option<(&str, usize)> {
     let mut depth = 0usize;
     let mut in_quotes = false;
     let mut escaped = false;
@@ -1068,7 +1076,10 @@ fn extract_balanced_block(s: &str, open_idx: usize, open_ch: char, close_ch: cha
         } else if ch == close_ch {
             depth -= 1;
             if depth == 0 {
-                return Some((&s[open_idx + 1..open_idx + offset], open_idx + offset + ch.len_utf8()));
+                return Some((
+                    &s[open_idx + 1..open_idx + offset],
+                    open_idx + offset + ch.len_utf8(),
+                ));
             }
         }
     }
@@ -1245,7 +1256,11 @@ pub fn parse_ris(raw: &str) -> ParsedInputBatch {
                 raw_lines.push(trimmed_end.to_string());
                 if matches!(tag, "TI" | "T1") {
                     let prev = entry.title.take().unwrap_or_default();
-                    entry.title = Some(format!("{} {}", prev, trimmed_end.trim()).trim().to_string());
+                    entry.title = Some(
+                        format!("{} {}", prev, trimmed_end.trim())
+                            .trim()
+                            .to_string(),
+                    );
                 }
             }
         }
@@ -1344,10 +1359,8 @@ fn apply_ris_tag(entry: &mut ParsedInputItem, tag: &str, val: &str) {
                 entry.pmid = Some(val.to_string());
             }
         }
-        "ID" => {
-            if entry.citation_key.is_none() && !val.is_empty() {
-                entry.citation_key = Some(val.to_string());
-            }
+        "ID" if entry.citation_key.is_none() && !val.is_empty() => {
+            entry.citation_key = Some(val.to_string());
         }
         _ => {}
     }
@@ -1453,7 +1466,10 @@ fn json_value_to_item(val: &serde_json::Value) -> Option<ParsedInputItem> {
     if let Some(t) = obj.get("title").and_then(|x| x.as_str()) {
         item.title = Some(t.trim().to_string());
     }
-    if let Some(auths) = obj.get("author").or_else(|| obj.get("authors")).and_then(|x| x.as_array())
+    if let Some(auths) = obj
+        .get("author")
+        .or_else(|| obj.get("authors"))
+        .and_then(|x| x.as_array())
     {
         for a in auths {
             if let Some(s) = a.as_str() {
@@ -1499,7 +1515,11 @@ fn json_value_to_item(val: &serde_json::Value) -> Option<ParsedInputItem> {
     if let Some(v) = obj.get("issue").and_then(|x| x.as_str()) {
         item.issue = Some(v.to_string());
     }
-    if let Some(v) = obj.get("page").or_else(|| obj.get("pages")).and_then(|x| x.as_str()) {
+    if let Some(v) = obj
+        .get("page")
+        .or_else(|| obj.get("pages"))
+        .and_then(|x| x.as_str())
+    {
         item.pages = Some(v.to_string());
     }
     if let Some(id) = obj.get("id").and_then(|x| x.as_str()) {
@@ -1529,10 +1549,15 @@ fn looks_like_csv(s: &str) -> bool {
         return false;
     }
     let header_lower = lines[0].to_ascii_lowercase();
-    let has_known_col = ["doi", "pmid", "pmcid", "title", "url", "arxiv", "author", "year"]
-        .iter()
-        .any(|k| header_lower.contains(k));
-    has_known_col || lines[1..].iter().all(|l| count_unquoted_delim(l, ',') == first_commas)
+    let has_known_col = [
+        "doi", "pmid", "pmcid", "title", "url", "arxiv", "author", "year",
+    ]
+    .iter()
+    .any(|k| header_lower.contains(k));
+    has_known_col
+        || lines[1..]
+            .iter()
+            .all(|l| count_unquoted_delim(l, ',') == first_commas)
 }
 
 fn count_unquoted_delim(line: &str, delim: char) -> usize {
@@ -1695,26 +1720,46 @@ fn rows_to_batch(rows: Vec<Vec<String>>, format: InputFormat) -> ParsedInputBatc
             if let Some(v) = cols.pmid.and_then(|i| row.get(i)).filter(|s| !s.is_empty()) {
                 item.pmid = find_inline_pmid(v);
             }
-            if let Some(v) = cols.pmcid.and_then(|i| row.get(i)).filter(|s| !s.is_empty()) {
+            if let Some(v) = cols
+                .pmcid
+                .and_then(|i| row.get(i))
+                .filter(|s| !s.is_empty())
+            {
                 item.pmcid = find_inline_pmcid(v);
             }
-            if let Some(v) = cols.arxiv.and_then(|i| row.get(i)).filter(|s| !s.is_empty()) {
+            if let Some(v) = cols
+                .arxiv
+                .and_then(|i| row.get(i))
+                .filter(|s| !s.is_empty())
+            {
                 item.arxiv_id = find_inline_arxiv(v);
             }
             if let Some(v) = cols.url.and_then(|i| row.get(i)).filter(|s| !s.is_empty()) {
                 item.url = Some(v.trim().to_string());
                 extract_ids_from_url(v.trim(), &mut item);
             }
-            if let Some(v) = cols.title.and_then(|i| row.get(i)).filter(|s| !s.is_empty()) {
+            if let Some(v) = cols
+                .title
+                .and_then(|i| row.get(i))
+                .filter(|s| !s.is_empty())
+            {
                 item.title = Some(v.trim().to_string());
             }
-            if let Some(v) = cols.authors.and_then(|i| row.get(i)).filter(|s| !s.is_empty()) {
+            if let Some(v) = cols
+                .authors
+                .and_then(|i| row.get(i))
+                .filter(|s| !s.is_empty())
+            {
                 item.authors = split_authors_loose(v);
             }
             if let Some(v) = cols.year.and_then(|i| row.get(i)).filter(|s| !s.is_empty()) {
                 item.year = find_year_in_text(v);
             }
-            if let Some(v) = cols.journal.and_then(|i| row.get(i)).filter(|s| !s.is_empty()) {
+            if let Some(v) = cols
+                .journal
+                .and_then(|i| row.get(i))
+                .filter(|s| !s.is_empty())
+            {
                 item.journal = Some(v.trim().to_string());
             }
             item.needs_metadata_resolution = !item.has_primary_id();
@@ -1809,10 +1854,14 @@ fn read_zip_entries(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     if eocd_pos + 22 > data.len() {
         return Err(FetchError::InvalidInput("truncated xlsx zip EOCD".into()));
     }
-    let cd_size = u32::from_le_bytes(data[eocd_pos + 12..eocd_pos + 16].try_into().unwrap()) as usize;
-    let cd_offset = u32::from_le_bytes(data[eocd_pos + 16..eocd_pos + 20].try_into().unwrap()) as usize;
+    let cd_size =
+        u32::from_le_bytes(data[eocd_pos + 12..eocd_pos + 16].try_into().unwrap()) as usize;
+    let cd_offset =
+        u32::from_le_bytes(data[eocd_pos + 16..eocd_pos + 20].try_into().unwrap()) as usize;
     if cd_offset + cd_size > data.len() {
-        return Err(FetchError::InvalidInput("xlsx central directory out of bounds".into()));
+        return Err(FetchError::InvalidInput(
+            "xlsx central directory out of bounds".into(),
+        ));
     }
 
     let mut out = Vec::new();
@@ -1827,7 +1876,8 @@ fn read_zip_entries(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
         let fname_len = u16::from_le_bytes(data[pos + 28..pos + 30].try_into().unwrap()) as usize;
         let extra_len = u16::from_le_bytes(data[pos + 30..pos + 32].try_into().unwrap()) as usize;
         let comment_len = u16::from_le_bytes(data[pos + 32..pos + 34].try_into().unwrap()) as usize;
-        let local_offset = u32::from_le_bytes(data[pos + 42..pos + 46].try_into().unwrap()) as usize;
+        let local_offset =
+            u32::from_le_bytes(data[pos + 42..pos + 46].try_into().unwrap()) as usize;
 
         if pos + 46 + fname_len > cd_end {
             break;
@@ -1843,15 +1893,22 @@ fn read_zip_entries(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
             continue;
         }
 
-        if local_offset + 30 > data.len() || &data[local_offset..local_offset + 4] != b"PK\x03\x04" {
+        if local_offset + 30 > data.len() || &data[local_offset..local_offset + 4] != b"PK\x03\x04"
+        {
             return Err(FetchError::InvalidInput(format!(
                 "invalid local header for xlsx entry {name}"
             )));
         }
-        let l_fname_len =
-            u16::from_le_bytes(data[local_offset + 26..local_offset + 28].try_into().unwrap()) as usize;
-        let l_extra_len =
-            u16::from_le_bytes(data[local_offset + 28..local_offset + 30].try_into().unwrap()) as usize;
+        let l_fname_len = u16::from_le_bytes(
+            data[local_offset + 26..local_offset + 28]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let l_extra_len = u16::from_le_bytes(
+            data[local_offset + 28..local_offset + 30]
+                .try_into()
+                .unwrap(),
+        ) as usize;
         let payload_start = local_offset + 30 + l_fname_len + l_extra_len;
         let payload_end = payload_start + comp_size;
         if payload_end > data.len() {
@@ -2074,7 +2131,9 @@ fn unescape_xml(s: &str) -> String {
                     "quot" => Some('"'),
                     "apos" => Some('\''),
                     _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                        u32::from_str_radix(&entity[2..], 16).ok().and_then(char::from_u32)
+                        u32::from_str_radix(&entity[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
                     }
                     _ if entity.starts_with('#') => {
                         entity[1..].parse::<u32>().ok().and_then(char::from_u32)
@@ -2165,7 +2224,9 @@ mod tests {
             Some("10.1016/j.joca.2023.01.001".to_string())
         );
         assert_eq!(
-            normalize_doi("https://dx.doi.org/10.1002/(SICI)1097-0142(1999)85:1<1::AID-CNCR1>3.0.CO;2-L,"),
+            normalize_doi(
+                "https://dx.doi.org/10.1002/(SICI)1097-0142(1999)85:1<1::AID-CNCR1>3.0.CO;2-L,"
+            ),
             Some("10.1002/(sici)1097-0142(1999)85:1<1::aid-cncr1>3.0.co;2-l".to_string())
         );
     }
@@ -2180,7 +2241,10 @@ mod tests {
         assert_eq!(ax.items[0].arxiv_id.as_deref(), Some("2401.12345v2"));
 
         let bio = parse_text("https://www.biorxiv.org/content/10.1101/2023.05.01.538999v1");
-        assert_eq!(bio.items[0].doi.as_deref(), Some("10.1101/2023.05.01.538999"));
+        assert_eq!(
+            bio.items[0].doi.as_deref(),
+            Some("10.1101/2023.05.01.538999")
+        );
     }
 
     #[test]
@@ -2200,14 +2264,20 @@ mod tests {
         let parsed = parse_text(bib);
         assert_eq!(parsed.detected_format, InputFormat::Bibtex);
         assert_eq!(parsed.items.len(), 1);
-        assert_eq!(parsed.items[0].doi.as_deref(), Some("10.1148/radiol.221234"));
+        assert_eq!(
+            parsed.items[0].doi.as_deref(),
+            Some("10.1148/radiol.221234")
+        );
         assert_eq!(parsed.items[0].authors.len(), 2);
         assert_eq!(parsed.items[0].year, Some(2023));
 
         let ris = "TY  - JOUR\nTI  - Cartilage Segmentation\nAU  - Lee, Min\nPY  - 2022\nDO  - 10.1007/s00330-022-0001\nER  - \n";
         let parsed_ris = parse_text(ris);
         assert_eq!(parsed_ris.detected_format, InputFormat::Ris);
-        assert_eq!(parsed_ris.items[0].doi.as_deref(), Some("10.1007/s00330-022-0001"));
+        assert_eq!(
+            parsed_ris.items[0].doi.as_deref(),
+            Some("10.1007/s00330-022-0001")
+        );
 
         let csl = r#"[{"id":"k1","title":"Test CSL","DOI":"10.1016/j.art.2021.01.001","author":[{"family":"Kim","given":"Ji"}],"issued":{"date-parts":[[2021]]}}]"#;
         let parsed_csl = parse_text(csl);
@@ -2233,8 +2303,14 @@ mod tests {
         let parsed_xlsx = parse_bytes(Some("refs.xlsx"), &xlsx).unwrap();
         assert_eq!(parsed_xlsx.detected_format, InputFormat::Xlsx);
         assert_eq!(parsed_xlsx.items.len(), 1);
-        assert_eq!(parsed_xlsx.items[0].doi.as_deref(), Some("10.1126/science.abc1234"));
-        assert_eq!(parsed_xlsx.items[0].title.as_deref(), Some("XLSX Paper Title"));
+        assert_eq!(
+            parsed_xlsx.items[0].doi.as_deref(),
+            Some("10.1126/science.abc1234")
+        );
+        assert_eq!(
+            parsed_xlsx.items[0].title.as_deref(),
+            Some("XLSX Paper Title")
+        );
 
         let refs = "[1] Smith J, Doe A. Automated meniscus grading in MRI. Radiology. 2022;305(1):12-20.\n[2] Zhang W. 深度学习医学影像综述[J]. 中国医学影像技术, 2023, 39(1): 1-6.";
         let parsed_refs = parse_text(refs);

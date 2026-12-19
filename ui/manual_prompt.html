@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PaperForge · 需要你完成一步</title>
+  <style>
+    :root { color-scheme: light; --bg:#f6f4ee; --card:#fffdf8; --fg:#221f19; --muted:#756e60; --border:#e0d9c9; --accent:#b25c16; --ok:#1f7a4d; --warn:#9b5a00; }
+    * { box-sizing: border-box; }
+    body { margin:0; padding:18px; background:var(--bg); color:var(--fg); font:14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; }
+    h1 { font-size:18px; margin:0 0 4px; }
+    h2 { font-size:13px; letter-spacing:.02em; margin:18px 0 8px; color:var(--muted); text-transform:uppercase; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; }
+    .pill { display:inline-block; padding:2px 8px; border-radius:999px; background:#efe8d8; color:var(--muted); font-size:12px; }
+    .pill.active { background:#fff1dc; color:var(--accent); }
+    .pill.done { background:#e7f4ec; color:var(--ok); }
+    .muted { color:var(--muted); }
+    .paper { font-weight:600; font-size:15px; margin:8px 0 2px; word-break:break-word; }
+    .doi { font-family:ui-monospace, SFMono-Regular, Consolas, monospace; font-size:12px; color:var(--muted); word-break:break-all; }
+    .steps { margin:8px 0 0; padding-left:18px; }
+    .steps li { margin:4px 0; }
+    .progress { height:9px; background:#e8e1d1; border-radius:999px; overflow:hidden; margin:8px 0; }
+    .progress > i { display:block; height:100%; width:0; background:var(--accent); transition:width .25s ease; }
+    .grid { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin-top:10px; }
+    .stat { background:#f8f4e9; border:1px solid var(--border); border-radius:8px; padding:8px; text-align:center; }
+    .stat b { display:block; font-size:17px; }
+    .stat span { font-size:11px; color:var(--muted); }
+    .list { margin:8px 0 0; padding:0; list-style:none; font-size:12px; }
+    .list li { display:flex; gap:8px; justify-content:space-between; border-top:1px solid #eee7d8; padding:5px 0; }
+    .list li:first-child { border-top:0; }
+    .state { color:var(--muted); max-width:58%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .url { font-size:11px; word-break:break-all; color:var(--muted); }
+    .banner { margin-top:10px; padding:10px; border-radius:8px; background:#e7f4ec; color:var(--ok); display:none; }
+    .banner.show { display:block; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>需要你完成一步操作</h1>
+    <div class="muted">浏览器已经打开到对应页面。完成登录或人机验证后会自动下载并校验，不需要重复操作。</div>
+    <div style="margin-top:8px"><span id="phase-pill" class="pill active">等待操作</span></div>
+
+    <h2>这篇文献</h2>
+    <div id="title" class="paper">—</div>
+    <div id="doi" class="doi">—</div>
+    <div id="publisher" class="muted" style="margin-top:4px">—</div>
+    <ol id="steps" class="steps"></ol>
+    <div id="url" class="url"></div>
+    <div id="done-banner" class="banner">该人工步骤已完成或已结束。若登录成功，后续下载会在后台继续，可关闭此窗口。</div>
+  </div>
+
+  <div class="card" style="margin-top:12px">
+    <h2>当前批次进度</h2>
+    <div id="progress-text" class="muted">正在加载…</div>
+    <div class="progress"><i id="progress-fill"></i></div>
+    <div class="grid">
+      <div class="stat"><b id="st-ready">0</b><span>已下载</span></div>
+      <div class="stat"><b id="st-running">0</b><span>处理中</span></div>
+      <div class="stat"><b id="st-manual">0</b><span>待人工</span></div>
+      <div class="stat"><b id="st-failed">0</b><span>失败/无权限</span></div>
+    </div>
+    <ul id="recent" class="list"></ul>
+    <div id="waiting" class="muted" style="margin-top:8px"></div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const esc = (v) => String(v ?? "");
+    function render(data) {
+      const a = data.action || {};
+      $("title").textContent = data.title || a.paper_key || "文献";
+      $("doi").textContent = a.doi ? "DOI: " + a.doi : "";
+      $("publisher").textContent = [a.publisher, a.scope].filter(Boolean).join(" · ");
+      $("url").textContent = a.url || "";
+      const steps = $("steps");
+      steps.textContent = "";
+      const list = [];
+      if (a.instructions) list.push(a.instructions);
+      list.push("在弹出的浏览器窗口中完成登录 / 验证，关闭或保持窗口都可以；PaperForge 会自动检测。");
+      list.push("完成后会在同一个持久浏览器会话中下载 PDF 并做身份与正文完整性校验。");
+      for (const line of list) {
+        const li = document.createElement("li");
+        li.textContent = line;
+        steps.appendChild(li);
+      }
+      const active = data.active !== false;
+      const pill = $("phase-pill");
+      pill.textContent = active ? (a.state === "in_progress" ? "等待你操作" : "等待操作") : "已完成 / 已结束";
+      pill.className = "pill " + (active ? "active" : "done");
+      $("done-banner").className = "banner" + (active ? "" : " show");
+      $("waiting").textContent = data.waiting_count ? ("同一范围内还有 " + data.waiting_count + " 篇文献在等待这次解锁") : "";
+
+      const p = data.progress || {};
+      const total = p.total || 0, completed = p.completed || 0;
+      $("progress-text").textContent = "已完成 " + completed + " / " + total + (p.active ? "，其余继续下载中" : "");
+      $("progress-fill").style.width = total ? Math.min(100, Math.round(completed * 100 / total)) + "%" : "0%";
+      $("st-ready").textContent = p.ready || 0;
+      $("st-running").textContent = p.running || 0;
+      $("st-manual").textContent = p.manual || 0;
+      $("st-failed").textContent = (p.failed || 0) + (p.not_entitled || 0);
+
+      const recent = $("recent");
+      recent.textContent = "";
+      for (const item of (data.recent || [])) {
+        const li = document.createElement("li");
+        const left = document.createElement("span");
+        left.textContent = item.doi || item.paper || "";
+        const right = document.createElement("span");
+        right.className = "state";
+        right.textContent = (item.state || "queued") + (item.message ? " · " + item.message : "");
+        li.appendChild(left); li.appendChild(right);
+        recent.appendChild(li);
+      }
+    }
+    async function poll() {
+      try {
+        const res = await fetch("/state", { cache: "no-store" });
+        if (res.ok) render(await res.json());
+      } catch (_) {}
+    }
+    poll();
+    setInterval(poll, 800);
+  </script>
+</body>
+</html>

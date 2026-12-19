@@ -1,3 +1,5 @@
+#![allow(clippy::field_reassign_with_default)]
+
 use paperforge_fetch::config::Config;
 use paperforge_fetch::daemon::{bind_daemon, serve_listener, DaemonConnection, DaemonRequest};
 use paperforge_fetch::domain::PaperRef;
@@ -72,7 +74,9 @@ async fn reload_auth_updates_daemon_state_without_restart() {
     assert_eq!(reloaded.result, Some(json!(true)));
 
     let state = client
-        .send(&DaemonRequest::State { id: json!("state-1") })
+        .send(&DaemonRequest::State {
+            id: json!("state-1"),
+        })
         .await
         .unwrap();
     assert!(state.ok);
@@ -298,6 +302,7 @@ async fn daemon_http_sse_manual_unlock_telemetry_warm_cache_and_shutdown() {
     config.host_min_interval = Duration::ZERO;
     config.browser_enabled = true;
     config.browser_headless = false;
+    config.publisher_direct_enabled = false;
     // Deferred HUD mode: non-interactive Fetch registers PendingManualAction
     // rather than auto-popping a browser; HUD /api/manual/start triggers it once.
     config.manual_unlock_enabled = false;
@@ -345,7 +350,9 @@ async fn daemon_http_sse_manual_unlock_telemetry_warm_cache_and_shutdown() {
         },
     ));
 
-    let mut client = DaemonConnection::connect(&daemon_addr.to_string()).await.unwrap();
+    let mut client = DaemonConnection::connect(&daemon_addr.to_string())
+        .await
+        .unwrap();
 
     // Wait briefly for daemon_ui_ready to populate ui_url in RuntimeSnapshot
     let mut ui_url = None;
@@ -399,7 +406,10 @@ async fn daemon_http_sse_manual_unlock_telemetry_warm_cache_and_shutdown() {
             break;
         }
     }
-    assert!(saw_initial_snapshot, "SSE /events must push initial snapshot");
+    assert!(
+        saw_initial_snapshot,
+        "SSE /events must push initial snapshot"
+    );
 
     // Step 1: Non-interactive daemon Fetch -> registers PendingManualAction, pushes manual_required over SSE
     let mut paper = PaperRef::parse_input(doi).unwrap();
@@ -449,7 +459,8 @@ async fn daemon_http_sse_manual_unlock_telemetry_warm_cache_and_shutdown() {
     let mut saw_manual_required = false;
     let mut saw_manual_resolved = false;
     let sse_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < sse_deadline && !(saw_manual_required && saw_manual_resolved)
+    while tokio::time::Instant::now() < sse_deadline
+        && !(saw_manual_required && saw_manual_resolved)
     {
         match tokio::time::timeout(Duration::from_millis(500), sse_lines.next_line()).await {
             Ok(Ok(Some(line))) => {
@@ -501,17 +512,24 @@ async fn daemon_http_sse_manual_unlock_telemetry_warm_cache_and_shutdown() {
 
     // Step 5: SessionStatus & GET /api/sessions expose secret-free health
     let sess = client
-        .send(&DaemonRequest::SessionStatus { id: json!("sess-1") })
+        .send(&DaemonRequest::SessionStatus {
+            id: json!("sess-1"),
+        })
         .await
         .unwrap();
     assert!(sess.ok);
     let sess_str = serde_json::to_string(&sess.result).unwrap();
-    assert!(!sess_str.contains("sse-session-cookie"), "SessionStatus must never leak cookie values");
+    assert!(
+        !sess_str.contains("sse-session-cookie"),
+        "SessionStatus must never leak cookie values"
+    );
     assert!(sess_str.contains("sciencedirect.com"));
 
     // Step 6: Graceful Shutdown stops daemon + UI server + browser sessions cleanly
     let shut = client
-        .send(&DaemonRequest::Shutdown { id: json!("shut-1") })
+        .send(&DaemonRequest::Shutdown {
+            id: json!("shut-1"),
+        })
         .await
         .unwrap();
     assert!(shut.ok);
@@ -553,9 +571,15 @@ async fn daemon_v2_hud_endpoints_search_parse_jobs_export_and_sse_streaming() {
             };
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
-                let n = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await.unwrap_or(0);
+                let n = tokio::io::AsyncReadExt::read(&mut s, &mut buf)
+                    .await
+                    .unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let target = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                let target = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
                 let path = target.split('?').next().unwrap_or("/");
                 let base = format!("http://{mock_addr}");
                 let (ctype, body): (&str, Vec<u8>) = if path == "/works" {
@@ -572,8 +596,13 @@ async fn daemon_v2_hud_endpoints_search_parse_jobs_export_and_sse_streaming() {
                         }]
                     });
                     ("application/json", j.to_string().into_bytes())
-                } else if path == "/idconv" && target.to_ascii_lowercase().contains("10.1000%2fv2.xml") {
-                    ("application/json", br#"{"records":[{"pmcid":"PMC888001"}]}"#.to_vec())
+                } else if path == "/idconv"
+                    && target.to_ascii_lowercase().contains("10.1000%2fv2.xml")
+                {
+                    (
+                        "application/json",
+                        br#"{"records":[{"pmcid":"PMC888001"}]}"#.to_vec(),
+                    )
                 } else if path == "/eutils/efetch.fcgi" {
                     (
                         "application/xml",
@@ -612,6 +641,7 @@ async fn daemon_v2_hud_endpoints_search_parse_jobs_export_and_sse_streaming() {
     cfg.browser_headless = false;
     cfg.manual_unlock_enabled = false;
     cfg.ensure_pdf = true;
+    cfg.publisher_direct_enabled = false;
 
     let doc = BrowserDocument {
         bytes: build_daemon_test_pdf("Grouped SSE Paper", "10.1016/j.hud.v2"),
@@ -653,7 +683,9 @@ async fn daemon_v2_hud_endpoints_search_parse_jobs_export_and_sse_streaming() {
         },
     ));
 
-    let mut client = DaemonConnection::connect(&daemon_addr.to_string()).await.unwrap();
+    let mut client = DaemonConnection::connect(&daemon_addr.to_string())
+        .await
+        .unwrap();
     let mut ui_url = None;
     for _ in 0..20 {
         let state = client
@@ -734,7 +766,8 @@ async fn daemon_v2_hud_endpoints_search_parse_jobs_export_and_sse_streaming() {
         .unwrap();
     assert!(batch_resp.ok, "{batch_resp:?}");
     let batch_val = batch_resp.result.unwrap();
-    let batch_results: Vec<PaperResult> = serde_json::from_value(batch_val["results"].clone()).unwrap();
+    let batch_results: Vec<PaperResult> =
+        serde_json::from_value(batch_val["results"].clone()).unwrap();
     assert_eq!(batch_results.len(), 2);
     assert!(batch_results
         .iter()
@@ -760,7 +793,10 @@ async fn daemon_v2_hud_endpoints_search_parse_jobs_export_and_sse_streaming() {
         .unwrap();
     assert_eq!(cite_resp.status(), 200);
     let cite_json: serde_json::Value = cite_resp.json().await.unwrap();
-    assert!(cite_json["content"].as_str().unwrap().contains("10.1000/v2.xml"));
+    assert!(cite_json["content"]
+        .as_str()
+        .unwrap()
+        .contains("10.1000/v2.xml"));
 
     // 6. POST /api/export/paperforge
     let pf_resp = http
@@ -788,7 +824,9 @@ async fn daemon_v2_hud_endpoints_search_parse_jobs_export_and_sse_streaming() {
     let b64 = rpdf_json["pdf_base64"].as_str().expect("pdf_base64");
     assert!(!b64.is_empty());
     use base64::Engine as _;
-    let pdf_bytes = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+    let pdf_bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .unwrap();
     assert!(pdf_bytes.starts_with(b"%PDF-"));
 
     // 7. Verify SSE pushed job_updated, paper_lifecycle, format_adapted, and manual_group_updated!
@@ -826,7 +864,9 @@ async fn daemon_v2_hud_endpoints_search_parse_jobs_export_and_sse_streaming() {
     assert!(saw_group, "expected SSE manual_group_updated");
 
     let shut = client
-        .send(&DaemonRequest::Shutdown { id: json!("shut-v2") })
+        .send(&DaemonRequest::Shutdown {
+            id: json!("shut-v2"),
+        })
         .await
         .unwrap();
     assert!(shut.ok);

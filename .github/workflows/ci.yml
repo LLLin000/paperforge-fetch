@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets --features browser -- -D warnings
+      - name: Test
+        run: cargo test
+      - name: Test with browser feature
+        run: cargo test --features browser
+
+  release-build:
+    name: release build (windows)
+    runs-on: windows-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --features browser
+      - name: Verify version and doctor JSON
+        shell: pwsh
+        run: |
+          $env:PAPERFORGE_FETCH_DATA_DIR = Join-Path $env:RUNNER_TEMP 'paperforge-ci-data'
+          $env:PAPERFORGE_FETCH_OUTPUT_DIR = Join-Path $env:RUNNER_TEMP 'paperforge-ci-out'
+          .\target\release\paperforge-fetch.exe --version
+          $report = .\target\release\paperforge-fetch.exe doctor --json | ConvertFrom-Json
+          if (-not $report.ok) { throw "doctor failed: $($report | ConvertTo-Json -Depth 4)" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: paperforge-fetch-windows-x64
+          path: target/release/paperforge-fetch.exe
+          if-no-files-found: error

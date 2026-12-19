@@ -51,7 +51,7 @@ Located by default at `<data_dir>/session-vault.json` (override with `PAPERFORGE
 
 - Stores **only** gateway tickets and publisher HTTP session cookies per school and per canonical publisher key.
 - **Zero password storage**: password-like cookie keys are actively stripped before persistence; user passwords never enter the engine.
-- **Atomic writes & restricted permissions**: temp file in the same directory + `0600` permissions on Unix + atomic rename.
+- **Atomic writes, restricted permissions & at-rest encryption**: temp file in the same directory + `0600` permissions on Unix + atomic rename. On Windows the payload is encrypted with the current user's DPAPI key (user-scoped, UI-forbidden); legacy plaintext vault files are read transparently and rewritten encrypted on the next mutation.
 - **Secret redaction**: `Debug`, `SessionVaultSummary`, `SessionStatusReport`, CLI `sessions`, Daemon `SessionStatus`, MCP `session_status`, and Floating HUD APIs **never** output raw cookie or ticket values.
 - **Automatic hot-reload**: file-stamp detection (`sync_if_changed`) plus explicit `DaemonRequest::ReloadAuth` / `POST /api/auth/reload` reloads updated sessions without restarting the daemon and clears stale negative/result caches.
 

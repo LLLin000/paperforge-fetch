@@ -2,25 +2,47 @@
 
 Standalone, entitlement-aware, fail-fast Rust full-text acquisition engine for **PaperForge** (built in a single native binary with zero Python/Node runtime required). Official external integration layer: [PaperForge-sdk](https://github.com/LLLin000/PaperForge-sdk) (Rust, protocol `0.1.0`); see [docs/SDK.md](docs/SDK.md) for the CLI/JSON contract and mandatory change rules. Combines 7-source federated search, universal `.xlsx`/`.bib`/`.ris`/CJK DOI ingestion, parallel OA/TDM/institutional routing, strict artifact verification, lossless JATS XML/HTML → searchable journal-typeset PDF synthesis, Zotero 10+ writeback, an embedded HTTP/SSE Floating HUD, and a native stdio MCP server — while strictly respecting copyright, institutional access boundaries, and honest telemetry.
 
-## Status (MegaSwarm v2 · 2026-12-18)
+## Current release status (v0.1.0)
 
-- **Repository**: `D:/L/AI/Paperforge-fetch` (`paperforge-fetch v0.1.0`, Rust 2021)
-- **Build & Automated Tests (post-final edit)**:
-  - `cargo test`: **182 passed, 0 failed, 0 ignored** (0 warnings)
-  - `cargo test --features browser`: **182 passed, 0 failed, 3 ignored** (0 warnings; real-Chrome network smoke tests marked `#[ignore]`)
-  - Real-Chrome local lifecycle check (`smoke_real_chrome_one_shot_lifecycle --ignored`): **1 passed, 0 failed** (verified 0 orphan Chrome/Edge PIDs after shutdown)
-  - `cargo build --release --features browser`: **succeeded** (`target/release/paperforge-fetch.exe`, `28,153,856` bytes, 0 warnings)
-- **Core Capabilities**:
-  - **Turnkey Onboarding & Multi-School Gateways (`init`, `schools`, `config`, `doctor`)**: school preset search, Sangfor WRD/Wengine (with `vpn.zju.edu.cn` aTrust isolation & Springer 406 per-publisher direct fallback), EZproxy (`login?url=` & `{host_dashed}`), CARSI/Shibboleth/OpenAthens WAYFless URLs, SOCKS5 campus connector, explicit Netscape `cookies.txt` import, and zero-password `SessionVault` (`<data_dir>/session-vault.json`).
-  - **Federated Discovery & Universal Input Parsing**: parallel search across OpenAlex, Crossref, PubMed, EuropePMC, Semantic Scholar, arXiv, and bioRxiv/medRxiv (`search --oa`, forward/backward citation expansion); native parser for `.xlsx` (pure Rust `flate2`), `.bib`, `.ris`, `.csv`/`.tsv`, CSL-JSON, JSONL, APA lists, and Chinese full-width/punctuation DOIs (`１０．`/`doi：`).
-  - **50-DOI Bulk Prefetch + Checkpointed Batch FSM (`JobManager`)**: single-request OpenAlex 50-DOI metadata prefetch, adaptive per-host rate limiting, HTTP/2 multiplexing, atomic checkpointed pause/resume/cancel/retry-failed (`jobs`), tidy filename templates, and BibTeX/RIS/CSL-JSON/EndNote `.enw` + `download_results.json`/`.csv` exports.
-  - **Publisher-Grouped One-Shot Unlock & Browser Lifecycle**: N queued DOIs hitting the same publisher SSO/challenge collapse into **1** HUD unlock card (`PublisherUnlockGroup`); 1 user login cascades all N papers in parallel with **0 extra browser launches**. CDP event-driven waits (0 polling), idle auto-close, and OS process-tree cleanup (`taskkill /F /T /PID` / Unix descendant kill). Confirmed `NOT_ENTITLED` and paywall/nav boilerplate HTML never spawn browsers or pollute output.
-  - **PaperForge Multi-Format & Journal-Typeset PDF Synthesis (`--ensure-pdf`, `render-pdf`, `export-paperforge`)**: adapts JATS XML & publisher HTML into `canonical.json`, GFM `fulltext.md`, `PaperForge-ocr` bypass `blocks.raw.jsonl`, Obsidian Clipper YAML-MD, and verified searchable two-column journal-style PDFs (`lopdf` pure-Rust Tier B in ~28 ms + optional Chrome `Page.printToPDF` Tier A). Pushes Zotero 10+ attachments with original MIME types and uppercase `"DOI"`.
-  - **Zero-Polling Floating HUD & Native Stdio MCP Server**: loopback HTTP/SSE (`127.0.0.1:18738`) with `Live` drag-and-drop batch view, `Search`, `Vault`, and `Telemetry` tabs; plus `paperforge-fetch mcp` exposing 13 structured JSON-RPC 2.0 tools over stdio.
-- **Honest Verification & Benchmark Summary (`benchmarks/honest-benchmark-results.json`, release binary, `sample_count=50`)**:
-  - **Deterministic Local Mock (50-DOI harness)**: persistent TCP ping **0.079 ms** p50; in-memory `WarmCache` single **0.30 ms** p50 (batch-50 **17,655.4 papers/s**); `LocalReuse` **1.49 ms** p50; `WarmDaemon` sequential cold mock network **22.28 ms** p50 (**7.8× faster** than v1 174.42 ms); `ColdBatch-50` parallel uncached with bulk prefetch **487.93 ms** (**102.5 papers/s**); `ColdNetwork` CLI start **70.09 ms** p50.
-  - **Live ZJU Campus Network (2026-12-18, no TDM keys, no WebVPN ticket, `browser_enabled=false`)**: **8/16** publisher DOIs auto-fetched & strictly verified (`0` browsers); **7/16** challenge/403 DOIs returned `BLOCKED_BY_HOST` (`manual_solvable: true`, 1.4–3.3 s, 0 uninvited browsers); **1/16** (Bone & Joint 2009 paywall+abstract page) strictly rejected as `VERIFY_REJECTED`; plus live 7/7 federated search (**3.15 s**) and live JATS→PDF Tier B (**27.9 ms**, 17 pages, `verified_ok: true`) & Tier A (**471.6 KB**, 16 pages, visually verified clean margins/footers).
-  - **Not yet verified live**: paid TDM API keys (Elsevier/Wiley/Springer/OpenAlex), non-ZJU live EZproxy/CARSI gateways, live Zotero 10+ desktop attachment (`localhost:23119` offline during test run), and the 2 remaining `#[ignore]` external Chrome tests.
+- **Repository**: `paperforge-fetch v0.1.0`, Rust 2021; official external boundary is
+  [PaperForge-sdk](https://github.com/LLLin000/PaperForge-sdk) / protocol `0.1.0`
+  ([docs/SDK.md](docs/SDK.md)).
+- **Build and automated checks** (Windows x64, local reproducible run):
+  - `cargo test --offline --tests`: **209 passed, 0 failed** (170 unit + 39 integration)
+  - `cargo test --offline --tests --features browser`: **209 passed, 0 failed, 3 ignored**
+  - `cargo clippy --all-targets --features browser -- -D warnings` and `cargo fmt --check`:
+    clean; both enforced in CI
+  - Fresh-install coverage: `doctor --json` creates a missing nested `data_dir` and passes
+    `data_dir_ok` / `ledger_ok`; ledger open creates parent directories and propagates errors
+  - 1000-paper incremental checkpoint/restart soak test passes
+  - SDK `cargo test --offline`: **17 passed** (1 mapping unit + 10 adapter + 5 protocol +
+    1 real-binary contract with `PAPERFORGE_FETCH_BIN`)
+  - `cargo build --release --features browser`: succeeds; binary requires a real Chrome/Edge
+    installation only when browser/manual-unlock paths are used
+- **Release validation** (fixed 60-DOI OA manifest, fresh state, browser/institution disabled,
+  45s harness timeout): **3 repeats = 180 runs, 132 verified PDFs (73.3%)**, repeats 44/45/43
+  (73.3% / 75.0% / 71.7%), 0 harness timeouts, all-sample P50 **3.82s**, P95 **9.32s**.
+  Failure classes are explicit (`BLOCKED_BY_HOST` 22, `VERIFY_REJECTED` 12, `NEEDS_LOGIN` 10,
+  route `TIMEOUT` 3, `NETWORK_ERROR` 1); see `benchmarks/release-validation.json`.
+- **Core capabilities**: federated search; universal input parsing; streaming candidate
+  race with OpenAlex/Unpaywall/Europe PMC/NCBI/Springer/publisher-direct routes; strict
+  PDF/JATS identity and body verification; PMC PoW solve/retry; checkpointed batch
+  `JobManager`; shared cookie jar + persistent browser session vault; single-instance
+  manual-unlock prompt; PaperForge bundle export/JATS→PDF rendering; MCP server.
+- **Reliability boundaries**: network success depends on institution entitlement, publisher
+  anti-bot behavior, API keys and publisher changes. The engine is designed to never turn
+  a challenge, login page, empty JATS body or first-page preview into a successful result;
+  failures are classified as structured statuses with `manual_download` next steps.
+  `NOT_ENTITLED`, `NEEDS_LOGIN`, `BLOCKED_BY_HOST`, `RATE_LIMITED` and `VERIFY_REJECTED`
+  have distinct outcomes and are covered by SDK error mapping.
+- **Security note**: `data_dir` contains the session vault and browser profile/session
+  state. Treat it as sensitive; on Windows `SessionVault` is encrypted at rest with
+  the current user's DPAPI key (legacy plaintext files still load on first read); on
+  other platforms it is a local file protected by directory permissions. Do not share `data_dir`,
+  logs, or exported MCP/SDK metadata. API keys/cookies are never emitted in stdout JSON.
+- **Verification docs**: [benchmarks/](benchmarks/) contains reproducible harnesses and
+  historical raw results; live-network results are environment-dependent and must be
+  re-measured on the target campus network. CI workflow: `.github/workflows/ci.yml`.
 
 ## Quickstart
 
@@ -61,6 +83,9 @@ cargo test --features browser
 
 # Local real-Chrome orphan-PID lifecycle check
 cargo test --features browser --test manual_unlock_and_lifecycle smoke_real_chrome_one_shot_lifecycle -- --ignored --nocapture
+
+# Repeatable real-network release validation (fixed manifest, fresh state per DOI)
+python benchmarks/validate_release.py --exe target/release/paperforge-fetch.exe --repeats 3 --timeout 45 --out benchmarks/release-validation.json
 
 # Honest 50-DOI mock benchmark (Cold CLI, Warm Daemon, Cold Batch-50, Local Reuse, Warm Cache)
 python benchmarks/run_benchmarks.py --exe target/release/paperforge-fetch.exe --mock-count 50

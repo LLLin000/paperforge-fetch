@@ -2,8 +2,8 @@
 
 use crate::config::Config;
 use crate::error::{FetchError, Result};
-use sha2::Digest;
 use reqwest::redirect::Policy;
+use sha2::Digest;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +20,10 @@ fn base_builder() -> reqwest::ClientBuilder {
         .redirect(Policy::limited(10))
 }
 
-fn apply_network_options(mut builder: reqwest::ClientBuilder, config: &Config) -> Result<reqwest::ClientBuilder> {
+fn apply_network_options(
+    mut builder: reqwest::ClientBuilder,
+    config: &Config,
+) -> Result<reqwest::ClientBuilder> {
     if let Some(proxy_url) = config.network_proxy.as_deref() {
         let proxy = reqwest::Proxy::all(proxy_url)
             .map_err(|e| FetchError::Config(format!("invalid network_proxy: {e}")))?;
@@ -95,11 +98,7 @@ pub fn is_loopback_host(host: &str) -> bool {
 pub fn prewarm_hosts(client: reqwest::Client, urls: Vec<String>) {
     tokio::spawn(async move {
         for url in urls {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(2),
-                client.head(&url).send(),
-            )
-            .await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), client.head(&url).send()).await;
         }
     });
 }
@@ -144,7 +143,8 @@ pub fn solve_pmc_pow_cookie(html: &[u8]) -> Option<(String, String)> {
     }
     let cookie_name = quoted_assignment(&text, "POW_COOKIE_NAME")
         .unwrap_or_else(|| "cloudpmc-viewer-pow".to_string());
-    let cookie_path = quoted_assignment(&text, "POW_COOKIE_PATH").unwrap_or_else(|| "/".to_string());
+    let cookie_path =
+        quoted_assignment(&text, "POW_COOKIE_PATH").unwrap_or_else(|| "/".to_string());
     let valid_name = !cookie_name.is_empty()
         && cookie_name.len() <= 64
         && cookie_name
@@ -152,7 +152,9 @@ pub fn solve_pmc_pow_cookie(html: &[u8]) -> Option<(String, String)> {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     let valid_path = cookie_path.starts_with('/')
         && cookie_path.len() <= 128
-        && !cookie_path.bytes().any(|b| b.is_ascii_control() || b == b';');
+        && !cookie_path
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b';');
     if !valid_name || !valid_path {
         return None;
     }
@@ -171,9 +173,7 @@ pub fn solve_pmc_pow_cookie(html: &[u8]) -> Option<(String, String)> {
     let nonce = found?;
     Some((
         cookie_name,
-        format!(
-            "{challenge},{nonce}; Path={cookie_path}; Secure"
-        ),
+        format!("{challenge},{nonce}; Path={cookie_path}; Secure"),
     ))
 }
 
@@ -303,8 +303,9 @@ pub fn extract_pdf_url_with_telemetry(html: &str, base_url: &str) -> PdfExtracti
             {
                 continue;
             }
-            if let Some(url) = resolve_pdf_candidate(&base, raw, !labelled_pdf && !is_cn_magtech_pdf)
-                .filter(|u| u != base_url)
+            if let Some(url) =
+                resolve_pdf_candidate(&base, raw, !labelled_pdf && !is_cn_magtech_pdf)
+                    .filter(|u| u != base_url)
             {
                 out.url = Some(url);
                 return out;
@@ -590,9 +591,7 @@ pub fn looks_like_caj(url: &str, content_disposition: Option<&str>, bytes: &[u8]
     if u.contains(".caj") || u.contains("dflag=cajdown") {
         return true;
     }
-    if content_disposition
-        .is_some_and(|cd| cd.to_ascii_lowercase().contains(".caj"))
-    {
+    if content_disposition.is_some_and(|cd| cd.to_ascii_lowercase().contains(".caj")) {
         return true;
     }
     bytes.starts_with(b"CAJ\0") || bytes.starts_with(b"HN\0")

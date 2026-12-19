@@ -14,8 +14,8 @@
 
 use crate::domain::PaperRef;
 use crate::error::{FetchError, Result};
-use crate::ledger::{JobCheckpointMeta, JobCheckpointPaper, JobCheckpointStore};
 use crate::events::{now_ms, EventBus};
+use crate::ledger::{JobCheckpointMeta, JobCheckpointPaper, JobCheckpointStore};
 use crate::providers::publishers::{classify_publisher, PublisherId};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -96,28 +96,29 @@ impl PaperLifecycleState {
             // Metadata resolution -> lane racing, direct download, local/meta hit, or early terminal.
             (
                 ResolvingMetadata,
-                RacingLanes | Downloading | Ready | ManualRequired | NotEntitled | Failed | Cancelled,
+                RacingLanes | Downloading | Ready | ManualRequired | NotEntitled | Failed
+                | Cancelled,
             ) => true,
 
             // Lane racing -> candidate download, verify, format adapt, or terminal/manual.
             (
                 RacingLanes,
                 Downloading | Verifying | AdaptingFormat | Ready | ManualRequired | NotEntitled
-                    | Failed | Cancelled,
+                | Failed | Cancelled,
             ) => true,
 
             // Download -> verify, format adapt, retry next candidate in RacingLanes, or terminal/manual.
             (
                 Downloading,
                 Verifying | AdaptingFormat | Ready | RacingLanes | ManualRequired | NotEntitled
-                    | Failed | Cancelled,
+                | Failed | Cancelled,
             ) => true,
 
             // Verification -> adapt format, ready, fallback to RacingLanes, or terminal/manual.
             (
                 Verifying,
                 AdaptingFormat | Ready | RacingLanes | ManualRequired | NotEntitled | Failed
-                    | Cancelled,
+                | Cancelled,
             ) => true,
 
             // Format adaptation -> ready, failed, or cancelled.
@@ -134,7 +135,7 @@ impl PaperLifecycleState {
             (
                 Unlocking,
                 Downloading | Verifying | AdaptingFormat | Ready | RacingLanes | ManualRequired
-                    | NotEntitled | Failed | Cancelled,
+                | NotEntitled | Failed | Cancelled,
             ) => true,
 
             // All terminal states (`Ready`, `NotEntitled`, `Failed`, `Cancelled`) disallow
@@ -618,11 +619,7 @@ impl PublisherUnlockCoordinator {
 
         if let Some(existing) = groups.get_mut(&scope_key) {
             if existing.state.is_active() {
-                if !existing
-                    .waiting_paper_keys
-                    .iter()
-                    .any(|k| k == paper_key)
-                {
+                if !existing.waiting_paper_keys.iter().any(|k| k == paper_key) {
                     existing.waiting_paper_keys.push(paper_key.to_string());
                 }
                 if !existing.waiting_dois.iter().any(|d| d == &doi_or_key) {
@@ -713,22 +710,24 @@ impl PublisherUnlockCoordinator {
     }
 
     /// Drain all waiting papers matching `action_id`.
-    pub fn drain_waiting_for_action(&self, action_id: &str) -> Option<(PublisherUnlockGroup, Vec<WaitingPaperEntry>)> {
+    pub fn drain_waiting_for_action(
+        &self,
+        action_id: &str,
+    ) -> Option<(PublisherUnlockGroup, Vec<WaitingPaperEntry>)> {
         let now = now_ms();
         let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
         let scope_key = groups
             .iter()
             .find(|(_, g)| g.action_id == action_id)
             .map(|(k, _)| k.clone())?;
-        let group_snapshot = if let Some(group) = groups.get_mut(&scope_key) {
+        let group_snapshot = {
+            let group = groups.get_mut(&scope_key)?;
             group.state = UnlockGroupState::Resolved;
             group.updated_at_ms = now;
             let snap = group.clone();
             group.waiting_dois.clear();
             group.waiting_paper_keys.clear();
             snap
-        } else {
-            return None;
         };
         let mut waiting = self
             .waiting_entries
@@ -752,7 +751,8 @@ impl PublisherUnlockCoordinator {
             .iter()
             .find(|(k, g)| k.eq_ignore_ascii_case(needle) || g.action_id == needle)
             .map(|(k, _)| k.clone())?;
-        let group_snapshot = if let Some(group) = groups.get_mut(&scope_key) {
+        let group_snapshot = {
+            let group = groups.get_mut(&scope_key)?;
             group.state = if timed_out {
                 UnlockGroupState::TimedOut
             } else {
@@ -763,8 +763,6 @@ impl PublisherUnlockCoordinator {
             group.waiting_dois.clear();
             group.waiting_paper_keys.clear();
             snap
-        } else {
-            return None;
         };
         let mut waiting = self
             .waiting_entries
@@ -826,6 +824,7 @@ fn default_strategy() -> String {
     "legal_default".to_string()
 }
 
+#[allow(clippy::map_entry)]
 impl JobRecord {
     pub fn new(
         job_id: String,
@@ -1047,8 +1046,7 @@ impl JobManager {
         std::fs::create_dir_all(&jobs_dir)?;
         // Incremental checkpoints share the ledger DB file (`ledger.sqlite`,
         // cf. `Config::ledger_path`); WAL makes the extra connection safe.
-        let checkpoint_store =
-            Arc::new(JobCheckpointStore::open(&data_dir.join("ledger.sqlite"))?);
+        let checkpoint_store = Arc::new(JobCheckpointStore::open(&data_dir.join("ledger.sqlite"))?);
         let (tx, _) = broadcast::channel(512);
         let mgr = Self {
             jobs_dir: Some(jobs_dir),
@@ -1131,7 +1129,7 @@ impl JobManager {
         let now = now_ms();
         let jobs = self.jobs.read().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<_> = jobs.values().map(|m| m.record.summary(now)).collect();
-        out.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
         out
     }
 
@@ -1232,7 +1230,11 @@ impl JobManager {
             // Auto-complete job when all papers have reached a terminal state.
             if managed.record.state == JobState::Running
                 && !managed.record.papers.is_empty()
-                && managed.record.papers.values().all(|p| p.state.is_terminal())
+                && managed
+                    .record
+                    .papers
+                    .values()
+                    .all(|p| p.state.is_terminal())
             {
                 managed.record.state = JobState::Completed;
             }
@@ -1330,13 +1332,17 @@ impl JobManager {
                 .clone();
             let meta_snap = JobMetaSnapshot::from_record(&managed.record);
             let unlock_groups = managed.record.unlock_groups.clone();
-            (enqueue_res, ev, summary, paper_snap, meta_snap, unlock_groups)
+            (
+                enqueue_res,
+                ev,
+                summary,
+                paper_snap,
+                meta_snap,
+                unlock_groups,
+            )
         };
 
-        let meta = meta_snap.to_checkpoint_meta(
-            None,
-            Some(serde_json::to_string(&unlock_groups)?),
-        );
+        let meta = meta_snap.to_checkpoint_meta(None, Some(serde_json::to_string(&unlock_groups)?));
         self.persist_paper_checkpoints(&meta, std::slice::from_ref(&paper_snap))?;
         self.emit_transition(job_id, &ev);
         self.emit_unlock_group(job_id, &enqueue_res.group, enqueue_res.is_new_group);
@@ -1387,10 +1393,7 @@ impl JobManager {
             (group, events, summary, changed, meta_snap, unlock_groups)
         };
 
-        let meta = meta_snap.to_checkpoint_meta(
-            None,
-            Some(serde_json::to_string(&unlock_groups)?),
-        );
+        let meta = meta_snap.to_checkpoint_meta(None, Some(serde_json::to_string(&unlock_groups)?));
         self.persist_paper_checkpoints(&meta, &changed)?;
         for ev in &events {
             self.emit_transition(job_id, ev);
@@ -1452,10 +1455,7 @@ impl JobManager {
             )
         };
 
-        let meta = meta_snap.to_checkpoint_meta(
-            None,
-            Some(serde_json::to_string(&unlock_groups)?),
-        );
+        let meta = meta_snap.to_checkpoint_meta(None, Some(serde_json::to_string(&unlock_groups)?));
         self.persist_paper_checkpoints(&meta, &changed)?;
         for ev in &events {
             self.emit_transition(job_id, ev);
@@ -1720,18 +1720,14 @@ impl JobManager {
                         record.paused_accum_ms = meta.paused_accum_ms.max(0) as u64;
                         record.paused_at_ms = meta.paused_at_ms.map(|v| v.max(0) as u64);
                         if let Some(order_json) = &meta.order_json {
-                            if let Ok(order) =
-                                serde_json::from_str::<Vec<String>>(order_json)
-                            {
+                            if let Ok(order) = serde_json::from_str::<Vec<String>>(order_json) {
                                 if !order.is_empty() {
                                     record.order = order;
                                 }
                             }
                         }
                         if let Some(groups_json) = &meta.unlock_groups_json {
-                            if let Ok(groups) =
-                                serde_json::from_str(&groups_json)
-                            {
+                            if let Ok(groups) = serde_json::from_str(groups_json) {
                                 record.unlock_groups = groups;
                             }
                         }
@@ -1746,8 +1742,7 @@ impl JobManager {
                                 Some(cur) => row.updated_at_ms >= cur.updated_at_ms as i64,
                             };
                             if wins {
-                                if !record.papers.contains_key(&key)
-                                    && !record.order.contains(&key)
+                                if !record.papers.contains_key(&key) && !record.order.contains(&key)
                                 {
                                     record.order.push(key.clone());
                                 }
@@ -2018,7 +2013,10 @@ impl HostCircuitBreaker {
         *count = count.saturating_add(1);
         if *count >= self.threshold {
             drop(counts);
-            let mut tripped = self.tripped_hosts.write().unwrap_or_else(|e| e.into_inner());
+            let mut tripped = self
+                .tripped_hosts
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             tripped.insert(key)
         } else {
             false
@@ -2062,7 +2060,14 @@ mod tests {
 
         // Illegal: Queued -> Downloading (skips metadata/racing)
         assert!(rec
-            .transition(PaperLifecycleState::Downloading, None, None, None, None, 1010)
+            .transition(
+                PaperLifecycleState::Downloading,
+                None,
+                None,
+                None,
+                None,
+                1010
+            )
             .is_err());
 
         // Valid happy path
@@ -2121,7 +2126,14 @@ mod tests {
 
         // Illegal: Ready -> Downloading
         assert!(rec
-            .transition(PaperLifecycleState::Downloading, None, None, None, None, 1400)
+            .transition(
+                PaperLifecycleState::Downloading,
+                None,
+                None,
+                None,
+                None,
+                1400
+            )
             .is_err());
 
         // Illegal: NotEntitled -> Unlocking (compliance guard)
@@ -2477,7 +2489,9 @@ mod tests {
         // Wiley group remains untouched and waiting
         assert_eq!(mgr.active_unlock_groups("unlock-batch").len(), 1);
         assert_eq!(
-            mgr.active_unlock_groups("unlock-batch")[0].waiting_dois.len(),
+            mgr.active_unlock_groups("unlock-batch")[0]
+                .waiting_dois
+                .len(),
             8
         );
     }
@@ -2500,7 +2514,11 @@ mod tests {
             .collect();
         assert_eq!(
             first_three,
-            vec![PublisherId::Elsevier, PublisherId::Wiley, PublisherId::Springer]
+            vec![
+                PublisherId::Elsevier,
+                PublisherId::Wiley,
+                PublisherId::Springer
+            ]
         );
 
         let cb = HostCircuitBreaker::new(3);
@@ -2709,7 +2727,12 @@ mod tests {
         let mut job = JobRecord::new(
             "eta-job".into(),
             "ETA Test".into(),
-            vec![doi_ref("10.1016/1"), doi_ref("10.1016/2"), doi_ref("10.1016/3"), doi_ref("10.1016/4")],
+            vec![
+                doi_ref("10.1016/1"),
+                doi_ref("10.1016/2"),
+                doi_ref("10.1016/3"),
+                doi_ref("10.1016/4"),
+            ],
             None,
             10_000,
         );

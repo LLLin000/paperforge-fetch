@@ -61,8 +61,10 @@ impl MockSearchServer {
                     let (path, query_str) = target.split_once('?').unwrap_or((target, ""));
                     let base = format!("http://{addr}");
 
-                    let (status, ctype, body): (&str, &str, Vec<u8>) = if path == "/openalex/works" {
-                        if query_str.contains("filter=doi%3A") || query_str.contains("filter=doi:") {
+                    let (status, ctype, body): (&str, &str, Vec<u8>) = if path == "/openalex/works"
+                    {
+                        if query_str.contains("filter=doi%3A") || query_str.contains("filter=doi:")
+                        {
                             oa_batch_t.fetch_add(1, Ordering::SeqCst);
                             let mut results = Vec::new();
                             for i in 0..50 {
@@ -78,7 +80,8 @@ impl MockSearchServer {
                                     "oa_locations": []
                                 }));
                             }
-                            let json = serde_json::json!({ "meta": { "count": 50 }, "results": results });
+                            let json =
+                                serde_json::json!({ "meta": { "count": 50 }, "results": results });
                             ("200 OK", "application/json", json.to_string().into_bytes())
                         } else {
                             let json = serde_json::json!({
@@ -441,7 +444,10 @@ Smith J (2024). Rotator cuff repair outcomes without explicit ID. J Shoulder.
     let csv = "doi,title,year\n10.1002/jor.24075,Wiley Study,2021\n";
     let parsed_csv = parse_bytes(Some("refs.csv"), csv.as_bytes()).unwrap();
     assert_eq!(parsed_csv.detected_format, InputFormat::Csv);
-    assert_eq!(parsed_csv.items[0].doi.as_deref(), Some("10.1002/jor.24075"));
+    assert_eq!(
+        parsed_csv.items[0].doi.as_deref(),
+        Some("10.1002/jor.24075")
+    );
 
     let tsv = "doi\ttitle\tyear\n10.1302/0301-620x.91b12.22370\tBone Joint Study\t2020\n";
     let parsed_tsv = parse_bytes(Some("refs.tsv"), tsv.as_bytes()).unwrap();
@@ -500,7 +506,8 @@ fn tidy_naming_and_multi_format_citation_export() {
     let enw = export_citations(&records, CitationFormat::Endnote);
     assert!(enw.contains("%0 Journal Article") && enw.contains("%R 10.1007/s11914-017-0384-x"));
 
-    let mut r1 = paperforge_fetch::PaperResult::new(&PaperRef::parse_input("10.1016/j.ne").unwrap());
+    let mut r1 =
+        paperforge_fetch::PaperResult::new(&PaperRef::parse_input("10.1016/j.ne").unwrap());
     r1.status = paperforge_fetch::OutcomeStatus::NotEntitled;
     r1.message = Some("no institutional subscription".into());
     let report = build_batch_report(&[r1]);

@@ -90,7 +90,10 @@ fn jats_xml_converts_to_canonical_markdown_blocks_and_verified_pdf() {
     let pdf_bytes = synthesize_pdf_from_canonical(&canonical).unwrap();
     assert!(pdf_bytes.starts_with(b"%PDF-"));
     let v = verify::verify_pdf_bytes(&pdf_bytes, &expected);
-    assert!(v.ok, "synthesized JATS PDF must pass strict verify_pdf_bytes: {v:?}");
+    assert!(
+        v.ok,
+        "synthesized JATS PDF must pass strict verify_pdf_bytes: {v:?}"
+    );
 }
 
 #[test]
@@ -102,7 +105,10 @@ fn html_fulltext_converts_to_canonical_markdown_and_verified_pdf() {
         ..Default::default()
     };
     let canonical = extract_canonical_from_html(SAMPLE_HTML, Some(&expected)).unwrap();
-    assert_eq!(canonical.doi.as_deref(), Some("10.1302/0301-620x.91b12.22370"));
+    assert_eq!(
+        canonical.doi.as_deref(),
+        Some("10.1302/0301-620x.91b12.22370")
+    );
     assert!(!canonical.sections.is_empty());
 
     let temp = TempDir::new().unwrap();
@@ -188,10 +194,22 @@ fn paperforge_export_bundle_handles_jats_html_and_skipped_items() {
     // Adapt single result
     let adapted = adapt_result_for_paperforge(&r_xml, None, true).unwrap();
     assert!(adapted.paperforge_ready);
-    assert!(adapted.synthesized_pdf_path.as_ref().is_some_and(|p| p.is_file()));
-    assert!(adapted.canonical_json_path.as_ref().is_some_and(|p| p.is_file()));
-    assert!(adapted.fulltext_md_path.as_ref().is_some_and(|p| p.is_file()));
-    assert!(!adapted.si_paths.is_empty(), "sibling SI file must be discovered");
+    assert!(adapted
+        .synthesized_pdf_path
+        .as_ref()
+        .is_some_and(|p| p.is_file()));
+    assert!(adapted
+        .canonical_json_path
+        .as_ref()
+        .is_some_and(|p| p.is_file()));
+    assert!(adapted
+        .fulltext_md_path
+        .as_ref()
+        .is_some_and(|p| p.is_file()));
+    assert!(
+        !adapted.si_paths.is_empty(),
+        "sibling SI file must be discovered"
+    );
 
     // Export full bundle
     let bundle_dir = temp.path().join("paperforge-bundle");
@@ -209,9 +227,15 @@ fn paperforge_export_bundle_handles_jats_html_and_skipped_items() {
         assert!(item.ocr_bypass_recommended);
         assert!(item.pdf_path.is_file());
         assert!(item.zotero_attach_path.is_file());
-        assert!(item.canonical_json_path.as_ref().is_some_and(|p| p.is_file()));
+        assert!(item
+            .canonical_json_path
+            .as_ref()
+            .is_some_and(|p| p.is_file()));
         assert!(item.fulltext_md_path.as_ref().is_some_and(|p| p.is_file()));
-        assert!(item.blocks_raw_jsonl_path.as_ref().is_some_and(|p| p.is_file()));
+        assert!(item
+            .blocks_raw_jsonl_path
+            .as_ref()
+            .is_some_and(|p| p.is_file()));
     }
 }
 
@@ -227,9 +251,15 @@ async fn zotero_original_format_mime_clipper_roundtrip_and_live_journal_pdf() {
     };
 
     // 1. Original-format Zotero MIME inference, attachment payload & uppercase "DOI"
-    assert_eq!(infer_attachment_content_type("paper.pdf"), "application/pdf");
+    assert_eq!(
+        infer_attachment_content_type("paper.pdf"),
+        "application/pdf"
+    );
     assert_eq!(infer_attachment_content_type("paper.html"), "text/html");
-    assert_eq!(infer_attachment_content_type("paper.xml"), "application/xml");
+    assert_eq!(
+        infer_attachment_content_type("paper.xml"),
+        "application/xml"
+    );
     assert_eq!(infer_attachment_content_type("paper.md"), "text/markdown");
 
     let sparse_ref = PaperRef::parse_input("10.1016/j.sparse.001").unwrap();
@@ -284,13 +314,21 @@ async fn zotero_original_format_mime_clipper_roundtrip_and_live_journal_pdf() {
         Some("https://www.sciencedirect.com/science/article/pii/S002192902500001X"),
     )
     .unwrap();
-    assert_eq!(canonical.doi.as_deref(), Some("10.1016/j.jbiomech.2025.001"));
-    assert_eq!(canonical.journal.as_deref(), Some("Journal of Biomechanics"));
+    assert_eq!(
+        canonical.doi.as_deref(),
+        Some("10.1016/j.jbiomech.2025.001")
+    );
+    assert_eq!(
+        canonical.journal.as_deref(),
+        Some("Journal of Biomechanics")
+    );
 
     let rich_zotero = journal_article_payload_from_canonical(&expected, Some(&canonical));
     assert_eq!(rich_zotero["DOI"], "10.1016/j.jbiomech.2025.001");
     assert_eq!(rich_zotero["publicationTitle"], "Journal of Biomechanics");
-    assert!(rich_zotero["creators"].as_array().is_some_and(|c| c.len() == 2));
+    assert!(rich_zotero["creators"]
+        .as_array()
+        .is_some_and(|c| c.len() == 2));
 
     let clipper_md = render_clipper_markdown(
         &canonical,
@@ -351,7 +389,11 @@ async fn tier_a_no_double_footer_tier_b_full_pmcid_and_bone_and_joint_paywall_re
 
     // 2. Tier B lopdf footer must retain the complete PMCID (PMC4507442), not truncate to PMC4
     let rendered = render_journal_pdf_bytes(&canonical, None).await.unwrap();
-    assert!(rendered.verification.ok, "verify failed: {:?}", rendered.verification);
+    assert!(
+        rendered.verification.ok,
+        "verify failed: {:?}",
+        rendered.verification
+    );
     let tmp = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(tmp.path(), &rendered.bytes).unwrap();
     let extracted_text = pdf_extract::extract_text(tmp.path()).unwrap();
@@ -378,7 +420,10 @@ async fn tier_a_no_double_footer_tier_b_full_pmcid_and_bone_and_joint_paywall_re
         ..Default::default()
     };
     let v_bj = verify::verify_html_bytes(bj_paywall_html.as_bytes(), &bj_ref);
-    assert!(!v_bj.ok, "Bone & Joint paywall + nav HTML must be rejected, got: {v_bj:?}");
+    assert!(
+        !v_bj.ok,
+        "Bone & Joint paywall + nav HTML must be rejected, got: {v_bj:?}"
+    );
     let extracted_bj = extract_canonical_from_html_with_url(
         bj_paywall_html.as_bytes(),
         Some(&bj_ref),
