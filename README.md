@@ -1,6 +1,6 @@
 # PaperForge-fetch
 
-Standalone, entitlement-aware, fail-fast Rust full-text acquisition engine for **PaperForge** (built in a single native binary with zero Python/Node runtime required). Combines 7-source federated search, universal `.xlsx`/`.bib`/`.ris`/CJK DOI ingestion, parallel OA/TDM/institutional routing, strict artifact verification, lossless JATS XML/HTML → searchable journal-typeset PDF synthesis, Zotero 10+ writeback, an embedded HTTP/SSE Floating HUD, and a native stdio MCP server — while strictly respecting copyright, institutional access boundaries, and honest telemetry.
+Standalone, entitlement-aware, fail-fast Rust full-text acquisition engine for **PaperForge** (built in a single native binary with zero Python/Node runtime required). Official external integration layer: [PaperForge-sdk](https://github.com/LLLin000/PaperForge-sdk) (Rust, protocol `0.1.0`); see [docs/SDK.md](docs/SDK.md) for the CLI/JSON contract and mandatory change rules. Combines 7-source federated search, universal `.xlsx`/`.bib`/`.ris`/CJK DOI ingestion, parallel OA/TDM/institutional routing, strict artifact verification, lossless JATS XML/HTML → searchable journal-typeset PDF synthesis, Zotero 10+ writeback, an embedded HTTP/SSE Floating HUD, and a native stdio MCP server — while strictly respecting copyright, institutional access boundaries, and honest telemetry.
 
 ## Status (MegaSwarm v2 · 2026-12-18)
 
@@ -73,6 +73,7 @@ python benchmarks/run_benchmarks.py --exe target/release/paperforge-fetch.exe --
 
 - [docs/PUBLISHER-ACCESS-REPORT.md](docs/PUBLISHER-ACCESS-REPORT.md) — publisher policies, 16-task live matrix, v1→v2 honest mock-50 & live benchmarks, journal PDF preview checks, and test counts
 - [docs/INSTITUTIONAL-ACCESS.md](docs/INSTITUTIONAL-ACCESS.md) — multi-school WRD/CARSI/EZproxy/custom gateways, Session Vault, grouped 1-shot unlock, browser lifecycle, and Floating HUD / Daemon APIs
+- [docs/SDK.md](docs/SDK.md) — SDK 0.1.0 external contract (PaperForge-sdk): commands, JSON/JSONL fields, status mapping, artifacts, and mandatory change rules
 - [docs/PAPERFORGE-INTEGRATION.md](docs/PAPERFORGE-INTEGRATION.md) — PaperForge v2 ingestion contract (`canonical.json`, `fulltext.md`, `blocks.raw.jsonl`, `--ensure-pdf`, Zotero 10+ writeback)
 - [docs/SCANSCI-COMPARISON.md](docs/SCANSCI-COMPARISON.md) — honest feature & compliance comparison vs. `Rimagination/scansci-pdf`
 - [docs/PRODUCTIZATION-AUDIT.md](docs/PRODUCTIZATION-AUDIT.md) — MegaSwarm v2 gap closure matrix and MCP client configuration snippets
