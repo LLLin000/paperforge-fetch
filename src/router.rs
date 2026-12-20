@@ -597,6 +597,19 @@ impl Fetcher {
         &self,
         req: ManualUnlockRequest,
     ) -> Result<serde_json::Value> {
+        self.trigger_manual_unlock_cancellable(req, CancellationToken::new())
+            .await
+    }
+
+    pub async fn trigger_manual_unlock_cancellable(
+        &self,
+        req: ManualUnlockRequest,
+        cancel: CancellationToken,
+    ) -> Result<serde_json::Value> {
+        if cancel.is_cancelled() {
+            crate::ui_server::close_active_prompt();
+            return Err(FetchError::Provider("manual unlock cancelled".into()));
+        }
         let pending_task = req
             .action_id
             .as_deref()
@@ -635,7 +648,15 @@ impl Fetcher {
                 Some(&login_url),
                 Some("opening one-shot WebVPN login browser"),
             );
-            match self.institution.login_webvpn_once(timeout).await {
+            let login_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    crate::ui_server::close_active_prompt();
+                    Err(FetchError::Provider("manual unlock cancelled".into()))
+                }
+                res = self.institution.login_webvpn_once(timeout) => res,
+            };
+            match login_res {
                 Ok(_path) => {
                     self.clear_result_cache();
                     let _ = self.ledger.clear_all_negative();
@@ -745,7 +766,10 @@ impl Fetcher {
             tracker.refine_publisher(url);
         }
 
-        let outcome = self.browser_manager.manual_unlock_from_request(&req).await;
+        let outcome = self
+            .browser_manager
+            .manual_unlock_from_request_cancellable(&req, cancel.clone())
+            .await;
         let unlocked_scope = req
             .scope
             .clone()
@@ -763,7 +787,7 @@ impl Fetcher {
         // waiting papers in that publisher group in parallel using the freshly
         // persisted SessionVault cookies (0 extra browser opens, 0 extra manual
         // interventions)!
-        if succeeded {
+        if succeeded && !cancel.is_cancelled() {
             let cascaded = self
                 .cascade_unlocked_scope(&unlocked_scope, &paper, &result)
                 .await;
@@ -964,18 +988,54 @@ impl Fetcher {
         job_id: &str,
         options: FetchOptions,
     ) -> Vec<PaperResult> {
-        self.execute_batch_job(job_id, papers, options).await
+        self.fetch_many_with_options_streaming(
+            papers,
+            job_id,
+            options,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+    }
+
+    /// Execute a batch fetch with true per-paper streaming and external cancellation.
+    ///
+    /// Each completed `PaperResult` is passed to `on_result(&res)` immediately as
+    /// it finishes in `buffer_unordered` (never buffered until batch end), except
+    /// items deferred to batch manual unlock which are emitted once their unlock
+    /// and retry/cascade finishes. Cancelling `cancel` aborts metadata prefetch,
+    /// in-flight downloads, and interactive manual unlocks promptly, killing any
+    /// standalone Chrome process tree and closing any active prompt window.
+    pub async fn fetch_many_with_options_streaming<F>(
+        &self,
+        papers: Vec<PaperRef>,
+        job_id: &str,
+        options: FetchOptions,
+        cancel: CancellationToken,
+        on_result: F,
+    ) -> Vec<PaperResult>
+    where
+        F: FnMut(&PaperResult) + Send,
+    {
+        self.execute_batch_job_streaming(job_id, papers, options, cancel, on_result)
+            .await
     }
 
     /// Shared batch executor used by CLI, Daemon, HUD, and MCP:
     /// one pause/resume/cancel-aware execution path with bounded,
-    /// cancellable metadata prefetch and per-paper checkpoint sync.
-    async fn execute_batch_job(
+    /// cancellable metadata prefetch, true streaming emission, and
+    /// per-paper checkpoint sync.
+    async fn execute_batch_job_streaming<F>(
         &self,
         job_id: &str,
         papers: Vec<PaperRef>,
         options: FetchOptions,
-    ) -> Vec<PaperResult> {
+        external_cancel: CancellationToken,
+        mut on_result: F,
+    ) -> Vec<PaperResult>
+    where
+        F: FnMut(&PaperResult) + Send,
+    {
         if papers.is_empty() {
             return Vec::new();
         }
@@ -1002,13 +1062,57 @@ impl Fetcher {
             .unwrap_or(self.config.institution_enabled);
         let explicit_institution =
             institution_enabled && self.institution.requested_mode() != InstitutionMode::Auto;
-        let cancel = self.jobs.cancellation_token(job_id).unwrap_or_default();
+
+        // Combine external cancellation (e.g. `--cancel-stdin` / Ctrl+C) with
+        // any persistent JobManager cancellation token so either cancels the
+        // entire batch, standalone Chrome unlock, and active prompt window.
+        let job_cancel = self.jobs.cancellation_token(job_id);
+        let batch_cancel = CancellationToken::new();
+        if external_cancel.is_cancelled()
+            || job_cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        {
+            batch_cancel.cancel();
+        }
+        struct CancelOnDrop(CancellationToken);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+        let _cancel_bridge_guard = CancelOnDrop(batch_cancel.clone());
+        {
+            let ext = external_cancel.clone();
+            let combined = batch_cancel.clone();
+            let jc = job_cancel.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = combined.cancelled() => {}
+                    _ = ext.cancelled() => {
+                        combined.cancel();
+                        crate::ui_server::close_active_prompt();
+                    }
+                    _ = async {
+                        if let Some(tok) = jc {
+                            tok.cancelled().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        combined.cancel();
+                        crate::ui_server::close_active_prompt();
+                    }
+                }
+            });
+        }
 
         // Bulk metadata prefetch: bounded and cancellable so a slow metadata
         // service cannot nail the whole batch to a barrier before downloads.
         let prefetch_map: Arc<HashMap<String, ResolvedPaperMetadata>> = if total >= 2
             && !explicit_institution
-            && !cancel.is_cancelled()
+            && !batch_cancel.is_cancelled()
         {
             let ctx = self.provider_context();
             let budget = self
@@ -1016,7 +1120,8 @@ impl Fetcher {
                 .route_timeout
                 .min(std::time::Duration::from_secs(3));
             let resolved = tokio::select! {
-                _ = cancel.cancelled() => None,
+                biased;
+                _ = batch_cancel.cancelled() => None,
                 res = tokio::time::timeout(budget, resolve_batch_metadata(&papers, &ctx)) => {
                     res.ok().and_then(Result::ok)
                 }
@@ -1040,10 +1145,10 @@ impl Fetcher {
 
         let concurrency = self.config.max_batch_concurrency.max(1);
         let jid = job_id.to_string();
-        let mut indexed: Vec<(usize, PaperResult)> = stream::iter(papers.into_iter().enumerate())
+        let mut work_stream = stream::iter(papers.into_iter().enumerate())
             .map(|(idx, mut paper)| {
                 let opts = worker_options.clone();
-                let cancel = cancel.clone();
+                let cancel = batch_cancel.clone();
                 let jid = jid.clone();
                 let batch_actions = batch_actions.clone();
                 let prefetch = prefetch_map.get(&paper.key()).cloned();
@@ -1053,13 +1158,14 @@ impl Fetcher {
                 async move {
                     let key = paper.key();
                     let can_run = tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => false,
                         resumed = self.jobs.wait_if_paused(&jid) => resumed,
                     };
                     if !can_run || cancel.is_cancelled() {
                         let cancelled = self.cancelled_result(&jid, &paper);
                         let _ = self.sync_job_paper_result(&jid, &paper, &cancelled);
-                        return (idx, cancelled);
+                        return (idx, cancelled, false);
                     }
                     let _ = self.jobs.transition_paper(
                         &jid,
@@ -1080,32 +1186,51 @@ impl Fetcher {
                     let fetch = self.fetch_paper_with_prefetch(paper.clone(), &jid, opts, prefetch);
                     tokio::pin!(fetch);
                     let res = tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => self.cancelled_result(&jid, &paper),
                         result = &mut fetch => result,
                     };
                     let _ = self.sync_job_paper_result(&jid, &paper, &res);
-                    if auto_manual {
+                    let mut deferred = false;
+                    if auto_manual && !cancel.is_cancelled() {
                         if let Some(action) =
                             res.manual_action.as_ref().filter(|action| action.solvable)
                         {
                             let action = action.clone();
-                            if self
-                                .spawn_auto_manual_unlock(action.clone(), &jid, &paper, total)
-                                .await
-                            {
-                                batch_actions
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(action.action_id);
-                            }
+                            batch_actions
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(action.action_id.clone());
+                            let _ = self
+                                .spawn_auto_manual_unlock(
+                                    action,
+                                    &jid,
+                                    &paper,
+                                    total,
+                                    cancel.clone(),
+                                )
+                                .await;
+                            deferred = true;
                         }
                     }
-                    (idx, res)
+                    (idx, res, deferred)
                 }
             })
-            .buffer_unordered(concurrency)
-            .collect()
-            .await;
+            .buffer_unordered(concurrency);
+
+        let mut indexed: Vec<(usize, PaperResult)> = Vec::with_capacity(total);
+        let mut deferred_indices: HashSet<usize> = HashSet::new();
+        while let Some((idx, res, deferred)) = work_stream.next().await {
+            if deferred {
+                deferred_indices.insert(idx);
+            } else if !batch_cancel.is_cancelled()
+                && res.message.as_deref() != Some("job cancelled")
+            {
+                on_result(&res);
+            }
+            indexed.push((idx, res));
+        }
+
         let action_ids: Vec<String> = batch_actions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1113,15 +1238,23 @@ impl Fetcher {
             .cloned()
             .collect();
         if !action_ids.is_empty() {
-            self.wait_auto_manual_actions(&action_ids).await;
+            self.wait_auto_manual_actions(&action_ids, &batch_cancel)
+                .await;
+        }
+        if batch_cancel.is_cancelled() {
+            crate::ui_server::close_active_prompt();
         }
         let mut auto_results = self.take_auto_manual_results(job_id);
-        if !auto_results.is_empty() {
-            for (_, result) in indexed.iter_mut() {
-                let key = paper_ref_from_result(result).key();
-                if let Some(new_result) = auto_results.remove(&key) {
-                    *result = new_result;
-                }
+        for (idx, result) in indexed.iter_mut() {
+            if !deferred_indices.contains(idx) {
+                continue;
+            }
+            let key = paper_ref_from_result(result).key();
+            if let Some(new_result) = auto_results.remove(&key) {
+                *result = new_result;
+            }
+            if !batch_cancel.is_cancelled() && result.message.as_deref() != Some("job cancelled") {
+                on_result(result);
             }
         }
         indexed.sort_by_key(|(idx, _)| *idx);
@@ -1141,8 +1274,9 @@ impl Fetcher {
         job_id: &str,
         paper: &PaperRef,
         total: usize,
+        cancel: CancellationToken,
     ) -> bool {
-        if !action.solvable {
+        if !action.solvable || cancel.is_cancelled() {
             return false;
         }
         {
@@ -1156,51 +1290,72 @@ impl Fetcher {
         let job = job_id.to_string();
         let title = paper.title.clone();
         tokio::spawn(async move {
-            {
-                let _serial = fetcher.manual_auto_serial.lock().await;
-                if fetcher.browser_manager.prompt_capable() {
-                    let _ = crate::ui_server::launch_manual_assist_prompt(
-                        fetcher.events.clone(),
-                        action.clone(),
-                        title,
-                        Some(job.clone()),
-                        total,
-                    )
-                    .await;
-                }
-                let request = ManualUnlockRequest {
-                    action_id: Some(action.action_id.clone()),
-                    ..Default::default()
-                };
-                if let Ok(value) = fetcher.trigger_manual_unlock(request).await {
-                    let mut store = fetcher
-                        .manual_auto_results
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let mut store_result = |result: PaperResult| {
-                        let key =
-                            Self::auto_result_key(&job, &paper_ref_from_result(&result).key());
-                        store.insert(key, result);
-                    };
-                    if value.get("status").is_some() {
-                        if let Ok(result) = serde_json::from_value::<PaperResult>(value.clone()) {
-                            store_result(result);
+            let serial_guard = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                guard = fetcher.manual_auto_serial.lock() => Some(guard),
+            };
+            if let Some(_serial) = serial_guard {
+                if !cancel.is_cancelled() {
+                    if fetcher.browser_manager.prompt_capable() {
+                        if let Err(err) = crate::ui_server::launch_manual_assist_prompt(
+                            fetcher.events.clone(),
+                            action.clone(),
+                            title,
+                            Some(job.clone()),
+                            total,
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                error = %err,
+                                "failed to launch manual assist prompt window"
+                            );
                         }
-                    } else if let Some(result) = value
-                        .get("result")
-                        .and_then(|v| serde_json::from_value::<PaperResult>(v.clone()).ok())
-                    {
-                        store_result(result);
                     }
-                    if let Some(items) = value.get("cascaded_results").and_then(|v| v.as_array()) {
-                        for item in items {
-                            if let Ok(result) = serde_json::from_value::<PaperResult>(item.clone())
+                    let request = ManualUnlockRequest {
+                        action_id: Some(action.action_id.clone()),
+                        ..Default::default()
+                    };
+                    if let Ok(value) = fetcher
+                        .trigger_manual_unlock_cancellable(request, cancel.clone())
+                        .await
+                    {
+                        let mut store = fetcher
+                            .manual_auto_results
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let mut store_result = |result: PaperResult| {
+                            let key =
+                                Self::auto_result_key(&job, &paper_ref_from_result(&result).key());
+                            store.insert(key, result);
+                        };
+                        if value.get("status").is_some() {
+                            if let Ok(result) = serde_json::from_value::<PaperResult>(value.clone())
                             {
                                 store_result(result);
+                            }
+                        } else if let Some(result) = value
+                            .get("result")
+                            .and_then(|v| serde_json::from_value::<PaperResult>(v.clone()).ok())
+                        {
+                            store_result(result);
+                        }
+                        if let Some(items) =
+                            value.get("cascaded_results").and_then(|v| v.as_array())
+                        {
+                            for item in items {
+                                if let Ok(result) =
+                                    serde_json::from_value::<PaperResult>(item.clone())
+                                {
+                                    store_result(result);
+                                }
                             }
                         }
                     }
                 }
+                crate::ui_server::close_active_prompt();
+            } else {
                 crate::ui_server::close_active_prompt();
             }
             fetcher.manual_auto_active.lock().await.remove(&action_id);
@@ -1209,9 +1364,10 @@ impl Fetcher {
         true
     }
 
-    async fn wait_auto_manual_actions(&self, action_ids: &[String]) {
+    async fn wait_auto_manual_actions(&self, action_ids: &[String], cancel: &CancellationToken) {
         let wanted: std::collections::HashSet<&str> =
             action_ids.iter().map(String::as_str).collect();
+        let mut cancel_deadline: Option<tokio::time::Instant> = None;
         loop {
             let notified = self.manual_auto_notify.notified();
             let pending = {
@@ -1221,9 +1377,17 @@ impl Fetcher {
             if !pending {
                 break;
             }
+            if cancel.is_cancelled() {
+                crate::ui_server::close_active_prompt();
+                let deadline = *cancel_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(3));
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+            }
             // `notify_waiters` does not retain a permit; use a short timeout so a
             // completion racing between the check and await cannot stall the batch.
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(250), notified).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(150), notified).await;
         }
     }
 
@@ -1267,7 +1431,13 @@ impl Fetcher {
         }
 
         let results = self
-            .execute_batch_job(&actual_job_id, scheduled, options)
+            .fetch_many_with_options_streaming(
+                scheduled,
+                &actual_job_id,
+                options,
+                CancellationToken::new(),
+                |_| {},
+            )
             .await;
         let summary = self
             .jobs
@@ -3501,8 +3671,8 @@ impl Fetcher {
                 }
                 unexpected_events.push(("pmc_pow_interstitial".to_string(), pow_host));
                 return DownloadOutcome::Failure {
-                    status: AttemptStatus::Rejected,
-                    outcome: OutcomeStatus::VerifyRejected,
+                    status: AttemptStatus::Blocked,
+                    outcome: OutcomeStatus::Challenge,
                     http_status: Some(status.as_u16()),
                     reason: "PMC proof-of-work download page instead of PDF".to_string(),
                     next_action: Some("retry_later".to_string()),
@@ -3635,9 +3805,7 @@ impl Fetcher {
                         manual_opportunity: None,
                     };
                 }
-                if is_institution_provider(candidate.provider)
-                    && is_sso_or_login_prompt_html(&final_base, &html)
-                {
+                if is_sso_or_login_prompt_html(&final_base, &html) {
                     let html_attempt = self
                         .save_html_artifact(
                             paper,
@@ -3648,11 +3816,28 @@ impl Fetcher {
                             unexpected_events.clone(),
                         )
                         .await;
-                    if matches!(html_attempt, DownloadOutcome::Success { .. }) {
+                    if matches!(
+                        html_attempt,
+                        DownloadOutcome::Success { .. }
+                            | DownloadOutcome::Failure {
+                                outcome: OutcomeStatus::NotEntitled,
+                                ..
+                            }
+                    ) {
                         return html_attempt;
                     }
                     let unlock_url = linkinghub_to_sciencedirect(&final_base)
                         .unwrap_or_else(|| final_base.clone());
+                    let manual_opportunity =
+                        is_institution_provider(candidate.provider).then(|| {
+                            build_manual_opportunity(
+                                &unlock_url,
+                                final_pub,
+                                policy_for(final_pub).manual_channel,
+                                ManualUnlockKind::PublisherSso,
+                                "institutional SSO login required",
+                            )
+                        });
                     return DownloadOutcome::Failure {
                         status: AttemptStatus::HttpError,
                         outcome: OutcomeStatus::NeedsLogin,
@@ -3665,13 +3850,7 @@ impl Fetcher {
                         unexpected_events,
                         confirmed_not_entitled: false,
                         webvpn_egress_blocked_host: None,
-                        manual_opportunity: Some(build_manual_opportunity(
-                            &unlock_url,
-                            final_pub,
-                            policy_for(final_pub).manual_channel,
-                            ManualUnlockKind::PublisherSso,
-                            "institutional SSO login required",
-                        )),
+                        manual_opportunity,
                     };
                 }
                 // Accept verified HTML fulltext (e.g., Bone & Joint) when PDF is unavailable!
@@ -3788,8 +3967,8 @@ impl Fetcher {
                     unexpected_events
                         .push(("pmc_pow_interstitial".to_string(), follow_actual_host));
                     return DownloadOutcome::Failure {
-                        status: AttemptStatus::Rejected,
-                        outcome: OutcomeStatus::VerifyRejected,
+                        status: AttemptStatus::Blocked,
+                        outcome: OutcomeStatus::Challenge,
                         http_status: Some(follow_status.as_u16()),
                         reason: "PMC proof-of-work download page instead of PDF".to_string(),
                         next_action: Some("retry_later".to_string()),
@@ -4054,8 +4233,8 @@ impl Fetcher {
                         }
                         unexpected_events.push(("pmc_pow_interstitial".to_string(), host.clone()));
                         return DownloadOutcome::Failure {
-                            status: AttemptStatus::Rejected,
-                            outcome: OutcomeStatus::VerifyRejected,
+                            status: AttemptStatus::Blocked,
+                            outcome: OutcomeStatus::Challenge,
                             http_status: Some(200),
                             reason: "PMC proof-of-work download page instead of PDF".to_string(),
                             next_action: Some("retry_later".to_string()),
@@ -4188,15 +4367,29 @@ impl Fetcher {
         }
 
         if !verification.ok {
-            unexpected_events.push(("verify_rejected".to_string(), verification.reason.clone()));
+            let (attempt_status, outcome, next_action, confirmed_not_entitled) =
+                classify_verification_failure(
+                    candidate.format,
+                    &verification.reason,
+                    Some(&prefix),
+                );
+            unexpected_events.push((
+                if outcome == OutcomeStatus::VerifyRejected {
+                    "verify_rejected"
+                } else {
+                    "verify_classified_access_wall"
+                }
+                .to_string(),
+                verification.reason.clone(),
+            ));
             return DownloadOutcome::Failure {
-                status: AttemptStatus::Rejected,
-                outcome: OutcomeStatus::VerifyRejected,
+                status: attempt_status,
+                outcome,
                 http_status: Some(200),
                 reason: verification.reason.clone(),
-                next_action: None,
+                next_action,
                 unexpected_events,
-                confirmed_not_entitled: false,
+                confirmed_not_entitled,
                 webvpn_egress_blocked_host: None,
                 manual_opportunity: None,
             };
@@ -4288,8 +4481,8 @@ impl Fetcher {
             AccessDecision::PmcPowInterstitial => {
                 unexpected_events.push(("pmc_pow_interstitial".to_string(), response_host));
                 DownloadOutcome::Failure {
-                    status: AttemptStatus::Rejected,
-                    outcome: OutcomeStatus::VerifyRejected,
+                    status: AttemptStatus::Blocked,
+                    outcome: OutcomeStatus::Challenge,
                     http_status: Some(code),
                     reason: "PMC proof-of-work download page instead of PDF".to_string(),
                     next_action: Some("retry_later".to_string()),
@@ -4710,15 +4903,25 @@ impl Fetcher {
             has_text: false,
         });
         if !verification.ok {
-            unexpected_events.push(("verify_rejected".to_string(), verification.reason.clone()));
+            let (attempt_status, outcome, next_action, confirmed_not_entitled) =
+                classify_verification_failure(format, &verification.reason, Some(&bytes));
+            unexpected_events.push((
+                if outcome == OutcomeStatus::VerifyRejected {
+                    "verify_rejected"
+                } else {
+                    "verify_classified_access_wall"
+                }
+                .to_string(),
+                verification.reason.clone(),
+            ));
             return DownloadOutcome::Failure {
-                status: AttemptStatus::Rejected,
-                outcome: OutcomeStatus::VerifyRejected,
+                status: attempt_status,
+                outcome,
                 http_status: Some(http_status),
                 reason: verification.reason.clone(),
-                next_action: None,
+                next_action,
                 unexpected_events,
-                confirmed_not_entitled: false,
+                confirmed_not_entitled,
                 webvpn_egress_blocked_host: None,
                 manual_opportunity: None,
             };
@@ -4794,8 +4997,8 @@ impl Fetcher {
         if host.ends_with("ncbi.nlm.nih.gov") {
             unexpected_events.push(("ncbi_challenge_page".to_string(), host.to_string()));
             return DownloadOutcome::Failure {
-                status: AttemptStatus::Rejected,
-                outcome: OutcomeStatus::VerifyRejected,
+                status: AttemptStatus::Blocked,
+                outcome: OutcomeStatus::Challenge,
                 http_status,
                 reason: format!("NCBI challenge page instead of PDF from {host} ({context})"),
                 next_action: Some("retry_later".to_string()),
@@ -4808,8 +5011,8 @@ impl Fetcher {
         if host == "hdl.handle.net" || host == "doi.org" || host == "dx.doi.org" {
             unexpected_events.push(("redirector_challenge".to_string(), host.to_string()));
             return DownloadOutcome::Failure {
-                status: AttemptStatus::Rejected,
-                outcome: OutcomeStatus::VerifyRejected,
+                status: AttemptStatus::Blocked,
+                outcome: OutcomeStatus::Challenge,
                 http_status,
                 reason: format!("redirector challenge page from {host} ({context})"),
                 next_action: Some("retry_later".to_string()),
@@ -5151,6 +5354,54 @@ fn populate_failure_diagnostics(result: &mut PaperResult) {
     });
 }
 
+/// Map a verification rejection to the true semantic `OutcomeStatus`.
+///
+/// When HTML verification rejects a page specifically because it is a login/SSO
+/// wall, confirmed paywall, or anti-bot challenge page, classify it as
+/// `NeedsLogin` / `NotEntitled` / `Challenge` rather than `VerifyRejected` so
+/// downstream status and `manual_download.reason_kind` never disagree.
+fn classify_verification_failure(
+    format: Format,
+    reason: &str,
+    raw_bytes: Option<&[u8]>,
+) -> (AttemptStatus, OutcomeStatus, Option<String>, bool) {
+    if format == Format::Html {
+        let lower = reason.to_ascii_lowercase();
+        if lower.contains("login or paywall teaser") {
+            if raw_bytes.is_some_and(is_confirmed_not_entitled_html) {
+                return (
+                    AttemptStatus::Rejected,
+                    OutcomeStatus::NotEntitled,
+                    Some("request_author".to_string()),
+                    true,
+                );
+            }
+            return (
+                AttemptStatus::HttpError,
+                OutcomeStatus::NeedsLogin,
+                Some("login".to_string()),
+                false,
+            );
+        }
+        if lower.contains("browser verification page")
+            || lower.contains("challenge or access-denied page")
+        {
+            return (
+                AttemptStatus::Blocked,
+                OutcomeStatus::Challenge,
+                Some("login".to_string()),
+                false,
+            );
+        }
+    }
+    (
+        AttemptStatus::Rejected,
+        OutcomeStatus::VerifyRejected,
+        None,
+        false,
+    )
+}
+
 fn build_manual_download_guide(result: &PaperResult) -> ManualDownloadGuide {
     let publisher = classify_publisher(result.doi.as_deref(), None);
     let open_url = if let Some(doi) = result.doi.as_deref() {
@@ -5190,47 +5441,68 @@ fn build_manual_download_guide(result: &PaperResult) -> ManualDownloadGuide {
     }
     let msg = result.message.clone().unwrap_or_default();
     let msg_lower = msg.to_ascii_lowercase();
-    let reason_kind = if msg_lower.contains("cooldown")
+    let is_host_cooldown = msg_lower.contains("cooldown")
         && (msg_lower.contains("host ")
             || msg_lower.contains("rate")
             || msg_lower.contains("api ")
             || result
                 .attempts
                 .iter()
-                .any(|a| a.provider != ProviderId::Browser && a.status == AttemptStatus::Blocked))
-    {
-        "host_cooldown"
-    } else if result.status == OutcomeStatus::NotEntitled
-        || msg_lower.contains("not entitled")
-        || msg_lower.contains("not subscribed")
-        || msg_lower.contains("does not have access")
-    {
-        "not_subscribed"
-    } else if result.status == OutcomeStatus::NeedsLogin
-        || result.status == OutcomeStatus::ManualRequired
-        || msg_lower.contains("login")
-        || msg_lower.contains("sso")
-    {
-        "login_required"
-    } else if result.status == OutcomeStatus::Challenge
-        || msg_lower.contains("proof-of-work")
-        || msg_lower.contains("challenge")
-        || msg_lower.contains("captcha")
-    {
-        "anti_bot_challenge"
-    } else if result.status == OutcomeStatus::BlockedByHost {
-        "host_blocked"
-    } else if result.status == OutcomeStatus::VerifyRejected {
-        "verification_rejected"
-    } else if matches!(
-        result.status,
-        OutcomeStatus::NetworkError | OutcomeStatus::Timeout | OutcomeStatus::RateLimited
-    ) {
-        "network_or_rate_limit"
-    } else {
-        "manual_acquisition_required"
+                .any(|a| a.provider != ProviderId::Browser && a.status == AttemptStatus::Blocked));
+    // Anchor `reason_kind` strictly on `result.status` first so status and
+    // `manual_download.reason_kind` can NEVER disagree (for example,
+    // `VERIFY_REJECTED` must always map to `"verification_rejected"`, never
+    // `"login_required"`).
+    let reason_kind = match result.status {
+        OutcomeStatus::NotEntitled => "not_subscribed",
+        OutcomeStatus::NeedsLogin => "login_required",
+        OutcomeStatus::ManualRequired => {
+            if msg_lower.contains("proof-of-work")
+                || msg_lower.contains("challenge")
+                || msg_lower.contains("captcha")
+            {
+                "anti_bot_challenge"
+            } else if msg_lower.contains("login") || msg_lower.contains("sso") {
+                "login_required"
+            } else {
+                "manual_required"
+            }
+        }
+        OutcomeStatus::ManualTimeout => "login_required",
+        OutcomeStatus::Challenge => "anti_bot_challenge",
+        OutcomeStatus::BlockedByHost => {
+            if is_host_cooldown {
+                "host_cooldown"
+            } else if msg_lower.contains("proof-of-work")
+                || msg_lower.contains("challenge")
+                || msg_lower.contains("captcha")
+            {
+                "anti_bot_challenge"
+            } else {
+                "host_blocked"
+            }
+        }
+        OutcomeStatus::VerifyRejected => "verification_rejected",
+        OutcomeStatus::NetworkError | OutcomeStatus::Timeout | OutcomeStatus::RateLimited => {
+            if is_host_cooldown {
+                "host_cooldown"
+            } else {
+                "network_or_rate_limit"
+            }
+        }
+        OutcomeStatus::NoOaVersion | OutcomeStatus::Unsupported
+            if msg_lower.contains("not entitled")
+                || msg_lower.contains("not subscribed")
+                || msg_lower.contains("does not have access") =>
+        {
+            "not_subscribed"
+        }
+        _ => "manual_acquisition_required",
     };
-    let requires_institution_login = matches!(reason_kind, "login_required" | "anti_bot_challenge");
+    let requires_institution_login = matches!(
+        reason_kind,
+        "login_required" | "anti_bot_challenge" | "manual_required"
+    );
     let summary = match reason_kind {
         "host_cooldown" => {
             "The upstream publisher/API host is cooling down after rate limiting; no human verification can fix this and no browser was opened. Retry later."
@@ -5242,6 +5514,10 @@ fn build_manual_download_guide(result: &PaperResult) -> ManualDownloadGuide {
         }
         "login_required" => {
             "The publisher requires an institutional login or authorized campus session to download the PDF."
+                .to_string()
+        }
+        "manual_required" => {
+            "One-shot manual browser sign-in or verification is required before the PDF can be downloaded."
                 .to_string()
         }
         "anti_bot_challenge" => {
@@ -5284,7 +5560,7 @@ fn build_manual_download_guide(result: &PaperResult) -> ManualDownloadGuide {
                     .to_string(),
             );
         }
-        "login_required" => {
+        "login_required" | "manual_required" => {
             steps.push(format!(
                 "Open {open_url}, sign in through your institution/library proxy, then click the PDF download link."
             ));
@@ -5333,7 +5609,10 @@ fn build_manual_download_guide(result: &PaperResult) -> ManualDownloadGuide {
         action
             .solvable
             .then(|| format!("paperforge-fetch unlock --action-id {}", action.action_id))
-    } else if reason_kind == "login_required" || reason_kind == "anti_bot_challenge" {
+    } else if matches!(
+        reason_kind,
+        "login_required" | "anti_bot_challenge" | "manual_required"
+    ) {
         result
             .doi
             .as_deref()
@@ -6006,7 +6285,7 @@ mod tests {
         let mut result = PaperResult {
             doi: Some("10.1136/ard.53.6.359".into()),
             pmcid: Some("PMC1005350".into()),
-            status: OutcomeStatus::VerifyRejected,
+            status: OutcomeStatus::Challenge,
             message: Some("PMC proof-of-work download page instead of PDF".into()),
             ..Default::default()
         };
@@ -6022,6 +6301,196 @@ mod tests {
             .one_click_command
             .as_deref()
             .is_some_and(|c| c.contains("unlock --doi")));
+    }
+
+    #[test]
+    fn verify_rejected_never_produces_login_required_reason_kind() {
+        for msg in [
+            "HTML is a login or paywall teaser page",
+            "institutional SSO page returned",
+            "PMC proof-of-work download page instead of PDF",
+            "XML body is empty or not substantive",
+            "expected identifier required",
+            "response is not a PDF (missing %PDF- magic)",
+        ] {
+            let mut result = PaperResult {
+                doi: Some("10.1302/0301-620x.84b1.0840001".into()),
+                status: OutcomeStatus::VerifyRejected,
+                message: Some(msg.into()),
+                ..Default::default()
+            };
+            populate_failure_diagnostics(&mut result);
+            let guide = result.manual_download.expect("guide");
+            assert_eq!(
+                guide.reason_kind, "verification_rejected",
+                "VERIFY_REJECTED with message {msg:?} must never mismatch reason_kind"
+            );
+            assert!(!guide.requires_institution_login);
+        }
+    }
+
+    #[test]
+    fn classify_verification_failure_maps_html_access_walls_accurately() {
+        let (_, outcome_login, _, not_entitled_login) = classify_verification_failure(
+            Format::Html,
+            "HTML is a login or paywall teaser page",
+            Some(b"<html><body>Sign in via your institution</body></html>"),
+        );
+        assert_eq!(outcome_login, OutcomeStatus::NeedsLogin);
+        assert!(!not_entitled_login);
+
+        let (_, outcome_unsub, _, not_entitled_unsub) = classify_verification_failure(
+            Format::Html,
+            "HTML is a login or paywall teaser page",
+            Some(
+                b"<html><body>Your institution does not have access to this article.</body></html>",
+            ),
+        );
+        assert_eq!(outcome_unsub, OutcomeStatus::NotEntitled);
+        assert!(not_entitled_unsub);
+
+        let (_, outcome_chal, _, _) = classify_verification_failure(
+            Format::Html,
+            "HTML is a challenge or access-denied page",
+            Some(b"<html><body>Just a moment...</body></html>"),
+        );
+        assert_eq!(outcome_chal, OutcomeStatus::Challenge);
+
+        let (_, outcome_bad_pdf, _, _) =
+            classify_verification_failure(Format::Pdf, "PDF has 0 pages", None);
+        assert_eq!(outcome_bad_pdf, OutcomeStatus::VerifyRejected);
+
+        let (_, outcome_bad_xml, _, _) = classify_verification_failure(
+            Format::JatsXml,
+            "XML body is empty or not substantive",
+            None,
+        );
+        assert_eq!(outcome_bad_xml, OutcomeStatus::VerifyRejected);
+    }
+
+    #[tokio::test]
+    async fn fetch_many_streaming_respects_cancellation_promptly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = Config::default();
+        cfg.data_dir = dir.path().join("data");
+        cfg.output_dir = dir.path().join("out");
+        cfg.browser_enabled = false;
+        cfg.institution_enabled = false;
+        let fetcher = Fetcher::new(cfg).expect("fetcher");
+
+        let papers = vec![
+            PaperRef::parse_input("10.1000/cancel-1").unwrap(),
+            PaperRef::parse_input("10.1000/cancel-2").unwrap(),
+        ];
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let mut streamed = 0usize;
+        let results = fetcher
+            .fetch_many_with_options_streaming(
+                papers,
+                "job-cancel-test",
+                FetchOptions::default(),
+                cancel,
+                |_| {
+                    streamed += 1;
+                },
+            )
+            .await;
+        assert_eq!(results.len(), 2);
+        assert_eq!(streamed, 0);
+        assert!(results
+            .iter()
+            .all(|r| r.message.as_deref() == Some("job cancelled")));
+    }
+
+    #[tokio::test]
+    async fn fetch_many_streaming_emits_results_immediately_as_they_complete() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let base = format!("http://{addr}");
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    if path.contains("slow") {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                    }
+                    let body = b"{}";
+                    let resp = format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = Config::default();
+        cfg.data_dir = dir.path().join("data");
+        cfg.output_dir = dir.path().join("out");
+        cfg.browser_enabled = false;
+        cfg.institution_enabled = false;
+        cfg.publisher_direct_enabled = false;
+        cfg.openalex_api_key = Some("dummy-key".to_string());
+        cfg.unpaywall_email = Some("test@example.org".to_string());
+        cfg.openalex_api_base = base.clone();
+        cfg.unpaywall_base = base.clone();
+        cfg.europepmc_base = base.clone();
+        cfg.ncbi_pmc_base = format!("{base}/idconv");
+        cfg.ncbi_eutils_base = format!("{base}/eutils");
+        cfg.elsevier_base = base.clone();
+        cfg.wiley_base = base.clone();
+        cfg.springer_base = base.clone();
+        cfg.host_min_interval = Duration::ZERO;
+        cfg.max_batch_concurrency = 2;
+        cfg.max_host_concurrency = 4;
+        let fetcher = Fetcher::new(cfg).expect("fetcher");
+
+        let slow = PaperRef::parse_input("10.9999/slow").unwrap();
+        let fast = PaperRef::parse_input("10.9999/fast").unwrap();
+        let mut emitted: Vec<(Option<String>, Instant)> = Vec::new();
+        let results = fetcher
+            .fetch_many_with_options_streaming(
+                vec![slow, fast],
+                "job-stream-test",
+                FetchOptions::default(),
+                CancellationToken::new(),
+                |res| {
+                    emitted.push((res.doi.clone(), Instant::now()));
+                },
+            )
+            .await;
+        server.abort();
+
+        assert_eq!(results.len(), 2);
+        // Returned Vec preserves original input order (slow, fast)
+        assert_eq!(results[0].doi.as_deref(), Some("10.9999/slow"));
+        assert_eq!(results[1].doi.as_deref(), Some("10.9999/fast"));
+        // Streaming callback fired immediately when `fast` finished, BEFORE `slow`!
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0].0.as_deref(), Some("10.9999/fast"));
+        assert_eq!(emitted[1].0.as_deref(), Some("10.9999/slow"));
+        assert!(
+            emitted[1].1.duration_since(emitted[0].1) >= Duration::from_millis(150),
+            "expected immediate streaming before slow paper finished, delta={:?}",
+            emitted[1].1.duration_since(emitted[0].1)
+        );
     }
 
     #[test]

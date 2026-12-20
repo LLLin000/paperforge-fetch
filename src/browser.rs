@@ -21,9 +21,160 @@ use std::time::Duration;
 use chromiumoxide::{Browser, BrowserConfig, Handler};
 #[cfg(feature = "browser")]
 use futures_util::StreamExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(feature = "browser")]
 use tokio_util::sync::CancellationToken;
+
+/// Return `true` only when the operator explicitly opted into `--no-sandbox`
+/// (e.g., inside a containerized Linux environment lacking user namespaces).
+pub(crate) fn browser_no_sandbox_requested() -> bool {
+    browser_no_sandbox_env_value(
+        std::env::var("PAPERFORGE_FETCH_BROWSER_NO_SANDBOX")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn browser_no_sandbox_env_value(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
+fn find_executable_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Detect a local Chromium-family browser executable (Chrome, Edge, Chromium,
+/// or Brave). Works identically both with and without `--features browser`.
+///
+/// If `configured` is provided, only that path (or bare executable name on
+/// `PATH`) is checked so diagnostics accurately report broken explicit paths.
+pub fn detect_browser_executable(configured: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = configured {
+        if path.as_os_str().is_empty() {
+            // Fall through to auto-detection for empty path.
+        } else if path.is_file() {
+            return Some(path.to_path_buf());
+        } else if path.components().count() == 1 {
+            if let Some(name) = path.to_str() {
+                if let Some(found) = find_executable_in_path(name) {
+                    return Some(found);
+                }
+            }
+            return None;
+        } else {
+            return None;
+        }
+    }
+
+    #[cfg(feature = "browser")]
+    {
+        if let Ok(path) = chromiumoxide::detection::default_executable(
+            chromiumoxide::detection::DetectionOptions::default(),
+        ) {
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates = vec![
+            PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+            PathBuf::from(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+            PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+            PathBuf::from(r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"),
+        ];
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let base = PathBuf::from(local);
+            candidates.push(base.join(r"Google\Chrome\Application\chrome.exe"));
+            candidates.push(base.join(r"Microsoft\Edge\Application\msedge.exe"));
+            candidates.push(base.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"));
+            candidates.push(base.join(r"Chromium\Application\chrome.exe"));
+        }
+        for path in candidates {
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        for bin in ["chrome.exe", "msedge.exe", "chromium.exe", "brave.exe"] {
+            if let Some(found) = find_executable_in_path(bin) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let candidates = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        ];
+        for path in candidates {
+            let pb = PathBuf::from(path);
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
+        for bin in [
+            "google-chrome",
+            "chromium",
+            "chromium-browser",
+            "microsoft-edge",
+        ] {
+            if let Some(found) = find_executable_in_path(bin) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        for bin in [
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+            "microsoft-edge",
+            "microsoft-edge-stable",
+            "brave-browser",
+        ] {
+            if let Some(found) = find_executable_in_path(bin) {
+                return Some(found);
+            }
+        }
+        let candidates = [
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/microsoft-edge",
+            "/snap/bin/chromium",
+        ];
+        for path in candidates {
+            let pb = PathBuf::from(path);
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
+        None
+    }
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -227,21 +378,14 @@ pub async fn launch_browser_session(
     std::fs::create_dir_all(profile_dir)
         .map_err(|e| FetchError::Provider(format!("browser: create profile dir: {e}")))?;
     let timeout = timeout.max(Duration::from_secs(30));
-    // Do NOT ship Chromiumoxide's default `--enable-automation` flag: visible
-    // manual-unlock windows are presented as a normal browser session where
-    // the user completes one-time verification. Keeping that flag sets
-    // `navigator.webdriver = true`, which makes Cloudflare/Turnstile issue a
-    // fresh challenge immediately after the user solves the previous one.
+    // Do NOT ship Chromiumoxide's default `--enable-automation` flag or any
+    // fingerprint-spoofing flags; keep only standard profile launch flags.
     let mut builder = BrowserConfig::builder()
         .disable_default_args()
         .user_data_dir(profile_dir)
         .launch_timeout(timeout.max(Duration::from_secs(20)))
         .request_timeout(timeout)
-        .args([
-            "no-first-run",
-            "no-default-browser-check",
-            "disable-blink-features=AutomationControlled",
-        ]);
+        .args(["no-first-run", "no-default-browser-check"]);
     #[cfg(target_os = "linux")]
     {
         builder = builder.arg("disable-dev-shm-usage");
@@ -273,10 +417,14 @@ pub async fn launch_browser_session(
             .arg(("window-position", "20,30"))
             .extension(ext_dir.to_string_lossy().to_string());
     }
-    if let Some(ex) = executable {
+    if let Some(ex) = detect_browser_executable(executable) {
+        builder = builder.chrome_executable(ex);
+    } else if let Some(ex) = executable {
         builder = builder.chrome_executable(ex);
     }
-    builder = builder.no_sandbox();
+    if browser_no_sandbox_requested() {
+        builder = builder.no_sandbox();
+    }
     let config = builder
         .build()
         .map_err(|e| FetchError::Provider(format!("browser: config: {e}")))?;
@@ -909,6 +1057,9 @@ pub async fn interactive_manual_unlock(
     };
 
     let _ = page.close().await;
+    if matches!(outcome, InteractiveUnlockResult::Cancelled(_)) {
+        crate::ui_server::close_active_prompt();
+    }
     outcome
 }
 
@@ -972,18 +1123,21 @@ fn looks_like_challenge_or_login(text: &str) -> bool {
 #[cfg(feature = "browser")]
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
+#[cfg(feature = "browser")]
 impl AbortOnDrop {
     fn abort(&self) {
         self.0.abort();
     }
 }
 
+#[cfg(feature = "browser")]
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
     }
 }
 
+#[cfg(feature = "browser")]
 enum ManualProbe {
     Fetched(BrowserDocument),
     Wait,
@@ -1182,19 +1336,16 @@ pub async fn interactive_manual_unlock_plain(
             0,
         );
     }
-    let exe = match executable {
-        Some(path) => path.to_path_buf(),
-        None => match chromiumoxide::detection::default_executable(
-            chromiumoxide::detection::DetectionOptions::default(),
-        ) {
-            Ok(path) => path,
-            Err(err) => {
-                return (
-                    InteractiveUnlockResult::Failed(format!("browser: {err}")),
-                    0,
-                )
-            }
-        },
+    let exe = match detect_browser_executable(executable) {
+        Some(path) => path,
+        None => {
+            return (
+                InteractiveUnlockResult::Failed(
+                    "browser: no Chrome/Edge/Chromium executable detected".into(),
+                ),
+                0,
+            )
+        }
     };
     let port = match std::net::TcpListener::bind(("127.0.0.1", 0)).and_then(|l| l.local_addr()) {
         Ok(addr) => addr.port(),
@@ -1211,13 +1362,14 @@ pub async fn interactive_manual_unlock_plain(
         .args([
             "--no-first-run",
             "--no-default-browser-check",
-            "--disable-blink-features=AutomationControlled",
-            "--no-sandbox",
             "--window-size=700,760",
             "--window-position=20,30",
             "--new-window",
-        ])
-        .arg(url)
+        ]);
+    if browser_no_sandbox_requested() {
+        cmd.arg("--no-sandbox");
+    }
+    cmd.arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -1237,6 +1389,7 @@ pub async fn interactive_manual_unlock_plain(
             if self.0 == 0 {
                 return;
             }
+            crate::ui_server::close_active_prompt();
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -1250,8 +1403,15 @@ pub async fn interactive_manual_unlock_plain(
             }
             #[cfg(unix)]
             {
+                let pid_str = self.0.to_string();
+                let _ = std::process::Command::new("pkill")
+                    .args(["-KILL", "-P", &pid_str])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
                 let _ = std::process::Command::new("kill")
-                    .args(["-9", &self.0.to_string()])
+                    .args(["-9", &pid_str])
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -1269,6 +1429,7 @@ pub async fn interactive_manual_unlock_plain(
         Ok(client) => client,
         Err(err) => {
             kill_process_tree(pid).await;
+            kill_guard.0 = 0;
             return (
                 InteractiveUnlockResult::Failed(format!("browser: local client: {err}")),
                 1,
@@ -1313,6 +1474,14 @@ pub async fn interactive_manual_unlock_plain(
         Some(out)
     }
 
+    async fn sleep_or_cancel(cancel: &CancellationToken, dur: Duration) -> bool {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => true,
+            _ = tokio::time::sleep(dur) => false,
+        }
+    }
+
     // Wait for Chrome's local debugging endpoint to accept localhost HTTP.
     let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut target_id: Option<String> = None;
@@ -1321,12 +1490,27 @@ pub async fn interactive_manual_unlock_plain(
     while tokio::time::Instant::now() < ready_deadline {
         if cancel.is_cancelled() {
             kill_process_tree(pid).await;
+            kill_guard.0 = 0;
+            crate::ui_server::close_active_prompt();
             return (
                 InteractiveUnlockResult::Cancelled("manual unlock cancelled".into()),
                 1,
             );
         }
-        if let Some(targets) = read_targets(&client, &endpoint).await {
+        let targets = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                kill_process_tree(pid).await;
+                kill_guard.0 = 0;
+                crate::ui_server::close_active_prompt();
+                return (
+                    InteractiveUnlockResult::Cancelled("manual unlock cancelled".into()),
+                    1,
+                );
+            }
+            res = read_targets(&client, &endpoint) => res,
+        };
+        if let Some(targets) = targets {
             if let Some((id, target_url, _)) = targets.into_iter().next() {
                 target_id = Some(id);
                 if !focus_done || target_url != last_focus_url {
@@ -1337,10 +1521,20 @@ pub async fn interactive_manual_unlock_plain(
                 break;
             }
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        if sleep_or_cancel(&cancel, Duration::from_millis(200)).await {
+            kill_process_tree(pid).await;
+            kill_guard.0 = 0;
+            crate::ui_server::close_active_prompt();
+            return (
+                InteractiveUnlockResult::Cancelled("manual unlock cancelled".into()),
+                1,
+            );
+        }
     }
     if target_id.is_none() {
         kill_process_tree(pid).await;
+        kill_guard.0 = 0;
+        crate::ui_server::close_active_prompt();
         return (
             InteractiveUnlockResult::Failed("browser: Chrome debug endpoint did not start".into()),
             1,
@@ -1362,25 +1556,37 @@ pub async fn interactive_manual_unlock_plain(
                 timeout.as_secs()
             ));
         }
-        let targets = match tokio::time::timeout(
-            Duration::from_millis(1800),
-            read_targets(&client, &endpoint),
-        )
-        .await
-        {
-            Ok(Some(targets)) => {
-                failed_polls = 0;
-                targets
+        let targets = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                break InteractiveUnlockResult::Cancelled("manual unlock cancelled".into());
             }
-            _ => {
-                failed_polls += 1;
-                if failed_polls >= 8 {
-                    break InteractiveUnlockResult::Failed(
-                        "browser closed or debug endpoint stopped responding".into(),
-                    );
+            _ = tokio::time::sleep_until(deadline) => {
+                break InteractiveUnlockResult::TimedOut(format!(
+                    "manual unlock timed out after {}s without completion",
+                    timeout.as_secs()
+                ));
+            }
+            res = tokio::time::timeout(
+                Duration::from_millis(1800),
+                read_targets(&client, &endpoint),
+            ) => match res {
+                Ok(Some(targets)) => {
+                    failed_polls = 0;
+                    targets
                 }
-                tokio::time::sleep(Duration::from_millis(700)).await;
-                continue;
+                _ => {
+                    failed_polls += 1;
+                    if failed_polls >= 8 {
+                        break InteractiveUnlockResult::Failed(
+                            "browser closed or debug endpoint stopped responding".into(),
+                        );
+                    }
+                    if sleep_or_cancel(&cancel, Duration::from_millis(700)).await {
+                        break InteractiveUnlockResult::Cancelled("manual unlock cancelled".into());
+                    }
+                    continue;
+                }
             }
         };
         let current = target_id
@@ -1389,7 +1595,9 @@ pub async fn interactive_manual_unlock_plain(
             .cloned()
             .or_else(|| targets.into_iter().next());
         let Some((_id, current_url, title)) = current else {
-            tokio::time::sleep(Duration::from_millis(700)).await;
+            if sleep_or_cancel(&cancel, Duration::from_millis(700)).await {
+                break InteractiveUnlockResult::Cancelled("manual unlock cancelled".into());
+            }
             continue;
         };
         if !focus_done || current_url != last_focus_url {
@@ -1403,7 +1611,9 @@ pub async fn interactive_manual_unlock_plain(
         if looks_like_challenge_or_login(&lower) || (title.trim().is_empty() && !pdf_url_now) {
             candidate_key = None;
             candidate_since = None;
-            tokio::time::sleep(Duration::from_millis(700)).await;
+            if sleep_or_cancel(&cancel, Duration::from_millis(700)).await {
+                break InteractiveUnlockResult::Cancelled("manual unlock cancelled".into());
+            }
             continue;
         }
         if candidate_key.as_ref() != Some(&key) {
@@ -1415,33 +1625,52 @@ pub async fn interactive_manual_unlock_plain(
             .map(|t| t.elapsed() >= Duration::from_millis(1100))
             .unwrap_or(false);
         if !pdf && !stable {
-            tokio::time::sleep(Duration::from_millis(700)).await;
+            if sleep_or_cancel(&cancel, Duration::from_millis(700)).await {
+                break InteractiveUnlockResult::Cancelled("manual unlock cancelled".into());
+            }
             continue;
         }
         if attempted.as_ref() == Some(&key) {
-            tokio::time::sleep(Duration::from_millis(700)).await;
+            if sleep_or_cancel(&cancel, Duration::from_millis(700)).await {
+                break InteractiveUnlockResult::Cancelled("manual unlock cancelled".into());
+            }
             continue;
         }
         attempted = Some(key);
-        let probe_res = manual_probe_and_fetch(port, &current_url, scope_domains, kind).await;
+        let probe_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                break InteractiveUnlockResult::Cancelled("manual unlock cancelled".into());
+            }
+            res = manual_probe_and_fetch(port, &current_url, scope_domains, kind) => res,
+        };
         match probe_res {
             ManualProbe::Fetched(doc) => break InteractiveUnlockResult::Fetched(doc),
             ManualProbe::NotEntitled(reason) => break InteractiveUnlockResult::NotEntitled(reason),
             ManualProbe::HardBlocked(reason) => break InteractiveUnlockResult::Failed(reason),
             ManualProbe::Wait => {
-                tokio::time::sleep(Duration::from_millis(550)).await;
+                if sleep_or_cancel(&cancel, Duration::from_millis(550)).await {
+                    break InteractiveUnlockResult::Cancelled("manual unlock cancelled".into());
+                }
             }
             ManualProbe::Retry => {
                 attempted = None;
                 candidate_since = Some(tokio::time::Instant::now());
-                tokio::time::sleep(Duration::from_millis(1500)).await;
+                if sleep_or_cancel(&cancel, Duration::from_millis(1500)).await {
+                    break InteractiveUnlockResult::Cancelled("manual unlock cancelled".into());
+                }
             }
         }
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        if sleep_or_cancel(&cancel, Duration::from_millis(700)).await {
+            break InteractiveUnlockResult::Cancelled("manual unlock cancelled".into());
+        }
     };
 
     kill_process_tree(pid).await;
     kill_guard.0 = 0;
+    if matches!(outcome, InteractiveUnlockResult::Cancelled(_)) {
+        crate::ui_server::close_active_prompt();
+    }
     (outcome, 1)
 }
 
@@ -2309,6 +2538,30 @@ mod tests {
             .message
             .unwrap_or_default()
             .contains("no active institutional-access marker"));
+    }
+
+    #[test]
+    fn no_sandbox_is_opt_in_only() {
+        assert!(!browser_no_sandbox_env_value(None));
+        assert!(!browser_no_sandbox_env_value(Some("")));
+        assert!(!browser_no_sandbox_env_value(Some("0")));
+        assert!(!browser_no_sandbox_env_value(Some("false")));
+        assert!(browser_no_sandbox_env_value(Some("1")));
+        assert!(browser_no_sandbox_env_value(Some("true")));
+    }
+
+    #[test]
+    fn detect_browser_executable_respects_configured_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_exe = dir.path().join("fake-chrome");
+        std::fs::write(&fake_exe, b"bin").expect("write");
+        assert_eq!(
+            detect_browser_executable(Some(&fake_exe)).as_deref(),
+            Some(fake_exe.as_path())
+        );
+
+        let missing = dir.path().join("does-not-exist-chrome");
+        assert_eq!(detect_browser_executable(Some(&missing)), None);
     }
 
     #[cfg(feature = "browser")]

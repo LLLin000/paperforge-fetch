@@ -461,6 +461,7 @@ pub async fn launch_manual_assist_prompt(
     let server_job = job_id.clone();
     let action_id = action.action_id.clone();
     let stop = Arc::new(AtomicBool::new(false));
+    *ACTIVE_PROMPT_STOP.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop.clone());
     let server_stop = stop.clone();
     let expanded = Arc::new(AtomicBool::new(false));
     let server_expanded = expanded.clone();
@@ -470,6 +471,9 @@ pub async fn launch_manual_assist_prompt(
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
+                    if server_stop.load(Ordering::SeqCst) {
+                        break;
+                    }
                     if server_events.get_manual_action(&action_id).is_some() {
                         finished_ticks = 0;
                     } else {
@@ -534,13 +538,17 @@ pub async fn launch_manual_assist_prompt(
     let state_url = format!("http://{addr}/state");
     #[cfg(target_os = "windows")]
     {
-        let pid = spawn_native_widget(&state_url).ok_or_else(|| {
-            FetchError::Provider(
-                "native NSH widget binary missing: build nsh-widget (paperforge-widget.exe) next to paperforge-fetch.exe or set PAPERFORGE_WIDGET_BIN".into(),
-            )
-        })?;
-        ACTIVE_PROMPT_PID.store(pid, Ordering::SeqCst);
-        Ok(())
+        if let Some(pid) = spawn_native_widget(&state_url) {
+            ACTIVE_PROMPT_PID.store(pid, Ordering::SeqCst);
+            return Ok(());
+        }
+        tracing::warn!(
+            "native NSH widget binary (paperforge-widget.exe) not found; falling back to embedded browser prompt window"
+        );
+        eprintln!(
+            "paperforge-fetch: warning: native widget binary (paperforge-widget.exe) not found; falling back to embedded browser prompt window"
+        );
+        launch_prompt_window(&format!("http://{addr}/"), stop, expanded)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -549,18 +557,34 @@ pub async fn launch_manual_assist_prompt(
     }
 }
 
+/// Locate the companion native manual-assist widget executable (`paperforge-widget.exe`
+/// on Windows), checking `PAPERFORGE_WIDGET_BIN` first and then a sibling next to the
+/// current executable. Returns `None` if unavailable or on non-Windows platforms.
+pub fn native_widget_path() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let exe = match std::env::var_os("PAPERFORGE_WIDGET_BIN") {
+            Some(val) if !val.is_empty() => std::path::PathBuf::from(val),
+            _ => std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("paperforge-widget.exe")))?,
+        };
+        exe.is_file().then_some(exe)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Return `true` when the companion native widget executable is present on disk.
+pub fn native_widget_available() -> bool {
+    native_widget_path().is_some()
+}
+
 #[cfg(target_os = "windows")]
 fn spawn_native_widget(state_url: &str) -> Option<u32> {
-    let exe = std::env::var_os("PAPERFORGE_WIDGET_BIN")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join("paperforge-widget.exe")))
-        })?;
-    if !exe.is_file() {
-        return None;
-    }
+    let exe = native_widget_path()?;
     let child = Command::new(exe)
         .env("PAPERFORGE_STATE_URL", state_url)
         .stdin(Stdio::null())
@@ -602,7 +626,6 @@ struct PromptControl {
     expanded: Arc<AtomicBool>,
 }
 
-#[cfg(not(target_os = "windows"))]
 fn launch_prompt_window(url: &str, stop: Arc<AtomicBool>, expanded: Arc<AtomicBool>) -> Result<()> {
     #[cfg(target_os = "windows")]
     let height = PROMPT_COLLAPSED_HEIGHT as u32;
@@ -618,6 +641,7 @@ fn launch_prompt_window(url: &str, stop: Arc<AtomicBool>, expanded: Arc<AtomicBo
 
 static ACTIVE_PROMPT_HWND: AtomicIsize = AtomicIsize::new(0);
 static ACTIVE_PROMPT_PID: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_PROMPT_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 static PROMPT_COUNTER: AtomicU64 = AtomicU64::new(0);
 static PROMPT_LAUNCH_LOCK: Mutex<()> = Mutex::new(());
 
@@ -675,9 +699,10 @@ fn launch_window_inner(
         for exe in candidates {
             if std::path::Path::new(&exe).exists() || !exe.contains('\\') {
                 let mut cmd = Command::new(&exe);
+                if crate::browser::browser_no_sandbox_requested() {
+                    cmd.arg("--no-sandbox");
+                }
                 cmd.args([
-                    "--no-sandbox",
-                    "--test-type",
                     &app_arg,
                     &size_arg,
                     &profile_arg,
@@ -1218,6 +1243,13 @@ fn kill_process_tree(pid: u32) {
 /// Close any active companion prompt window right away (used when a manual
 /// action reaches any terminal outcome, so no stale window survives).
 pub fn close_active_prompt() {
+    if let Some(stop) = ACTIVE_PROMPT_STOP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        stop.store(true, Ordering::SeqCst);
+    }
     #[cfg(target_os = "windows")]
     {
         let hwnd = ACTIVE_PROMPT_HWND.swap(0, Ordering::SeqCst);
@@ -1830,6 +1862,30 @@ mod tests {
     async fn refuses_non_loopback_bind() {
         let err = bind_ui_server("0.0.0.0:0").await.unwrap_err();
         assert!(err.to_string().contains("loopback"));
+    }
+
+    #[test]
+    fn native_widget_path_respects_env_and_existence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("nonexistent-widget.exe");
+        let prev = std::env::var_os("PAPERFORGE_WIDGET_BIN");
+        std::env::set_var("PAPERFORGE_WIDGET_BIN", &missing);
+        assert!(native_widget_path().is_none());
+        assert!(!native_widget_available());
+
+        #[cfg(target_os = "windows")]
+        {
+            let existing = dir.path().join("paperforge-widget.exe");
+            std::fs::write(&existing, b"stub").expect("write");
+            std::env::set_var("PAPERFORGE_WIDGET_BIN", &existing);
+            assert_eq!(native_widget_path().as_deref(), Some(existing.as_path()));
+            assert!(native_widget_available());
+        }
+
+        match prev {
+            Some(v) => std::env::set_var("PAPERFORGE_WIDGET_BIN", v),
+            None => std::env::remove_var("PAPERFORGE_WIDGET_BIN"),
+        }
     }
 
     #[test]

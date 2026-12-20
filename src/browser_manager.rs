@@ -1012,16 +1012,25 @@ impl BrowserManager {
         &self,
         req: &ManualUnlockRequest,
     ) -> ManualUnlockOutcome {
+        self.manual_unlock_from_request_cancellable(req, CancellationToken::new())
+            .await
+    }
+
+    pub async fn manual_unlock_from_request_cancellable(
+        &self,
+        req: &ManualUnlockRequest,
+        cancel: CancellationToken,
+    ) -> ManualUnlockOutcome {
         if let Some(action_id) = req.action_id.as_deref() {
             if let Some(mut task) = self.pending_manual_task(action_id) {
                 if let Some(secs) = req.timeout_secs {
                     task.timeout = Duration::from_secs(secs.max(1));
                 }
-                return self.manual_unlock_and_fetch(task).await;
+                return self.manual_unlock_and_fetch_cancellable(task, cancel).await;
             }
         }
         let task = ManualUnlockTask::from_request(req, self.config.manual_unlock_timeout);
-        self.manual_unlock_and_fetch(task).await
+        self.manual_unlock_and_fetch_cancellable(task, cancel).await
     }
 
     /// Execute the **One-Shot Manual Unlock State Machine**:
@@ -1036,6 +1045,24 @@ impl BrowserManager {
     ///    `SessionVault`, and fetches the verified-ready document in that SAME
     ///    session.
     pub async fn manual_unlock_and_fetch(&self, task: ManualUnlockTask) -> ManualUnlockOutcome {
+        self.manual_unlock_and_fetch_cancellable(task, CancellationToken::new())
+            .await
+    }
+
+    pub async fn manual_unlock_and_fetch_cancellable(
+        &self,
+        task: ManualUnlockTask,
+        caller_cancel: CancellationToken,
+    ) -> ManualUnlockOutcome {
+        if caller_cancel.is_cancelled() {
+            crate::ui_server::close_active_prompt();
+            return ManualUnlockOutcome::Failed {
+                action_id: task.action_id.unwrap_or_default(),
+                reason: "manual unlock cancelled".into(),
+                browser_opens: 0,
+            };
+        }
+
         // Guard 1: NEVER trigger manual unlock on confirmed NOT_ENTITLED!
         let lower_reason = task.reason.to_ascii_lowercase();
         if lower_reason.contains("not_entitled")
@@ -1058,7 +1085,19 @@ impl BrowserManager {
         if task.kind != ManualUnlockKind::WebVpnLogin
             && self.vault.has_valid_publisher_session(publisher_key)
         {
-            if let Ok((doc, opens)) = self.fetch_document_with_opens(&task.url).await {
+            let fetched = tokio::select! {
+                biased;
+                _ = caller_cancel.cancelled() => {
+                    crate::ui_server::close_active_prompt();
+                    return ManualUnlockOutcome::Failed {
+                        action_id: task.action_id.unwrap_or_default(),
+                        reason: "manual unlock cancelled".into(),
+                        browser_opens: 0,
+                    };
+                }
+                res = self.fetch_document_with_opens(&task.url) => res,
+            };
+            if let Ok((doc, opens)) = fetched {
                 let action_id = task
                     .action_id
                     .clone()
@@ -1098,7 +1137,18 @@ impl BrowserManager {
                 if let Some(outcome) = rx.borrow().clone() {
                     break outcome;
                 }
-                if rx.changed().await.is_err() {
+                let changed = tokio::select! {
+                    biased;
+                    _ = caller_cancel.cancelled() => {
+                        return ManualUnlockOutcome::Failed {
+                            action_id: task.action_id.unwrap_or_default(),
+                            reason: "manual unlock cancelled".into(),
+                            browser_opens: 0,
+                        };
+                    }
+                    res = rx.changed() => res,
+                };
+                if changed.is_err() {
                     return ManualUnlockOutcome::Failed {
                         action_id: task.action_id.unwrap_or_default(),
                         reason: "coalesced manual unlock channel closed".into(),
@@ -1153,7 +1203,7 @@ impl BrowserManager {
 
         // We are the leader for `scope`. Ensure we ALWAYS clean up `in_flight_scopes`
         // and notify all coalesced waiters when finished.
-        let result = self.run_leader_manual_unlock(task).await;
+        let result = self.run_leader_manual_unlock(task, caller_cancel).await;
         let broadcast = match &result {
             ManualUnlockOutcome::Fetched {
                 action_id,
@@ -1191,12 +1241,38 @@ impl BrowserManager {
         result
     }
 
-    async fn run_leader_manual_unlock(&self, task: ManualUnlockTask) -> ManualUnlockOutcome {
+    async fn run_leader_manual_unlock(
+        &self,
+        task: ManualUnlockTask,
+        caller_cancel: CancellationToken,
+    ) -> ManualUnlockOutcome {
         // Acquire global lock so at most ONE visible interactive unlock is active at once.
-        let _global_guard = self.manual.global_manual_lock.lock().await;
+        let _global_guard = tokio::select! {
+            biased;
+            _ = caller_cancel.cancelled() => {
+                crate::ui_server::close_active_prompt();
+                return ManualUnlockOutcome::Failed {
+                    action_id: task.action_id.unwrap_or_default(),
+                    reason: "manual unlock cancelled".into(),
+                    browser_opens: 0,
+                };
+            }
+            guard = self.manual.global_manual_lock.lock() => guard,
+        };
 
         let action = self.register_pending_manual(task.clone());
         let action_id = action.action_id.clone();
+        if caller_cancel.is_cancelled() {
+            self.remove_pending_action(&action_id, &task.scope);
+            self.events
+                .manual_dismissed(&action_id, "manual unlock cancelled");
+            crate::ui_server::close_active_prompt();
+            return ManualUnlockOutcome::Failed {
+                action_id,
+                reason: "manual unlock cancelled".into(),
+                browser_opens: 0,
+            };
+        }
 
         self.stats
             .manual_interventions
@@ -1211,13 +1287,13 @@ impl BrowserManager {
             Some("opened visible browser window for one-shot unlock"),
         );
 
-        let cancel = self.shutdown_token.child_token();
-        let (reply_tx, reply_rx) = oneshot::channel();
+        let effective_cancel = self.shutdown_token.child_token();
+        let (reply_tx, mut reply_rx) = oneshot::channel();
         if self
             .tx
             .send(BrowserCommand::RunManualUnlock {
                 task: task.clone(),
-                cancel,
+                cancel: effective_cancel.clone(),
                 reply: reply_tx,
             })
             .await
@@ -1232,12 +1308,26 @@ impl BrowserManager {
             };
         }
 
-        let (unlock_res, browser_opens) = match reply_rx.await {
-            Ok(pair) => pair,
-            Err(_) => (
-                InteractiveUnlockResult::Failed("browser manager dropped manual unlock".into()),
-                0,
-            ),
+        let (unlock_res, browser_opens) = tokio::select! {
+            biased;
+            _ = caller_cancel.cancelled() => {
+                effective_cancel.cancel();
+                crate::ui_server::close_active_prompt();
+                match tokio::time::timeout(Duration::from_secs(3), &mut reply_rx).await {
+                    Ok(Ok(pair)) => pair,
+                    _ => (
+                        InteractiveUnlockResult::Cancelled("manual unlock cancelled".into()),
+                        0,
+                    ),
+                }
+            }
+            res = &mut reply_rx => match res {
+                Ok(pair) => pair,
+                Err(_) => (
+                    InteractiveUnlockResult::Failed("browser manager dropped manual unlock".into()),
+                    0,
+                ),
+            }
         };
 
         self.stats.interactive_active.store(false, Ordering::SeqCst);
