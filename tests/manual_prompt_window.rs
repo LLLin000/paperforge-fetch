@@ -428,3 +428,265 @@ async fn nsh_widget_expands_upward_near_bottom_edge() {
 
     cleanup_prompt();
 }
+
+#[cfg(feature = "browser")]
+fn build_e2e_pdf(title: &str, doi: &str) -> Vec<u8> {
+    use lopdf::{Dictionary, Document, Object};
+    let mut doc = Document::new();
+    let font = doc.add_object(Object::Dictionary(
+        [
+            (b"Type".to_vec(), Object::Name(b"Font".to_vec())),
+            (b"Subtype".to_vec(), Object::Name(b"Type1".to_vec())),
+            (b"BaseFont".to_vec(), Object::Name(b"Helvetica".to_vec())),
+        ]
+        .into_iter()
+        .collect::<Dictionary>(),
+    ));
+    let fonts = [(b"F1".to_vec(), Object::Reference(font))]
+        .into_iter()
+        .collect::<Dictionary>();
+    let page = doc.add_object(Object::Dictionary(
+        [
+            (b"Type".to_vec(), Object::Name(b"Page".to_vec())),
+            (
+                b"MediaBox".to_vec(),
+                Object::Array(vec![0.into(), 0.into(), 612.into(), 792.into()]),
+            ),
+            (
+                b"Resources".to_vec(),
+                Object::Dictionary(
+                    [(b"Font".to_vec(), Object::Dictionary(fonts))]
+                        .into_iter()
+                        .collect::<Dictionary>(),
+                ),
+            ),
+        ]
+        .into_iter()
+        .collect::<Dictionary>(),
+    ));
+    let body = format!(
+        "{title} {doi} Background methods results conclusion clinical outcomes verified study text"
+    )
+    .replace('(', "[")
+    .replace(')', "]");
+    doc.add_page_contents(
+        page,
+        format!("BT /F1 12 Tf 72 720 Td ({body}) Tj ET").into_bytes(),
+    )
+    .expect("add page contents");
+    let pages = doc.add_object(Object::Dictionary(
+        [
+            (b"Type".to_vec(), Object::Name(b"Pages".to_vec())),
+            (b"Count".to_vec(), 1.into()),
+            (
+                b"Kids".to_vec(),
+                Object::Array(vec![Object::Reference(page)]),
+            ),
+        ]
+        .into_iter()
+        .collect::<Dictionary>(),
+    ));
+    let catalog = doc.add_object(Object::Dictionary(
+        [
+            (b"Type".to_vec(), Object::Name(b"Catalog".to_vec())),
+            (b"Pages".to_vec(), Object::Reference(pages)),
+        ]
+        .into_iter()
+        .collect::<Dictionary>(),
+    ));
+    doc.trailer.set(b"Root", Object::Reference(catalog));
+    let mut out = Vec::new();
+    doc.save_to(&mut out).expect("save pdf");
+    out
+}
+
+#[cfg(feature = "browser")]
+#[tokio::test]
+#[ignore = "requires local NSH widget binary, real Chrome, and a desktop session"]
+async fn real_browser_manual_unlock_with_native_widget_end_to_end() {
+    use paperforge_fetch::domain::{ManualUnlockRequest, OutcomeStatus, PaperRef};
+    use paperforge_fetch::router::Fetcher;
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let widget = format!(
+        "{}\\nsh-widget\\target\\debug\\paperforge-widget.exe",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    assert!(
+        std::path::Path::new(&widget).is_file(),
+        "build nsh-widget first: cargo build --manifest-path nsh-widget/Cargo.toml"
+    );
+    std::env::set_var("PAPERFORGE_WIDGET_BIN", &widget);
+    cleanup_prompt();
+    let _ = tokio::task::spawn_blocking(|| set_cursor(20, 20)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let doi = "10.1000/manual.e2e";
+    let title = "Manual Intervention E2E";
+    let pdf = build_e2e_pdf(title, doi);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let addr = listener.local_addr().expect("addr");
+    let pdf_for_server = pdf.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let pdf = pdf_for_server.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let mut raw = Vec::new();
+                loop {
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 || raw.len() > 16_384 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .split('?')
+                    .next()
+                    .unwrap_or("/")
+                    .to_string();
+                let (status, ctype, body): (&str, &str, Vec<u8>) = if path == "/page" {
+                    (
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        br#"<!doctype html><html><head><title>Just a moment...</title></head>
+<body><div>Verify you are human</div><button id="verify">Verify</button>
+<script>
+setTimeout(function () {
+  document.title = 'Manual Intervention E2E';
+  document.body.innerHTML = '<h1>Manual Intervention E2E</h1><a href="/article.pdf">Download PDF</a>';
+}, 2500);
+</script></body></html>"#
+                            .to_vec(),
+                    )
+                } else if path == "/article.pdf" {
+                    ("200 OK", "application/pdf", pdf)
+                } else {
+                    ("404 Not Found", "text/plain", b"not found".to_vec())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let temp = TempDir::new().unwrap();
+    let cfg = paperforge_fetch::config::Config {
+        data_dir: temp.path().join("data"),
+        output_dir: temp.path().join("out"),
+        browser_enabled: true,
+        browser_headless: true,
+        browser_timeout: Duration::from_secs(20),
+        manual_unlock_enabled: true,
+        manual_unlock_timeout: Duration::from_secs(20),
+        institution_enabled: false,
+        publisher_direct_enabled: false,
+        host_min_interval: Duration::ZERO,
+        ..Default::default()
+    };
+    let fetcher = Fetcher::new(cfg).expect("fetcher");
+
+    let action = PendingManualAction {
+        action_id: "man-e2e-widget".into(),
+        paper_key: format!("doi:{doi}"),
+        doi: Some(doi.into()),
+        url: format!("http://{addr}/page"),
+        publisher: Some("local.host".into()),
+        channel: "browser".into(),
+        scope: Some("publisher:local.host".into()),
+        reason: "Need human verification once".into(),
+        solvable: true,
+        instructions: Some("Wait for the simulated human check to finish.".into()),
+        created_at_ms: 1,
+        timeout_secs: Some(20),
+        state: "pending".into(),
+    };
+    let events = fetcher.events().clone();
+    events.manual_required(action.clone());
+    launch_manual_assist_prompt(
+        events,
+        action.clone(),
+        Some(title.into()),
+        Some("job-manual-e2e".into()),
+        1,
+    )
+    .await
+    .expect("launch native widget");
+    let prompt = wait_for_prompt(Duration::from_secs(10))
+        .await
+        .expect("native widget window");
+    assert!(
+        prompt.right - prompt.left >= 300,
+        "prompt too small: {prompt:?}"
+    );
+
+    let result_json = fetcher
+        .trigger_manual_unlock(ManualUnlockRequest {
+            action_id: Some(action.action_id.clone()),
+            paper: Some(PaperRef {
+                doi: Some(doi.into()),
+                title: Some(title.into()),
+                ..Default::default()
+            }),
+            doi: Some(doi.into()),
+            url: Some(format!("http://{addr}/page")),
+            publisher: Some("local.host".into()),
+            channel: Some("browser".into()),
+            timeout_secs: Some(20),
+            ..Default::default()
+        })
+        .await
+        .expect("trigger manual unlock");
+    let parsed = result_json.get("result").cloned().unwrap_or(result_json);
+    let result: paperforge_fetch::PaperResult =
+        serde_json::from_value(parsed).expect("parse PaperResult");
+    assert_eq!(
+        result.status,
+        OutcomeStatus::FetchedBrowser,
+        "result={result:?}"
+    );
+    assert!(
+        result.artifact.as_ref().is_some_and(|a| a.path.is_file()),
+        "verified artifact should be saved"
+    );
+    assert!(result.telemetry.browser_opens >= 1);
+    assert_eq!(result.telemetry.manual_interventions, 1);
+    assert_eq!(
+        result.telemetry.route_used.as_deref(),
+        Some("browser:manual_unlock")
+    );
+
+    close_active_prompt();
+    fetcher.shutdown().await;
+    server.abort();
+    assert_eq!(
+        fetcher.browser_manager().active_sessions(),
+        0,
+        "manual unlock must close browser cleanly"
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        wait_for_prompt(Duration::from_millis(300)).await.is_none(),
+        "native widget should be closed after cleanup"
+    );
+}
