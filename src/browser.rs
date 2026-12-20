@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Return `true` only when the operator explicitly opted into `--no-sandbox`
 /// (e.g., inside a containerized Linux environment lacking user namespaces).
+#[cfg(any(feature = "browser", target_os = "windows"))]
 pub(crate) fn browser_no_sandbox_requested() -> bool {
     browser_no_sandbox_env_value(
         std::env::var("PAPERFORGE_FETCH_BROWSER_NO_SANDBOX")
@@ -35,6 +36,7 @@ pub(crate) fn browser_no_sandbox_requested() -> bool {
     )
 }
 
+#[cfg(any(feature = "browser", target_os = "windows", test))]
 fn browser_no_sandbox_env_value(raw: Option<&str>) -> bool {
     matches!(
         raw.map(str::trim),
