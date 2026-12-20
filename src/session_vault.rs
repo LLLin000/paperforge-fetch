@@ -17,6 +17,7 @@
 //!   daemon `ReloadAuth`.
 
 use crate::error::{FetchError, Result};
+#[cfg(windows)]
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -1044,6 +1045,22 @@ pub fn write_secret_file_atomic(path: &Path, content: &[u8]) -> Result<()> {
     write_secret_file_atomic_raw(path, &content)
 }
 
+#[cfg(windows)]
+fn run_icacls_restrict(path: &Path, principal: &str) -> std::io::Result<std::process::ExitStatus> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("icacls")
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r"])
+        .arg(format!("{principal}:F"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+}
+
 fn write_secret_file_atomic_raw(path: &Path, content: &[u8]) -> Result<()> {
     let parent = path
         .parent()
@@ -1081,11 +1098,23 @@ fn write_secret_file_atomic_raw(path: &Path, content: &[u8]) -> Result<()> {
             .filter(|domain| !domain.is_empty())
             .map(|domain| format!("{domain}\\{username}"))
             .unwrap_or(username);
-        let _ = std::process::Command::new("icacls")
-            .arg(&tmp_path)
-            .args(["/inheritance:r", "/grant:r"])
-            .arg(format!("{principal}:F"))
-            .status();
+        match run_icacls_restrict(&tmp_path, &principal) {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                tracing::warn!(
+                    path = %tmp_path.display(),
+                    code = ?status.code(),
+                    "icacls failed to restrict secret file ACL"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %tmp_path.display(),
+                    error = %err,
+                    "failed to invoke icacls to restrict secret file ACL"
+                );
+            }
+        }
     }
     if let Err(err) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
@@ -1344,9 +1373,9 @@ mod tests {
                 None,
             )
             .unwrap();
-        let raw = std::fs::read_to_string(&path).unwrap();
         #[cfg(windows)]
         {
+            let raw = std::fs::read_to_string(&path).unwrap();
             assert!(raw.contains("\"encrypted\": true"));
             assert!(!raw.contains(secret));
         }
@@ -1356,6 +1385,41 @@ mod tests {
                 .cookie_header_for_url("https://example.org/x")
                 .as_deref(),
             Some(format!("sid={secret}").as_str())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_secret_file_atomic_does_not_leak_icacls_stdout() {
+        const CHILD_ENV: &str = "PF_TEST_ICACLS_CHILD_DIR";
+        if let Ok(dir) = std::env::var(CHILD_ENV) {
+            let target = PathBuf::from(dir).join("secret.json");
+            write_secret_file_atomic(&target, br#"{"ok":true}"#).unwrap();
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session_vault::tests::write_secret_file_atomic_does_not_leak_icacls_stdout",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, dir.path())
+            .output()
+            .expect("spawn child test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child test failed: stdout={stdout}\nstderr={stderr}"
+        );
+        assert!(
+            !stdout.contains("processed file:") && !stdout.contains("Successfully processed"),
+            "icacls leaked to stdout: {stdout}"
+        );
+        assert!(
+            !stderr.contains("processed file:") && !stderr.contains("Successfully processed"),
+            "icacls leaked to stderr: {stderr}"
         );
     }
 }

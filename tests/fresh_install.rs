@@ -22,6 +22,7 @@ fn doctor_json_passes_on_a_fresh_data_directory() {
     let data_dir = root.path().join("fresh").join("data");
     let output_dir = root.path().join("output");
     let output = Command::new(env!("CARGO_BIN_EXE_paperforge-fetch"))
+        .arg("--no-config")
         .arg("doctor")
         .arg("--json")
         .env("PAPERFORGE_FETCH_DATA_DIR", &data_dir)

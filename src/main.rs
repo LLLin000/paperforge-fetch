@@ -510,6 +510,42 @@ fn saved_config_env_path(data_dir: &Path) -> PathBuf {
     data_dir.join("config.env")
 }
 
+async fn send_daemon_cancel(daemon_addr: &str, job_id: &str) {
+    let cancel_req = DaemonRequest::ControlJob {
+        id: serde_json::json!("cancel"),
+        job_id: job_id.to_string(),
+        command: "cancel".to_string(),
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        if let Ok(mut conn) = DaemonConnection::connect(daemon_addr).await {
+            let _ = conn.send(&cancel_req).await;
+        }
+    })
+    .await;
+}
+
+fn parse_config_env_line(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let (k, v) = trimmed.split_once('=')?;
+    let key = k.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let raw_val = v.trim();
+    let val = if raw_val.len() >= 2
+        && ((raw_val.starts_with('"') && raw_val.ends_with('"'))
+            || (raw_val.starts_with('\'') && raw_val.ends_with('\'')))
+    {
+        &raw_val[1..raw_val.len() - 1]
+    } else {
+        raw_val
+    };
+    Some((key, val))
+}
+
 fn load_saved_config_env() {
     let Ok(cfg) = Config::from_env() else {
         return;
@@ -519,14 +555,8 @@ fn load_saved_config_env() {
         return;
     };
     for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = trimmed.split_once('=') {
-            let key = k.trim();
-            let val = v.trim();
-            if !key.is_empty() && !is_forbidden_secret_key(key) && std::env::var_os(key).is_none() {
+        if let Some((key, val)) = parse_config_env_line(line) {
+            if !is_forbidden_secret_key(key) && std::env::var_os(key).is_none() {
                 std::env::set_var(key, val);
             }
         }
@@ -636,14 +666,18 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     _ = cancel.cancelled() => return Ok(finish_cancelled(None).await),
                     res = DaemonConnection::connect(&daemon_addr) => res?,
                 };
+                let req_job_id = Uuid::new_v4().to_string();
                 let fetch_req = DaemonRequest::Fetch {
                     id: serde_json::json!(1),
                     papers,
-                    job_id: Some(Uuid::new_v4().to_string()),
+                    job_id: Some(req_job_id.clone()),
                     interactive,
                 };
                 let response = tokio::select! {
-                    _ = cancel.cancelled() => return Ok(finish_cancelled(None).await),
+                    _ = cancel.cancelled() => {
+                        send_daemon_cancel(&daemon_addr, &req_job_id).await;
+                        return Ok(finish_cancelled(None).await);
+                    }
                     res = connection.send(&fetch_req) => res?,
                 };
                 if !response.ok {
@@ -798,11 +832,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 if let Some(resume_id) = resume {
                     let control_req = DaemonRequest::ControlJob {
                         id: serde_json::json!(1),
-                        job_id: resume_id,
+                        job_id: resume_id.clone(),
                         command: "resume".into(),
                     };
                     let resp = tokio::select! {
-                        _ = cancel.cancelled() => return Ok(finish_cancelled(None).await),
+                        _ = cancel.cancelled() => {
+                            send_daemon_cancel(&daemon_addr, &resume_id).await;
+                            return Ok(finish_cancelled(None).await);
+                        }
                         res = conn.send(&control_req) => res?,
                     };
                     if !resp.ok {
@@ -810,10 +847,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                             resp.error.unwrap_or_else(|| "daemon resume failed".into()),
                         ));
                     }
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&resp.result.unwrap_or_default())?
-                    );
+                    let val = resp.result.unwrap_or_default();
+                    if jsonl {
+                        println!("{}", serde_json::to_string(&val)?);
+                    } else {
+                        println!("{}", serde_json::to_string_pretty(&val)?);
+                    }
                     return Ok(ExitCode::SUCCESS);
                 }
                 let path = file.ok_or_else(|| {
@@ -825,15 +864,19 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     _ = cancel.cancelled() => return Ok(finish_cancelled(None).await),
                     res = read_inputs_universal(Vec::new(), Some(&path), &config) => res?,
                 };
+                let req_job_id = job_id.unwrap_or_else(|| Uuid::new_v4().to_string());
                 let batch_req = DaemonRequest::BatchFetch {
                     id: serde_json::json!(1),
                     papers,
-                    job_id,
+                    job_id: Some(req_job_id.clone()),
                     name,
                     interactive,
                 };
                 let resp = tokio::select! {
-                    _ = cancel.cancelled() => return Ok(finish_cancelled(None).await),
+                    _ = cancel.cancelled() => {
+                        send_daemon_cancel(&daemon_addr, &req_job_id).await;
+                        return Ok(finish_cancelled(None).await);
+                    }
                     res = conn.send(&batch_req) => res?,
                 };
                 if !resp.ok {
@@ -853,6 +896,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                         eprintln!("report written: {}", jp.display());
                     }
                     print_results(results, jsonl)?;
+                } else if jsonl {
+                    println!("{}", serde_json::to_string(&val)?);
                 } else {
                     println!("{}", serde_json::to_string_pretty(&val)?);
                 }
@@ -867,6 +912,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 if pending.is_empty() {
                     if !jsonl {
                         println!("job {resume_id} has no pending papers to resume");
+                    } else if let Some(summary) = fetcher.job_manager().get_summary(&resume_id) {
+                        println!("{}", serde_json::to_string(&summary)?);
                     }
                     fetcher.shutdown().await;
                     return Ok(ExitCode::SUCCESS);
@@ -1036,7 +1083,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                         lines.push(format!("title:{}", hit.title));
                     }
                 }
-                std::fs::write(out_path, lines.join("\n"))?;
+                write_search_identifiers_file(out_path, &lines)?;
                 eprintln!(
                     "wrote {} identifiers to {}",
                     lines.len(),
@@ -1209,13 +1256,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             };
             if let Some(jid) = job_id.as_deref() {
                 let mgr = JobManager::open(&config.data_dir, None)?;
-                if let Some(job) = mgr.get_job(jid) {
-                    for key in &job.order {
-                        if let Some(rec) = job.papers.get(key) {
-                            refs.push(rec.paper.clone());
-                        }
-                    }
-                }
+                refs.extend(load_job_papers_for_export(&mgr, jid)?);
             }
             if refs.is_empty() {
                 return Err(FetchError::InvalidInput(
@@ -1296,13 +1337,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             };
             if let Some(jid) = job_id.as_deref() {
                 let mgr = JobManager::open(&config.data_dir, None)?;
-                if let Some(job) = mgr.get_job(jid) {
-                    for key in &job.order {
-                        if let Some(rec) = job.papers.get(key) {
-                            papers.push(rec.paper.clone());
-                        }
-                    }
-                }
+                papers.extend(load_job_papers_for_export(&mgr, jid)?);
             }
             if preloaded_results.is_empty() && papers.is_empty() {
                 return Err(FetchError::InvalidInput(
@@ -1807,7 +1842,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                         channel,
                         scope: None,
                         school_type: None,
-                        timeout_secs,
+                        timeout_secs: timeout_secs.map(|s| s.max(5)),
                     })
                     .await?;
                 if !resp.ok {
@@ -2676,6 +2711,27 @@ async fn doctor(json: bool) -> Result<()> {
     Ok(())
 }
 
+fn load_job_papers_for_export(mgr: &JobManager, jid: &str) -> Result<Vec<PaperRef>> {
+    let job = mgr
+        .get_job(jid)
+        .ok_or_else(|| FetchError::InvalidInput(format!("unknown job_id: {jid}")))?;
+    let mut papers = Vec::with_capacity(job.order.len());
+    for key in &job.order {
+        if let Some(rec) = job.papers.get(key) {
+            papers.push(rec.paper.clone());
+        }
+    }
+    Ok(papers)
+}
+
+fn write_search_identifiers_file(out_path: &Path, lines: &[String]) -> Result<()> {
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(out_path, lines.join("\n"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod cli_tests {
     use super::*;
@@ -2807,5 +2863,47 @@ mod cli_tests {
         let ids_path = dir.path().join("ids.jsonl");
         std::fs::write(&ids_path, "{\"doi\":\"10.1038/nature12373\"}\n").unwrap();
         assert!(try_load_paper_results_jsonl(&ids_path).unwrap().is_none());
+    }
+
+    #[test]
+    fn parse_config_env_line_strips_matching_quotes_only() {
+        assert_eq!(
+            parse_config_env_line("FOO=\"bar baz\""),
+            Some(("FOO", "bar baz"))
+        );
+        assert_eq!(
+            parse_config_env_line("FOO = 'single quoted'"),
+            Some(("FOO", "single quoted"))
+        );
+        assert_eq!(
+            parse_config_env_line("FOO=\"mismatched'"),
+            Some(("FOO", "\"mismatched'"))
+        );
+        assert_eq!(parse_config_env_line("FOO=plain"), Some(("FOO", "plain")));
+        assert_eq!(parse_config_env_line("EMPTY=\"\""), Some(("EMPTY", "")));
+        assert_eq!(parse_config_env_line("# COMMENT=1"), None);
+        assert_eq!(parse_config_env_line("   "), None);
+        assert_eq!(parse_config_env_line("=missing_key"), None);
+    }
+
+    #[test]
+    fn write_search_identifiers_file_creates_nested_parent_dirs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let nested = dir.path().join("a").join("b").join("queue.txt");
+        let lines = vec!["10.1038/nature12373".to_string(), "pmid:12345".to_string()];
+        write_search_identifiers_file(&nested, &lines).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&nested).unwrap(),
+            "10.1038/nature12373\npmid:12345"
+        );
+    }
+
+    #[test]
+    fn load_job_papers_for_export_errors_on_unknown_job_id() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mgr = JobManager::open(dir.path(), None).unwrap();
+        let err = load_job_papers_for_export(&mgr, "does-not-exist").unwrap_err();
+        assert!(matches!(err, FetchError::InvalidInput(_)));
+        assert!(err.to_string().contains("unknown job_id: does-not-exist"));
     }
 }

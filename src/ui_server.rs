@@ -14,7 +14,9 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "windows")]
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -28,6 +30,7 @@ const APP_JS: &str = include_str!("../ui/app.js");
 const MANUAL_PROMPT_HTML: &str = include_str!("../ui/manual_prompt.html");
 
 const PROMPT_WIDTH: i32 = 420;
+#[cfg(target_os = "windows")]
 const PROMPT_COLLAPSED_HEIGHT: i32 = 76;
 const PROMPT_EXPANDED_HEIGHT: i32 = 600;
 
@@ -622,7 +625,9 @@ pub fn launch_hud_window(url: &str, width: u32, height: u32) -> Result<()> {
 
 #[derive(Clone)]
 struct PromptControl {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     stop: Arc<AtomicBool>,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     expanded: Arc<AtomicBool>,
 }
 
@@ -639,9 +644,12 @@ fn launch_prompt_window(url: &str, stop: Arc<AtomicBool>, expanded: Arc<AtomicBo
     )
 }
 
+#[cfg(target_os = "windows")]
 static ACTIVE_PROMPT_HWND: AtomicIsize = AtomicIsize::new(0);
+#[cfg(target_os = "windows")]
 static ACTIVE_PROMPT_PID: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_PROMPT_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+#[cfg(target_os = "windows")]
 static PROMPT_COUNTER: AtomicU64 = AtomicU64::new(0);
 static PROMPT_LAUNCH_LOCK: Mutex<()> = Mutex::new(());
 
@@ -741,17 +749,16 @@ fn launch_window_inner(
             "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
         ];
         for exe in mac_browsers {
-            if std::path::Path::new(exe).exists() {
-                if Command::new(exe)
+            if std::path::Path::new(exe).exists()
+                && Command::new(exe)
                     .args([&app_arg, &size_arg, "--new-window"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .spawn()
                     .is_ok()
-                {
-                    return Ok(());
-                }
+            {
+                return Ok(());
             }
         }
         Command::new("open")
@@ -760,7 +767,7 @@ fn launch_window_inner(
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
