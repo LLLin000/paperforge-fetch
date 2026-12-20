@@ -22,6 +22,7 @@ mod app {
         doi: Option<String>,
         publisher: Option<String>,
         scope: Option<String>,
+        channel: Option<String>,
         url: Option<String>,
         instructions: Option<String>,
         state: Option<String>,
@@ -92,6 +93,48 @@ mod app {
         });
     }
 
+    fn source_of(s: &WidgetState) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(p) = s
+            .action
+            .publisher
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            parts.push(p.to_owned());
+        }
+        if let Some(scope) = s
+            .action
+            .scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            let clean = scope.rsplit(':').next().unwrap_or(scope).trim();
+            if !clean.is_empty() && !parts.iter().any(|p| p.eq_ignore_ascii_case(clean)) {
+                parts.push(clean.to_owned());
+            }
+        }
+        parts.join(" · ")
+    }
+
+    fn action_step(s: &WidgetState) -> String {
+        match s.action.channel.as_deref().unwrap_or("") {
+            "challenge" => "完成一次人机验证".to_owned(),
+            "webvpn" => "登录学校 WebVPN".to_owned(),
+            _ => "登录机构账号".to_owned(),
+        }
+    }
+
+    fn action_hint(s: &WidgetState) -> String {
+        if s.action.state.as_deref() == Some("in_progress") {
+            "完成后会自动下载并校验，无需手动继续。".to_owned()
+        } else {
+            "页面提示无权限时直接关闭即可，无需重复登录。".to_owned()
+        }
+    }
+
     fn title_of(s: &WidgetState) -> String {
         if let Some(t) = s.title.as_ref().filter(|t| !t.is_empty()) {
             return t.clone();
@@ -154,6 +197,10 @@ mod app {
         attrs.movable = Some(true);
         attrs.level = Some(WindowLevel::Floating);
         attrs.shadow = Some(true);
+        // The companion widget must never steal keyboard focus from the
+        // browser window the user is verifying/logging into.
+        attrs.focusable = Some(false);
+        attrs.activate = Some(false);
 
         let content = move || {
             let win = desktop::current_window();
@@ -273,13 +320,23 @@ mod app {
                 .items_center()
                 .gap(px(10.0))
                 .px(px(14.0))
+                .window_drag(true)
                 .child(
                     view()
-                        .w(px(6.0))
-                        .h(px(34.0))
-                        .rounded(px(3.0))
-                        .bg(Color(0xff_ff_ff_26))
-                        .window_drag(true),
+                        .w(px(20.0))
+                        .h(px(48.0))
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .window_drag(true)
+                        .child(
+                            view()
+                                .w(px(6.0))
+                                .h(px(34.0))
+                                .rounded(px(3.0))
+                                .bg(Color(0xff_ff_ff_26))
+                                .window_drag(true),
+                        ),
                 )
                 .child(
                     view()
@@ -428,30 +485,40 @@ mod app {
                             .text_color(Color(0xeb_f0_fa_99)),
                         )
                         .child(
-                            text(move || {
-                                let s = state.get();
-                                [s.action.publisher, s.action.scope]
-                                    .into_iter()
-                                    .flatten()
-                                    .collect::<Vec<_>>()
-                                    .join(" · ")
-                            })
-                            .text_xs()
-                            .text_color(Color(0xeb_f0_fa_77)),
+                            text(move || source_of(&state.get()))
+                                .text_xs()
+                                .text_color(Color(0xeb_f0_fa_77)),
                         )
                         .child(
-                            text(move || {
-                                let s = state.get();
-                                let mut lines = Vec::new();
-                                if let Some(i) = s.action.instructions.as_ref().filter(|i| !i.is_empty()) {
-                                    lines.push(i.clone());
-                                }
-                                lines.push("在浏览器窗口中完成登录或人机验证；PaperForge 会自动检测并继续下载校验。".to_owned());
-                                lines.push("如果页面提示无权限，说明当前会话未获得该期刊订阅；不需要重复登录。".to_owned());
-                                lines.join("\n")
-                            })
-                            .text_xs()
-                            .text_color(Color(0xeb_f0_fa_aa)),
+                            view()
+                                .mt(px(6.0))
+                                .p(px(9.0))
+                                .rounded(px(9.0))
+                                .bg(Color(0xff_b8_4d_18))
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            text("需要你做")
+                                                .text_xs()
+                                                .text_color(Color(0xeb_f0_fa_99)),
+                                        )
+                                        .child(
+                                            text(move || action_step(&state.get()))
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Color(0xff_d5_8f_ff)),
+                                        ),
+                                )
+                                .child(
+                                    text(move || action_hint(&state.get()))
+                                        .text_xs()
+                                        .text_color(Color(0xeb_f0_fa_aa)),
+                                ),
                         ),
                 )
                 .child(

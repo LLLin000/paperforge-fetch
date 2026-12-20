@@ -105,6 +105,31 @@ pub trait BrowserBackend: Send + Sync + 'static {
     fn prompt_capable(&self) -> bool {
         false
     }
+
+    /// True when the backend runs visible manual unlocks in a standalone
+    /// Chrome process that stays CDP-detached until the human finishes.
+    fn supports_standalone_manual_unlock(&self) -> bool {
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn manual_unlock_standalone<'a>(
+        &'a self,
+        _profile_dir: &'a Path,
+        _executable: Option<&'a Path>,
+        _url: &'a str,
+        _scope_domains: &'a [String],
+        _kind: ManualUnlockKind,
+        _timeout: Duration,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, (InteractiveUnlockResult, u32)> {
+        Box::pin(async {
+            (
+                InteractiveUnlockResult::Failed("standalone manual unlock unsupported".into()),
+                0,
+            )
+        })
+    }
 }
 
 /// Real Chromium CDP backend (compiled with `--features browser`).
@@ -117,6 +142,7 @@ struct ChromiumSession {
     abort: tokio::task::AbortHandle,
     exited: Arc<AtomicBool>,
     visible: bool,
+    pid: Option<u32>,
 }
 
 #[cfg(feature = "browser")]
@@ -143,6 +169,35 @@ impl BrowserBackend for ChromiumBackend {
     fn prompt_capable(&self) -> bool {
         true
     }
+
+    fn supports_standalone_manual_unlock(&self) -> bool {
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn manual_unlock_standalone<'a>(
+        &'a self,
+        profile_dir: &'a Path,
+        executable: Option<&'a Path>,
+        url: &'a str,
+        scope_domains: &'a [String],
+        kind: ManualUnlockKind,
+        timeout: Duration,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, (InteractiveUnlockResult, u32)> {
+        Box::pin(async move {
+            crate::browser::interactive_manual_unlock_plain(
+                profile_dir,
+                executable,
+                url,
+                scope_domains,
+                kind,
+                timeout,
+                cancel,
+            )
+            .await
+        })
+    }
     fn launch_session<'a>(
         &'a self,
         profile_dir: &'a Path,
@@ -152,9 +207,12 @@ impl BrowserBackend for ChromiumBackend {
     ) -> BoxFuture<'a, Result<Box<dyn ManagedBrowserSession>>> {
         Box::pin(async move {
             use futures_util::StreamExt;
-            let (browser, handler) =
+            let (mut browser, handler) =
                 crate::browser::launch_browser_session(profile_dir, executable, headless, timeout)
                     .await?;
+            let pid = browser
+                .get_mut_child()
+                .and_then(|child| child.as_mut_inner().id());
             let exited = Arc::new(AtomicBool::new(false));
             let exited_flag = exited.clone();
             let handler_task = tokio::spawn(async move {
@@ -168,6 +226,7 @@ impl BrowserBackend for ChromiumBackend {
                 abort,
                 exited,
                 visible: !headless,
+                pid,
             }) as Box<dyn ManagedBrowserSession>)
         })
     }
@@ -225,6 +284,7 @@ impl BrowserBackend for ChromiumBackend {
                 kind,
                 timeout,
                 cancel,
+                cs.pid,
             )
             .await
         })
@@ -1917,6 +1977,80 @@ async fn browser_actor(
                                 Some(&task.url),
                                 Some("manual unlock cancelled before start; caller dropped"),
                             );
+                            continue;
+                        }
+                        if backend.supports_standalone_manual_unlock() {
+                            if let Some(old) = session.take() {
+                                let _ = tokio::time::timeout(
+                                    config.browser_timeout,
+                                    backend.close_session(old.handle),
+                                )
+                                .await;
+                                stats.active_sessions.store(0, Ordering::SeqCst);
+                                emit_metrics(&events, &stats);
+                            }
+                            events.browser_status(
+                                "waiting_manual",
+                                task.doi.as_deref(),
+                                Some(&task.url),
+                                Some("waiting for one-shot user completion in browser window"),
+                            );
+                            emit_metrics(&events, &stats);
+                            let backend_cancel = cancel.clone();
+                            let mut caller_gone = false;
+                            let (outcome, opens) = match await_cancellable(
+                                backend.manual_unlock_standalone(
+                                    &config.browser_profile_dir(),
+                                    config.browser_executable.as_deref(),
+                                    &task.url,
+                                    &task.scope_domains,
+                                    task.kind,
+                                    task.timeout,
+                                    backend_cancel,
+                                ),
+                                reply.closed(),
+                                op_deadline(task.timeout, None),
+                            )
+                            .await
+                            {
+                                AwaitOutcome::Done(pair) => pair,
+                                AwaitOutcome::CallerGone => {
+                                    caller_gone = true;
+                                    cancel.cancel();
+                                    (
+                                        InteractiveUnlockResult::Cancelled(
+                                            "caller dropped manual unlock".into(),
+                                        ),
+                                        0,
+                                    )
+                                }
+                                AwaitOutcome::TimedOut => (
+                                    InteractiveUnlockResult::TimedOut(format!(
+                                        "manual unlock timed out after {}ms",
+                                        task.timeout.as_millis()
+                                    )),
+                                    0,
+                                ),
+                            };
+                            events.browser_status(
+                                if matches!(
+                                    outcome,
+                                    InteractiveUnlockResult::Failed(_)
+                                        | InteractiveUnlockResult::Cancelled(_)
+                                        | InteractiveUnlockResult::TimedOut(_)
+                                ) {
+                                    "stopped"
+                                } else {
+                                    "ready"
+                                },
+                                task.doi.as_deref(),
+                                Some(&task.url),
+                                Some("manual unlock flow finished"),
+                            );
+                            emit_metrics(&events, &stats);
+                            if !caller_gone {
+                                let _ = reply.send((outcome, opens));
+                            }
                             continue;
                         }
                         // Manual unlock REQUIRES a visible browser (`headless = false`).

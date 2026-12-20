@@ -238,35 +238,40 @@ pub async fn launch_browser_session(
         .launch_timeout(timeout.max(Duration::from_secs(20)))
         .request_timeout(timeout)
         .args([
-            "disable-background-networking",
-            "disable-background-timer-throttling",
-            "disable-backgrounding-occluded-windows",
-            "disable-breakpad",
-            "disable-component-extensions-with-background-pages",
-            "disable-default-apps",
-            "disable-dev-shm-usage",
-            "disable-hang-monitor",
-            "disable-ipc-flooding-protection",
-            "disable-popup-blocking",
-            "disable-prompt-on-repost",
-            "disable-renderer-backgrounding",
-            "disable-sync",
-            "disable-blink-features=AutomationControlled",
-            "password-store=basic",
-            "use-mock-keychain",
             "no-first-run",
-            "metrics-recording-only",
-        ])
-        .arg(("disable-features", "TranslateUI"));
+            "no-default-browser-check",
+            "disable-blink-features=AutomationControlled",
+        ]);
+    #[cfg(target_os = "linux")]
+    {
+        builder = builder.arg("disable-dev-shm-usage");
+    }
     if headless {
         builder = builder.new_headless_mode();
     } else {
         // Manual-unlock browser: compact, non-maximized window leaves a
         // stable column for the companion prompt instead of covering it.
+        // Chromiumoxide always injects `--disable-extensions` when no
+        // extension is configured, which makes Cloudflare/Turnstile render an
+        // inert checkbox on some publishers. Load a tiny inert MV3 extension
+        // so Chrome starts as a normal profile instead.
+        let ext_dir = profile_dir
+            .parent()
+            .unwrap_or(profile_dir)
+            .join("paperforge-browser-ext");
+        let _ = std::fs::create_dir_all(&ext_dir);
+        let manifest = ext_dir.join("manifest.json");
+        if !manifest.exists() {
+            let _ = std::fs::write(
+                &manifest,
+                r#"{"manifest_version":3,"name":"PaperForge Browser Session","version":"1.0"}"#,
+            );
+        }
         builder = builder
             .with_head()
             .window_size(700, 760)
-            .arg(("window-position", "20,30"));
+            .arg(("window-position", "20,30"))
+            .extension(ext_dir.to_string_lossy().to_string());
     }
     if let Some(ex) = executable {
         builder = builder.chrome_executable(ex);
@@ -598,6 +603,91 @@ pub async fn fetch_document_with_session(
     .map_err(|_| FetchError::Provider(format!("browser: timed out after {timeout:?}")))?
 }
 
+/// Bring the visible Chrome window owned by `pid` to the foreground and keep it
+/// focused. Chrome is launched from a background/daemon process, so an OS
+/// foreground lock can otherwise leave the verification page behind another app
+/// even after CDP `Page.bringToFront`.
+#[cfg(all(target_os = "windows", feature = "browser"))]
+pub fn focus_visible_browser_window(pid: u32) {
+    use std::ffi::c_void;
+
+    type HWnd = *mut c_void;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumWindows(
+            lp_enum_func: Option<unsafe extern "system" fn(HWnd, isize) -> i32>,
+            l_param: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: HWnd, process_id: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: HWnd) -> i32;
+        fn GetWindowTextLengthW(hwnd: HWnd) -> i32;
+        fn ShowWindow(hwnd: HWnd, cmd: i32) -> i32;
+        fn BringWindowToTop(hwnd: HWnd) -> i32;
+        fn SetForegroundWindow(hwnd: HWnd) -> i32;
+        fn GetForegroundWindow() -> HWnd;
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: i32) -> i32;
+        fn SetFocus(hwnd: HWnd) -> HWnd;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    struct FindCtx {
+        pid: u32,
+        hwnd: HWnd,
+    }
+
+    unsafe extern "system" fn find_window(hwnd: HWnd, lparam: isize) -> i32 {
+        let ctx = unsafe { &mut *(lparam as *mut FindCtx) };
+        let mut owner = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut owner as *mut u32);
+        }
+        if owner == ctx.pid
+            && unsafe { IsWindowVisible(hwnd) } != 0
+            && unsafe { GetWindowTextLengthW(hwnd) } > 0
+        {
+            ctx.hwnd = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    let mut ctx = FindCtx {
+        pid,
+        hwnd: std::ptr::null_mut(),
+    };
+    unsafe {
+        EnumWindows(Some(find_window), (&mut ctx as *mut FindCtx) as isize);
+    }
+    if ctx.hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let foreground = GetForegroundWindow();
+        let foreground_thread = if foreground.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(foreground, std::ptr::null_mut())
+        };
+        let current_thread = GetCurrentThreadId();
+        if foreground_thread != 0 && foreground_thread != current_thread {
+            AttachThreadInput(current_thread, foreground_thread, 1);
+        }
+        ShowWindow(ctx.hwnd, 9); // SW_RESTORE
+        BringWindowToTop(ctx.hwnd);
+        SetForegroundWindow(ctx.hwnd);
+        SetFocus(ctx.hwnd);
+        if foreground_thread != 0 && foreground_thread != current_thread {
+            AttachThreadInput(current_thread, foreground_thread, 0);
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "windows", feature = "browser")))]
+pub fn focus_visible_browser_window(_pid: u32) {}
+
 /// Event-driven One-Shot Manual Unlock inside an already-running visible
 /// persistent browser window.
 ///
@@ -613,6 +703,7 @@ pub async fn interactive_manual_unlock(
     kind: ManualUnlockKind,
     timeout: Duration,
     cancel: CancellationToken,
+    browser_pid: Option<u32>,
 ) -> InteractiveUnlockResult {
     use chromiumoxide::cdp::browser_protocol::network::EventResponseReceived;
     use chromiumoxide::cdp::browser_protocol::page::{
@@ -658,6 +749,9 @@ pub async fn interactive_manual_unlock(
         return InteractiveUnlockResult::Failed(format!("navigate to {url}: {e}"));
     }
     let _ = page.bring_to_front().await;
+    if let Some(pid) = browser_pid {
+        focus_visible_browser_window(pid);
+    }
 
     let deadline = tokio::time::Instant::now() + timeout.max(Duration::from_secs(5));
     let mut detected_pdf_response_url: Option<String> = None;
@@ -816,6 +910,539 @@ pub async fn interactive_manual_unlock(
 
     let _ = page.close().await;
     outcome
+}
+
+#[cfg(feature = "browser")]
+fn url_looks_like_pdf(url: &str) -> bool {
+    let u = url.to_ascii_lowercase();
+    u.contains(".pdf")
+        || u.contains("/pdf/")
+        || u.contains("/pdfft")
+        || u.contains("pdfdirect")
+        || u.contains("pdf.sciencedirectassets.com")
+        || u.contains("/content/pdf/")
+        || u.contains("/article-pdf/")
+}
+
+#[cfg(feature = "browser")]
+fn looks_like_challenge_or_login(text: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "just a moment",
+        "请稍候",
+        "安全验证",
+        "checking your browser",
+        "verify you",
+        "are you a robot",
+        "attention required",
+        "cloudflare",
+        "turnstile",
+        "security verification",
+        "captcha",
+        "人机验证",
+        "验证您是真人",
+        "正在验证",
+        "redirecting",
+        "sign in",
+        "sign-in",
+        "signin",
+        "log in",
+        "login",
+        "shibboleth",
+        "openathens",
+        "ezproxy",
+        "oauth",
+        "/sso",
+        "sso/",
+        "wayf",
+        "/auth",
+        "auth/",
+        "idp",
+        "登录",
+        "认证",
+        "统一身份",
+        "机构登录",
+        "access denied",
+        "403 forbidden",
+        "error 1020",
+        "请求被拒绝",
+    ];
+    MARKERS.iter().any(|m| text.contains(m))
+}
+
+#[cfg(feature = "browser")]
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl AbortOnDrop {
+    fn abort(&self) {
+        self.0.abort();
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+enum ManualProbe {
+    Fetched(BrowserDocument),
+    Wait,
+    Retry,
+    NotEntitled(String),
+    HardBlocked(String),
+}
+
+/// Attach CDP only after the human/challenge phase looks finished, inspect the
+/// existing tab, and fetch the verified document. The connection is dropped
+/// before returning so an unfinished challenge is never kept under CDP.
+#[cfg(feature = "browser")]
+async fn manual_probe_and_fetch(
+    port: u16,
+    current_url: &str,
+    scope_domains: &[String],
+    _kind: ManualUnlockKind,
+) -> ManualProbe {
+    use futures_util::StreamExt;
+
+    let connect = tokio::time::timeout(
+        Duration::from_secs(5),
+        Browser::connect(format!("http://127.0.0.1:{port}")),
+    )
+    .await;
+    let (mut browser, handler) = match connect {
+        Ok(Ok(pair)) => pair,
+        _ => return ManualProbe::Wait,
+    };
+    let handler_task = AbortOnDrop(tokio::spawn(async move {
+        let mut handler = handler;
+        while handler.next().await.is_some() {}
+    }));
+
+    let mut page_opt = None;
+    for _ in 0..18 {
+        let ft = browser.fetch_targets().await;
+        if ft.is_ok() {
+            // Give Handler time to process Target.attachedToTarget for existing tabs.
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+        if let Ok(pages) = browser.pages().await {
+            for page in pages {
+                let url = page.url().await.ok().flatten().unwrap_or_default();
+                if url == current_url {
+                    page_opt = Some(page);
+                    break;
+                }
+                if page_opt.is_none()
+                    && !url.is_empty()
+                    && !url.starts_with("chrome://")
+                    && !url.starts_with("devtools://")
+                {
+                    page_opt = Some(page);
+                }
+            }
+            if page_opt.is_some() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let Some(page) = page_opt else {
+        drop(browser);
+        handler_task.abort();
+        return ManualProbe::Retry;
+    };
+
+    if url_looks_like_pdf(current_url) {
+        if let Ok(bytes) = fetch_url_in_page(&page, current_url).await {
+            if crate::domain::looks_like_pdf(&bytes) {
+                let cookies = collect_relevant_cookies(&browser, current_url, scope_domains).await;
+                drop(page);
+                drop(browser);
+                handler_task.abort();
+                return ManualProbe::Fetched(BrowserDocument {
+                    bytes,
+                    format: Format::Pdf,
+                    final_url: current_url.to_string(),
+                    pdf_url: Some(current_url.to_string()),
+                    title: None,
+                    cookies,
+                });
+            }
+        }
+    }
+
+    let ex = match extract_dom(&page).await {
+        Ok(ex) => ex,
+        Err(_e) => {
+            drop(page);
+            drop(browser);
+            handler_task.abort();
+            return ManualProbe::Retry;
+        }
+    };
+    if ex.hard_block {
+        drop(page);
+        drop(browser);
+        handler_task.abort();
+        return ManualProbe::HardBlocked(
+            "host_blocked: site refused access without a solvable verification step".into(),
+        );
+    }
+    let res = classify(current_url, &ex);
+    let outcome = match res.status {
+        BrowserStatus::NeedsLogin | BrowserStatus::Challenge => ManualProbe::Wait,
+        BrowserStatus::NotEntitled => ManualProbe::NotEntitled(
+            res.message
+                .unwrap_or_else(|| "institution does not have subscription access".into()),
+        ),
+        BrowserStatus::CandidateFound => {
+            let mut fetched = None;
+            if let Some(pdf_url) = res.pdf_url.as_deref() {
+                if let Ok(Ok(bytes)) =
+                    tokio::time::timeout(Duration::from_secs(8), fetch_url_in_page(&page, pdf_url))
+                        .await
+                {
+                    if crate::domain::looks_like_pdf(&bytes) {
+                        let cookies =
+                            collect_relevant_cookies(&browser, pdf_url, scope_domains).await;
+                        fetched = Some(BrowserDocument {
+                            bytes,
+                            format: Format::Pdf,
+                            final_url: current_url.to_string(),
+                            pdf_url: Some(pdf_url.to_string()),
+                            title: res.title.clone(),
+                            cookies,
+                        });
+                    }
+                }
+            }
+            if let Some(fetched) = fetched {
+                ManualProbe::Fetched(fetched)
+            } else if res.html_available {
+                let nav = SettledNavigation {
+                    final_url: current_url.to_string(),
+                    direct_pdf_url: None,
+                };
+                match fetch_from_settled_page_with_domains(&browser, &page, &nav, scope_domains)
+                    .await
+                {
+                    Ok(doc) => ManualProbe::Fetched(doc),
+                    Err(_) => ManualProbe::Wait,
+                }
+            } else if let Some(pdf_url) = res.pdf_url.as_deref() {
+                // The publisher PDF endpoint is often itself protected by a
+                // challenge HTML page. Navigate the real tab there and detach
+                // CDP immediately so the page can resolve normally.
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    page.execute(
+                        chromiumoxide::cdp::browser_protocol::page::NavigateParams::new(pdf_url),
+                    ),
+                )
+                .await;
+                ManualProbe::Wait
+            } else {
+                ManualProbe::Retry
+            }
+        }
+        BrowserStatus::Unsupported | BrowserStatus::Error => ManualProbe::Retry,
+    };
+    drop(page);
+    drop(browser);
+    handler_task.abort();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    outcome
+}
+
+/// Launch a normal visible Chrome instance WITHOUT any CDP WebSocket attached,
+/// wait for the human to finish verification/login by polling only the local
+/// `/json/list` HTTP endpoint, then attach CDP briefly to fetch and verify the
+/// final document. Cloudflare/Turnstile and publisher challenges remain
+/// responsive when no DevTools client is connected during the human step.
+#[cfg(feature = "browser")]
+pub async fn interactive_manual_unlock_plain(
+    profile_dir: &Path,
+    executable: Option<&Path>,
+    url: &str,
+    scope_domains: &[String],
+    kind: ManualUnlockKind,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> (InteractiveUnlockResult, u32) {
+    if crate::providers::parse_url(url).is_none() {
+        return (
+            InteractiveUnlockResult::Failed(format!("invalid manual unlock URL: {url}")),
+            0,
+        );
+    }
+    let timeout = timeout.max(Duration::from_secs(5));
+    if std::fs::create_dir_all(profile_dir).is_err() {
+        return (
+            InteractiveUnlockResult::Failed("browser: create profile dir failed".into()),
+            0,
+        );
+    }
+    let exe = match executable {
+        Some(path) => path.to_path_buf(),
+        None => match chromiumoxide::detection::default_executable(
+            chromiumoxide::detection::DetectionOptions::default(),
+        ) {
+            Ok(path) => path,
+            Err(err) => {
+                return (
+                    InteractiveUnlockResult::Failed(format!("browser: {err}")),
+                    0,
+                )
+            }
+        },
+    };
+    let port = match std::net::TcpListener::bind(("127.0.0.1", 0)).and_then(|l| l.local_addr()) {
+        Ok(addr) => addr.port(),
+        Err(err) => {
+            return (
+                InteractiveUnlockResult::Failed(format!("browser: pick debug port: {err}")),
+                0,
+            )
+        }
+    };
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg(format!("--remote-debugging-port={port}"))
+        .arg(format!("--user-data-dir={}", profile_dir.display()))
+        .args([
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-blink-features=AutomationControlled",
+            "--no-sandbox",
+            "--window-size=700,760",
+            "--window-position=20,30",
+            "--new-window",
+        ])
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return (
+                InteractiveUnlockResult::Failed(format!("browser: launch chrome: {err}")),
+                0,
+            )
+        }
+    };
+    let pid = child.id();
+    struct KillOnDrop(u32);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if self.0 == 0 {
+                return;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &self.0.to_string()])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(0x0800_0000)
+                    .spawn();
+            }
+            #[cfg(unix)]
+            {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", &self.0.to_string()])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
+        }
+    }
+    let mut kill_guard = KillOnDrop(pid);
+    drop(child);
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(1500))
+        .build()
+    {
+        Ok(client) => client,
+        Err(err) => {
+            kill_process_tree(pid).await;
+            return (
+                InteractiveUnlockResult::Failed(format!("browser: local client: {err}")),
+                1,
+            );
+        }
+    };
+    let endpoint = format!("http://127.0.0.1:{port}/json/list");
+
+    async fn read_targets(
+        client: &reqwest::Client,
+        endpoint: &str,
+    ) -> Option<Vec<(String, String, String)>> {
+        let value: serde_json::Value = client.get(endpoint).send().await.ok()?.json().await.ok()?;
+        let mut out = Vec::new();
+        for target in value.as_array()? {
+            if target.get("type").and_then(|v| v.as_str()) != Some("page") {
+                continue;
+            }
+            let id = target
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let url = target
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let title = target
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if url.starts_with("chrome://")
+                || url.starts_with("devtools://")
+                || url.starts_with("chrome-untrusted://")
+            {
+                continue;
+            }
+            out.push((id, url, title));
+        }
+        Some(out)
+    }
+
+    // Wait for Chrome's local debugging endpoint to accept localhost HTTP.
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut target_id: Option<String> = None;
+    let mut focus_done = false;
+    let mut last_focus_url = String::new();
+    while tokio::time::Instant::now() < ready_deadline {
+        if cancel.is_cancelled() {
+            kill_process_tree(pid).await;
+            return (
+                InteractiveUnlockResult::Cancelled("manual unlock cancelled".into()),
+                1,
+            );
+        }
+        if let Some(targets) = read_targets(&client, &endpoint).await {
+            if let Some((id, target_url, _)) = targets.into_iter().next() {
+                target_id = Some(id);
+                if !focus_done || target_url != last_focus_url {
+                    focus_visible_browser_window(pid);
+                    focus_done = true;
+                    last_focus_url = target_url;
+                }
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    if target_id.is_none() {
+        kill_process_tree(pid).await;
+        return (
+            InteractiveUnlockResult::Failed("browser: Chrome debug endpoint did not start".into()),
+            1,
+        );
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout.saturating_sub(Duration::from_millis(400));
+    let mut candidate_key: Option<(String, String)> = None;
+    let mut candidate_since: Option<tokio::time::Instant> = None;
+    let mut attempted: Option<(String, String)> = None;
+    let mut failed_polls = 0u32;
+    let outcome = loop {
+        if cancel.is_cancelled() {
+            break InteractiveUnlockResult::Cancelled("manual unlock cancelled".into());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break InteractiveUnlockResult::TimedOut(format!(
+                "manual unlock timed out after {}s without completion",
+                timeout.as_secs()
+            ));
+        }
+        let targets = match tokio::time::timeout(
+            Duration::from_millis(1800),
+            read_targets(&client, &endpoint),
+        )
+        .await
+        {
+            Ok(Some(targets)) => {
+                failed_polls = 0;
+                targets
+            }
+            _ => {
+                failed_polls += 1;
+                if failed_polls >= 8 {
+                    break InteractiveUnlockResult::Failed(
+                        "browser closed or debug endpoint stopped responding".into(),
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                continue;
+            }
+        };
+        let current = target_id
+            .as_deref()
+            .and_then(|id| targets.iter().find(|(tid, _, _)| tid == id))
+            .cloned()
+            .or_else(|| targets.into_iter().next());
+        let Some((_id, current_url, title)) = current else {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            continue;
+        };
+        if !focus_done || current_url != last_focus_url {
+            focus_visible_browser_window(pid);
+            focus_done = true;
+            last_focus_url = current_url.clone();
+        }
+        let key = (current_url.clone(), title.clone());
+        let lower = format!("{} {}", title, current_url).to_lowercase();
+        let pdf_url_now = url_looks_like_pdf(&current_url);
+        if looks_like_challenge_or_login(&lower) || (title.trim().is_empty() && !pdf_url_now) {
+            candidate_key = None;
+            candidate_since = None;
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            continue;
+        }
+        if candidate_key.as_ref() != Some(&key) {
+            candidate_key = Some(key.clone());
+            candidate_since = Some(tokio::time::Instant::now());
+        }
+        let pdf = url_looks_like_pdf(&current_url);
+        let stable = candidate_since
+            .map(|t| t.elapsed() >= Duration::from_millis(1100))
+            .unwrap_or(false);
+        if !pdf && !stable {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            continue;
+        }
+        if attempted.as_ref() == Some(&key) {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            continue;
+        }
+        attempted = Some(key);
+        let probe_res = manual_probe_and_fetch(port, &current_url, scope_domains, kind).await;
+        match probe_res {
+            ManualProbe::Fetched(doc) => break InteractiveUnlockResult::Fetched(doc),
+            ManualProbe::NotEntitled(reason) => break InteractiveUnlockResult::NotEntitled(reason),
+            ManualProbe::HardBlocked(reason) => break InteractiveUnlockResult::Failed(reason),
+            ManualProbe::Wait => {
+                tokio::time::sleep(Duration::from_millis(550)).await;
+            }
+            ManualProbe::Retry => {
+                attempted = None;
+                candidate_since = Some(tokio::time::Instant::now());
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    };
+
+    kill_process_tree(pid).await;
+    kill_guard.0 = 0;
+    (outcome, 1)
 }
 
 #[cfg(feature = "browser")]
@@ -1408,27 +2035,31 @@ const EXTRACT_JS: &str = r#"(() => {
   const m = document.querySelector('meta[name="citation_pdf_url"]');
   let pdf = (m && m.content && !isExcluded(m.content)) ? m.content : null;
   if (!pdf) {
-    // Prioritize explicit Download PDF links (critical for LWW/Wolters Kluwer/JBJS/Ovid)
+    // Prioritize explicit Download/View PDF links (critical for LWW/Wolters
+    // Kluwer/JBJS/Ovid) and prefer a link matching the current article PII so
+    // related-article PDF links cannot win by appearing earlier in the DOM.
+    const piiMatch = location.pathname.match(/\/pii\/([A-Za-z0-9]+)/i);
+    const pii = piiMatch ? piiMatch[1].toUpperCase() : '';
+    let best = null;
+    let bestScore = 0;
     for (const a of document.querySelectorAll('a[href]')) {
       const href = a.href || '';
-      const label = (a.innerText || a.getAttribute('aria-label') || a.title || '').toLowerCase();
       if (!href || isExcluded(href)) continue;
-      if (((label.includes('download pdf') || label.includes('view pdf') || label.includes('full text pdf')) &&
-          (/\.pdf(\?|#|$)|\/pdf\/|\/epdf\/|pdfdirect/i.test(href))) ||
-          (label.includes('pdf') && /\/content\/pdf\/|\/article-pdf\/|\/doi\/pdf/i.test(href))) {
-        pdf = href;
-        break;
+      const label = (a.innerText || a.getAttribute('aria-label') || a.title || '')
+        .replace(/\s+/g, ' ').toLowerCase();
+      const pdfHref = /\.pdf(\?|#|$)|\/pdf\/|\/epdf\/|pdfdirect|\/content\/pdf\/|\/article-pdf\/|\/doi\/pdf/i.test(href);
+      if (!pdfHref && !label.includes('pdf')) continue;
+      let score = 0;
+      if (pii && href.toUpperCase().includes(pii)) score += 100;
+      if (label.includes('download pdf') || label.includes('view pdf') || label.includes('full text pdf')) score += 20;
+      else if (label.includes('pdf')) score += 5;
+      if (pdfHref) score += 5;
+      if (score > bestScore) {
+        bestScore = score;
+        best = href;
       }
     }
-  }
-  if (!pdf) {
-    for (const a of document.querySelectorAll('a[href]')) {
-      const href = a.href || '';
-      if (href && !isExcluded(href) && (/\.pdf(\?|#|$)/i.test(href) || /\/doi\/pdf(direct)?\//i.test(href) || /\/content\/pdf\/|\/article-pdf\//i.test(href))) {
-        pdf = href;
-        break;
-      }
-    }
+    if (best) pdf = best;
   }
   if (!pdf) {
     const link = document.querySelector('link[type="application/pdf"][href]');
