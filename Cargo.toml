@@ -1,6 +1,6 @@
 [package]
 name = "paperforge-fetch"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Standalone full-text acquisition engine for PaperForge"
 license = "Apache-2.0"

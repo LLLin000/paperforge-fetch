@@ -20,9 +20,11 @@ use paperforge_fetch::state_machine::{JobControlCommand, JobManager};
 use paperforge_fetch::ui_server::launch_hud_window;
 use paperforge_fetch::zotero::ZoteroClient;
 use std::collections::HashMap;
+use std::io::{IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 #[derive(Debug, Parser)]
@@ -32,6 +34,9 @@ use uuid::Uuid;
     about = "PaperForge full-text acquisition engine"
 )]
 struct Cli {
+    /// Ignore saved preferences in `<data_dir>/config.env` (also honors PAPERFORGE_FETCH_NO_CONFIG=1).
+    #[arg(long, global = true)]
+    no_config: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -87,12 +92,18 @@ enum Command {
         use_daemon: bool,
         #[arg(long, default_value = "127.0.0.1:18737")]
         daemon_addr: String,
+        /// Watch stdin for a `cancel` line and gracefully shut down with exit code 130.
+        #[arg(long)]
+        cancel_stdin: bool,
     },
     /// Execute or resume a persistent publisher-scheduled batch job from any input file.
     Batch {
         /// Input file (.bib, .ris, .csv, .tsv, .xlsx, .jsonl, .txt, .md) unless `--resume` is used.
         #[arg(value_name = "FILE")]
         file: Option<PathBuf>,
+        /// Alternative flag form for the input file.
+        #[arg(long = "input-file", alias = "input", value_name = "FILE")]
+        input_file: Option<PathBuf>,
         #[arg(long)]
         job_id: Option<String>,
         #[arg(long)]
@@ -118,6 +129,9 @@ enum Command {
         use_daemon: bool,
         #[arg(long, default_value = "127.0.0.1:18737")]
         daemon_addr: String,
+        /// Watch stdin for a `cancel` line and gracefully shut down with exit code 130.
+        #[arg(long)]
+        cancel_stdin: bool,
     },
     /// Federated academic search across OpenAlex, Crossref, PubMed, Europe PMC, arXiv, and bioRxiv/medRxiv.
     Search {
@@ -148,6 +162,9 @@ enum Command {
         fetch: bool,
         #[arg(long)]
         json: bool,
+        /// Watch stdin for a `cancel` line and gracefully shut down with exit code 130.
+        #[arg(long)]
+        cancel_stdin: bool,
     },
     /// List or control persistent batch jobs (list, status, pause, resume, cancel, retry-failed).
     Jobs {
@@ -184,7 +201,7 @@ enum Command {
         input: Option<PathBuf>,
         #[arg(long)]
         job_id: Option<String>,
-        #[arg(long)]
+        #[arg(long, alias = "output-dir")]
         out_dir: Option<PathBuf>,
         #[arg(long)]
         no_copy: bool,
@@ -194,6 +211,9 @@ enum Command {
         browser_pdf: bool,
         #[arg(long)]
         json: bool,
+        /// Watch stdin for a `cancel` line and gracefully shut down with exit code 130.
+        #[arg(long)]
+        cancel_stdin: bool,
     },
     /// Render a journal-typeset selectable PDF from a local XML/HTML/MD/JSON/PDF file or DOI.
     RenderPdf {
@@ -206,13 +226,33 @@ enum Command {
         browser_pdf: bool,
         #[arg(long)]
         json: bool,
+        /// Watch stdin for a `cancel` line and gracefully shut down with exit code 130.
+        #[arg(long)]
+        cancel_stdin: bool,
     },
-    /// Run the native zero-dependency MCP stdio JSON-RPC 2.0 server (logs strictly to stderr).
+    /// Run the native zero-dependency MCP JSON-RPC 2.0 server (stdio default, or loopback Streamable HTTP with --http).
     Mcp {
         #[arg(long)]
         browser: bool,
         #[arg(long)]
         institution: bool,
+        /// Serve MCP over loopback Streamable HTTP instead of stdio (default: 127.0.0.1:18739).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "127.0.0.1:18739",
+            value_name = "ADDR"
+        )]
+        http: Option<String>,
+    },
+    /// Search built-in and custom university WebVPN / CARSI / EZproxy presets.
+    Schools {
+        /// Optional filter by school ID, Chinese/English name, domain, or gateway kind (e.g. zju, 浙大, ezproxy, carsi).
+        #[arg(value_name = "QUERY")]
+        query: Option<String>,
+        /// Output presets as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// One-time onboarding setup wizard (selects school preset, directories, email; zero passwords).
     Init {
@@ -361,22 +401,37 @@ enum Command {
     },
 }
 
+const EXIT_CODE_CANCELLED: u8 = 130;
+
 fn main() -> ExitCode {
+    let no_config = std::env::args_os()
+        .skip(1)
+        .take_while(|arg| arg != "--")
+        .any(|arg| arg == "--no-config");
+    if !no_config && !env_flag_truthy("PAPERFORGE_FETCH_NO_CONFIG") {
+        // Load saved non-secret preferences on the single main thread BEFORE
+        // spawning any worker thread or Tokio runtime (avoids multi-threaded
+        // `std::env::set_var` UB).
+        load_saved_config_env();
+    }
     let worker = std::thread::Builder::new()
         .name("paperforge-main".to_string())
         .stack_size(64 * 1024 * 1024)
         .spawn(|| {
+            // Parse CLI on the 64 MB worker stack (the expanded Command enum
+            // can overflow Windows's 1 MB default main-thread stack in debug builds).
+            let cli = Cli::parse();
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .expect("build tokio runtime");
-            runtime.block_on(main_async())
+            runtime.block_on(main_async(cli))
         })
         .expect("spawn main worker");
     worker.join().unwrap_or(ExitCode::FAILURE)
 }
 
-async fn main_async() -> ExitCode {
+async fn main_async(cli: Cli) -> ExitCode {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
     tracing_subscriber::fmt()
@@ -384,14 +439,70 @@ async fn main_async() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
 
-    load_saved_config_env();
-
-    match run().await {
-        Ok(()) => ExitCode::SUCCESS,
+    match run(cli).await {
+        Ok(code) => code,
         Err(error) => {
             eprintln!("paperforge-fetch: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn env_flag_truthy(key: &str) -> bool {
+    std::env::var(key)
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn spawn_cancel_stdin_watcher(enabled: bool) -> CancellationToken {
+    let token = CancellationToken::new();
+    if enabled {
+        let cancel = token.clone();
+        let _ = std::thread::Builder::new()
+            .name("paperforge-cancel-stdin".to_string())
+            .spawn(move || {
+                use std::io::BufRead;
+                let stdin = std::io::stdin();
+                let mut reader = std::io::BufReader::new(stdin.lock());
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if line.trim().eq_ignore_ascii_case("cancel") {
+                                cancel.cancel();
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+    }
+    token
+}
+
+async fn finish_cancelled(fetcher: Option<&Fetcher>) -> ExitCode {
+    if let Some(f) = fetcher {
+        f.shutdown().await;
+    }
+    paperforge_fetch::ui_server::close_active_prompt();
+    ExitCode::from(EXIT_CODE_CANCELLED)
+}
+
+fn emit_jsonl_result_now(result: &PaperResult) {
+    if let Ok(line) = serde_json::to_string(result) {
+        let stdout = std::io::stdout();
+        let mut lock = stdout.lock();
+        let _ = writeln!(lock, "{line}");
+        let _ = lock.flush();
     }
 }
 
@@ -458,8 +569,7 @@ fn write_config_env_kv(data_dir: &Path, updates: &[(&str, String)]) -> Result<Pa
     Ok(path)
 }
 
-async fn run() -> Result<()> {
-    let cli = Cli::parse();
+async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Fetch {
             identifiers,
@@ -478,7 +588,12 @@ async fn run() -> Result<()> {
             institution,
             use_daemon,
             daemon_addr,
+            cancel_stdin,
         } => {
+            let cancel = spawn_cancel_stdin_watcher(cancel_stdin);
+            if cancel.is_cancelled() {
+                return Ok(finish_cancelled(None).await);
+            }
             let mut config = Config::from_env()?;
             if let Some(dir) = output_dir {
                 config.output_dir = dir;
@@ -503,7 +618,10 @@ async fn run() -> Result<()> {
             }
             let zotero_base = config.zotero_base_url.clone();
             let zotero_ensure_pdf = config.ensure_pdf;
-            let papers = read_inputs_universal(identifiers, input.as_deref(), &config).await?;
+            let papers = tokio::select! {
+                _ = cancel.cancelled() => return Ok(finish_cancelled(None).await),
+                res = read_inputs_universal(identifiers, input.as_deref(), &config) => res?,
+            };
             if papers.is_empty() {
                 return Err(FetchError::InvalidInput("no identifiers supplied".into()));
             }
@@ -514,15 +632,20 @@ async fn run() -> Result<()> {
                     ));
                 }
                 let papers_for_attach = papers.clone();
-                let mut connection = DaemonConnection::connect(&daemon_addr).await?;
-                let response = connection
-                    .send(&DaemonRequest::Fetch {
-                        id: serde_json::json!(1),
-                        papers,
-                        job_id: Some(Uuid::new_v4().to_string()),
-                        interactive,
-                    })
-                    .await?;
+                let mut connection = tokio::select! {
+                    _ = cancel.cancelled() => return Ok(finish_cancelled(None).await),
+                    res = DaemonConnection::connect(&daemon_addr) => res?,
+                };
+                let fetch_req = DaemonRequest::Fetch {
+                    id: serde_json::json!(1),
+                    papers,
+                    job_id: Some(Uuid::new_v4().to_string()),
+                    interactive,
+                };
+                let response = tokio::select! {
+                    _ = cancel.cancelled() => return Ok(finish_cancelled(None).await),
+                    res = connection.send(&fetch_req) => res?,
+                };
                 if !response.ok {
                     return Err(FetchError::Provider(
                         response
@@ -550,16 +673,28 @@ async fn run() -> Result<()> {
                     eprintln!("report written: {}", json_path.display());
                 }
                 print_results(results, jsonl)?;
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
             let fetcher = Fetcher::new(config)?;
             if dry_run {
                 for paper in &papers {
-                    let check = fetcher.check(paper).await;
-                    println!("{}", serde_json::to_string(&check)?);
+                    if cancel.is_cancelled() {
+                        return Ok(finish_cancelled(Some(&fetcher)).await);
+                    }
+                    let check = tokio::select! {
+                        _ = cancel.cancelled() => {
+                            return Ok(finish_cancelled(Some(&fetcher)).await);
+                        }
+                        res = fetcher.check(paper) => res,
+                    };
+                    let line = serde_json::to_string(&check)?;
+                    let stdout = std::io::stdout();
+                    let mut lock = stdout.lock();
+                    writeln!(lock, "{line}")?;
+                    lock.flush()?;
                 }
                 fetcher.shutdown().await;
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
             let job_id = Uuid::new_v4().to_string();
             let papers_for_attach = papers.clone();
@@ -569,9 +704,23 @@ async fn run() -> Result<()> {
                 manual_timeout_secs,
                 ..Default::default()
             };
+            let stream_jsonl = jsonl && !zotero_attach;
             let mut results = fetcher
-                .fetch_many_with_options(papers, &job_id, options)
+                .fetch_many_with_options_streaming(
+                    papers,
+                    &job_id,
+                    options,
+                    cancel.clone(),
+                    |res| {
+                        if stream_jsonl {
+                            emit_jsonl_result_now(res);
+                        }
+                    },
+                )
                 .await;
+            if cancel.is_cancelled() {
+                return Ok(finish_cancelled(Some(&fetcher)).await);
+            }
             fetcher.shutdown().await;
             if zotero_attach {
                 attach_results_to_zotero(
@@ -588,10 +737,14 @@ async fn run() -> Result<()> {
                     export::write_batch_reports(rdir, "download_results", &results)?;
                 eprintln!("report written: {}", json_path.display());
             }
-            print_results(results, jsonl)
+            if !stream_jsonl {
+                print_results(results, jsonl)?;
+            }
+            Ok(ExitCode::SUCCESS)
         }
         Command::Batch {
             file,
+            input_file,
             job_id,
             name,
             resume,
@@ -604,7 +757,22 @@ async fn run() -> Result<()> {
             jsonl,
             use_daemon,
             daemon_addr,
+            cancel_stdin,
         } => {
+            let cancel = spawn_cancel_stdin_watcher(cancel_stdin);
+            if cancel.is_cancelled() {
+                return Ok(finish_cancelled(None).await);
+            }
+            let file = match (file, input_file) {
+                (Some(a), Some(b)) if a != b => {
+                    return Err(FetchError::InvalidInput(
+                        "specify either positional <FILE> or --input-file, not two different paths"
+                            .into(),
+                    ));
+                }
+                (Some(a), _) => Some(a),
+                (None, b) => b,
+            };
             let mut config = Config::from_env()?;
             if let Some(dir) = output_dir {
                 config.output_dir = dir;
@@ -623,15 +791,20 @@ async fn run() -> Result<()> {
             }
 
             if use_daemon {
-                let mut conn = DaemonConnection::connect(&daemon_addr).await?;
+                let mut conn = tokio::select! {
+                    _ = cancel.cancelled() => return Ok(finish_cancelled(None).await),
+                    res = DaemonConnection::connect(&daemon_addr) => res?,
+                };
                 if let Some(resume_id) = resume {
-                    let resp = conn
-                        .send(&DaemonRequest::ControlJob {
-                            id: serde_json::json!(1),
-                            job_id: resume_id,
-                            command: "resume".into(),
-                        })
-                        .await?;
+                    let control_req = DaemonRequest::ControlJob {
+                        id: serde_json::json!(1),
+                        job_id: resume_id,
+                        command: "resume".into(),
+                    };
+                    let resp = tokio::select! {
+                        _ = cancel.cancelled() => return Ok(finish_cancelled(None).await),
+                        res = conn.send(&control_req) => res?,
+                    };
                     if !resp.ok {
                         return Err(FetchError::Provider(
                             resp.error.unwrap_or_else(|| "daemon resume failed".into()),
@@ -641,21 +814,28 @@ async fn run() -> Result<()> {
                         "{}",
                         serde_json::to_string_pretty(&resp.result.unwrap_or_default())?
                     );
-                    return Ok(());
+                    return Ok(ExitCode::SUCCESS);
                 }
                 let path = file.ok_or_else(|| {
-                    FetchError::InvalidInput("batch requires <FILE> or --resume <JOB_ID>".into())
+                    FetchError::InvalidInput(
+                        "batch requires <FILE> / --input-file or --resume <JOB_ID>".into(),
+                    )
                 })?;
-                let papers = read_inputs_universal(Vec::new(), Some(&path), &config).await?;
-                let resp = conn
-                    .send(&DaemonRequest::BatchFetch {
-                        id: serde_json::json!(1),
-                        papers,
-                        job_id,
-                        name,
-                        interactive,
-                    })
-                    .await?;
+                let papers = tokio::select! {
+                    _ = cancel.cancelled() => return Ok(finish_cancelled(None).await),
+                    res = read_inputs_universal(Vec::new(), Some(&path), &config) => res?,
+                };
+                let batch_req = DaemonRequest::BatchFetch {
+                    id: serde_json::json!(1),
+                    papers,
+                    job_id,
+                    name,
+                    interactive,
+                };
+                let resp = tokio::select! {
+                    _ = cancel.cancelled() => return Ok(finish_cancelled(None).await),
+                    res = conn.send(&batch_req) => res?,
+                };
                 if !resp.ok {
                     return Err(FetchError::Provider(
                         resp.error
@@ -676,17 +856,20 @@ async fn run() -> Result<()> {
                 } else {
                     println!("{}", serde_json::to_string_pretty(&val)?);
                 }
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
 
             let out_report_dir = report_dir.unwrap_or_else(|| config.output_dir.clone());
             let fetcher = Fetcher::new(config)?;
+            let mut streamed = false;
             let results = if let Some(resume_id) = resume {
                 let pending = fetcher.job_manager().pending_papers_for_resume(&resume_id);
                 if pending.is_empty() {
-                    println!("job {resume_id} has no pending papers to resume");
+                    if !jsonl {
+                        println!("job {resume_id} has no pending papers to resume");
+                    }
                     fetcher.shutdown().await;
-                    return Ok(());
+                    return Ok(ExitCode::SUCCESS);
                 }
                 let _ = fetcher.control_job(&resume_id, JobControlCommand::Resume);
                 let opts = FetchOptions {
@@ -694,17 +877,36 @@ async fn run() -> Result<()> {
                     cache_tier_hint: CacheTier::ColdNetwork,
                     ..Default::default()
                 };
+                streamed = jsonl;
                 let results = fetcher
-                    .fetch_many_with_options(pending, &resume_id, opts)
+                    .fetch_many_with_options_streaming(
+                        pending,
+                        &resume_id,
+                        opts,
+                        cancel.clone(),
+                        |res| {
+                            if jsonl {
+                                emit_jsonl_result_now(res);
+                            }
+                        },
+                    )
                     .await;
                 fetcher.sync_results_to_job(&resume_id, &results);
+                if cancel.is_cancelled() {
+                    let _ = fetcher.control_job(&resume_id, JobControlCommand::Cancel);
+                    return Ok(finish_cancelled(Some(&fetcher)).await);
+                }
                 results
             } else {
                 let path = file.ok_or_else(|| {
-                    FetchError::InvalidInput("batch requires <FILE> or --resume <JOB_ID>".into())
+                    FetchError::InvalidInput(
+                        "batch requires <FILE> / --input-file or --resume <JOB_ID>".into(),
+                    )
                 })?;
-                let papers =
-                    read_inputs_universal(Vec::new(), Some(&path), fetcher.config()).await?;
+                let papers = tokio::select! {
+                    _ = cancel.cancelled() => return Ok(finish_cancelled(Some(&fetcher)).await),
+                    res = read_inputs_universal(Vec::new(), Some(&path), fetcher.config()) => res?,
+                };
                 if papers.is_empty() {
                     fetcher.shutdown().await;
                     return Err(FetchError::InvalidInput(
@@ -716,23 +918,64 @@ async fn run() -> Result<()> {
                     cache_tier_hint: CacheTier::ColdNetwork,
                     ..Default::default()
                 };
-                let (summary, results) =
-                    fetcher.fetch_batch_job(job_id, name, papers, opts).await?;
-                eprintln!(
-                    "batch job={} total={} ready={} failed={} manual_required={}",
-                    summary.job_id,
-                    summary.total,
-                    summary.ready_count,
-                    summary.failed_count,
-                    summary.manual_required_count
-                );
-                results
+                if jsonl || cancel_stdin {
+                    let record =
+                        fetcher
+                            .job_manager()
+                            .create_job(job_id, name, papers.clone(), None)?;
+                    let actual_job_id = record.job_id.clone();
+                    streamed = jsonl;
+                    let results = fetcher
+                        .fetch_many_with_options_streaming(
+                            papers,
+                            &actual_job_id,
+                            opts,
+                            cancel.clone(),
+                            |res| {
+                                if jsonl {
+                                    emit_jsonl_result_now(res);
+                                }
+                            },
+                        )
+                        .await;
+                    fetcher.sync_results_to_job(&actual_job_id, &results);
+                    if cancel.is_cancelled() {
+                        let _ = fetcher.control_job(&actual_job_id, JobControlCommand::Cancel);
+                        return Ok(finish_cancelled(Some(&fetcher)).await);
+                    }
+                    if let Some(summary) = fetcher.job_manager().get_summary(&actual_job_id) {
+                        eprintln!(
+                            "batch job={} total={} ready={} failed={} manual_required={}",
+                            summary.job_id,
+                            summary.total,
+                            summary.ready_count,
+                            summary.failed_count,
+                            summary.manual_required_count
+                        );
+                    }
+                    results
+                } else {
+                    let (summary, results) =
+                        fetcher.fetch_batch_job(job_id, name, papers, opts).await?;
+                    eprintln!(
+                        "batch job={} total={} ready={} failed={} manual_required={}",
+                        summary.job_id,
+                        summary.total,
+                        summary.ready_count,
+                        summary.failed_count,
+                        summary.manual_required_count
+                    );
+                    results
+                }
             };
             fetcher.shutdown().await;
             let (json_report, _) =
                 export::write_batch_reports(&out_report_dir, "download_results", &results)?;
             eprintln!("report written: {}", json_report.display());
-            print_results(results, jsonl)
+            if !streamed {
+                print_results(results, jsonl)?;
+            }
+            Ok(ExitCode::SUCCESS)
         }
         Command::Search {
             query,
@@ -747,7 +990,12 @@ async fn run() -> Result<()> {
             out,
             fetch,
             json,
+            cancel_stdin,
         } => {
+            let cancel = spawn_cancel_stdin_watcher(cancel_stdin);
+            if cancel.is_cancelled() {
+                return Ok(finish_cancelled(None).await);
+            }
             let config = Config::from_env()?;
             let pctx = build_provider_context(&config)?;
             let parsed_sources = sources
@@ -769,7 +1017,10 @@ async fn run() -> Result<()> {
                 limit: limit.clamp(1, 100),
                 sort: parse_search_sort_cli(&sort),
             };
-            let resp = search::federated_search(&sq, &pctx).await?;
+            let resp = tokio::select! {
+                _ = cancel.cancelled() => return Ok(finish_cancelled(None).await),
+                res = search::federated_search(&sq, &pctx) => res?,
+            };
             if let Some(out_path) = out.as_deref() {
                 let mut lines = Vec::new();
                 for hit in &resp.hits {
@@ -827,13 +1078,23 @@ async fn run() -> Result<()> {
                     cache_tier_hint: CacheTier::ColdNetwork,
                     ..Default::default()
                 };
-                let (_, results) = fetcher
-                    .fetch_batch_job(None, Some(format!("search:{}", sq.query)), papers, opts)
-                    .await?;
+                let job_id = Uuid::new_v4().to_string();
+                let results = fetcher
+                    .fetch_many_with_options_streaming(
+                        papers,
+                        &job_id,
+                        opts,
+                        cancel.clone(),
+                        |_| {},
+                    )
+                    .await;
+                if cancel.is_cancelled() {
+                    return Ok(finish_cancelled(Some(&fetcher)).await);
+                }
                 fetcher.shutdown().await;
                 print_results(results, false)?;
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::Jobs {
             action,
@@ -875,7 +1136,7 @@ async fn run() -> Result<()> {
                 }
                 let val = resp.result.unwrap_or_default();
                 println!("{}", serde_json::to_string_pretty(&val)?);
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
 
             let config = Config::from_env()?;
@@ -930,7 +1191,7 @@ async fn run() -> Result<()> {
                     )));
                 }
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::ExportCitations {
             identifiers,
@@ -990,7 +1251,7 @@ async fn run() -> Result<()> {
             } else {
                 print!("{}", export::export_citations(&records, fmt));
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::ExportPaperforge {
             identifiers,
@@ -1001,14 +1262,35 @@ async fn run() -> Result<()> {
             no_md,
             browser_pdf,
             json,
+            cancel_stdin,
         } => {
+            let cancel = spawn_cancel_stdin_watcher(cancel_stdin);
+            if cancel.is_cancelled() {
+                return Ok(finish_cancelled(None).await);
+            }
             let mut config = Config::from_env()?;
             if browser_pdf {
                 config.browser_enabled = true;
             }
             let bundle_dir = out_dir.unwrap_or_else(|| config.output_dir.join("paperforge_bundle"));
-            let mut papers = if !identifiers.is_empty() || input.is_some() {
-                read_inputs_universal(identifiers, input.as_deref(), &config).await?
+
+            // If `--input` points to a `.jsonl` file containing serialized `PaperResult`
+            // objects (with `status` + optional `artifact`), reuse them directly without
+            // re-fetching. Otherwise treat `--input` as a normal identifier/reference file.
+            let mut preloaded_results: Vec<PaperResult> = Vec::new();
+            let mut remaining_input = input.as_deref();
+            if let Some(path) = input.as_deref() {
+                if let Some(loaded) = try_load_paper_results_jsonl(path)? {
+                    preloaded_results = loaded;
+                    remaining_input = None;
+                }
+            }
+
+            let mut papers = if !identifiers.is_empty() || remaining_input.is_some() {
+                tokio::select! {
+                    _ = cancel.cancelled() => return Ok(finish_cancelled(None).await),
+                    res = read_inputs_universal(identifiers, remaining_input, &config) => res?,
+                }
             } else {
                 Vec::new()
             };
@@ -1022,13 +1304,35 @@ async fn run() -> Result<()> {
                     }
                 }
             }
-            if papers.is_empty() {
+            if preloaded_results.is_empty() && papers.is_empty() {
                 return Err(FetchError::InvalidInput(
-                    "export-paperforge found no input papers or job_id".into(),
+                    "export-paperforge found no input papers, PaperResult JSONL, or job_id".into(),
                 ));
             }
-            let fetcher = Fetcher::new(config)?;
-            let results = fetcher.fetch_many(papers, "cli-export-paperforge").await;
+            let need_fetcher = !papers.is_empty() || browser_pdf;
+            let fetcher_opt = if need_fetcher {
+                Some(Fetcher::new(config)?)
+            } else {
+                None
+            };
+            let mut results = preloaded_results;
+            if !papers.is_empty() {
+                if let Some(fetcher) = fetcher_opt.as_ref() {
+                    let fetched = fetcher
+                        .fetch_many_with_options_streaming(
+                            papers,
+                            "cli-export-paperforge",
+                            FetchOptions::default(),
+                            cancel.clone(),
+                            |_| {},
+                        )
+                        .await;
+                    if cancel.is_cancelled() {
+                        return Ok(finish_cancelled(fetcher_opt.as_ref()).await);
+                    }
+                    results.extend(fetched);
+                }
+            }
             let opts = ExportBundleOptions {
                 copy_artifacts: !no_copy,
                 extract_pdf_markdown: !no_md,
@@ -1036,18 +1340,22 @@ async fn run() -> Result<()> {
                 discover_supplementary: true,
             };
             let bm = if browser_pdf {
-                Some(fetcher.browser_manager().as_ref())
+                fetcher_opt.as_ref().map(|f| f.browser_manager().as_ref())
             } else {
                 None
             };
-            let bundle = format_adapter::export_for_paperforge_with_options(
-                &results,
-                &bundle_dir,
-                &opts,
-                bm,
-            )
-            .await?;
-            fetcher.shutdown().await;
+            let bundle = tokio::select! {
+                _ = cancel.cancelled() => return Ok(finish_cancelled(fetcher_opt.as_ref()).await),
+                res = format_adapter::export_for_paperforge_with_options(
+                    &results,
+                    &bundle_dir,
+                    &opts,
+                    bm,
+                ) => res?,
+            };
+            if let Some(fetcher) = fetcher_opt {
+                fetcher.shutdown().await;
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&bundle)?);
             } else {
@@ -1058,14 +1366,19 @@ async fn run() -> Result<()> {
                     bundle_dir.join("paperforge-manifest.v2.json").display()
                 );
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::RenderPdf {
             target,
             out,
             browser_pdf,
             json,
+            cancel_stdin,
         } => {
+            let cancel = spawn_cancel_stdin_watcher(cancel_stdin);
+            if cancel.is_cancelled() {
+                return Ok(finish_cancelled(None).await);
+            }
             let mut config = Config::from_env()?;
             if browser_pdf {
                 config.browser_enabled = true;
@@ -1089,16 +1402,17 @@ async fn run() -> Result<()> {
             } else {
                 let paper = PaperRef::parse_input(&target)?;
                 let fetcher = Fetcher::new(config)?;
-                let res = fetcher
-                    .fetch_paper_with_options(
+                let res = tokio::select! {
+                    _ = cancel.cancelled() => return Ok(finish_cancelled(Some(&fetcher)).await),
+                    res = fetcher.fetch_paper_with_options(
                         paper.clone(),
                         "cli-render-pdf",
                         FetchOptions {
                             cache_tier_hint: CacheTier::ColdNetwork,
                             ..Default::default()
                         },
-                    )
-                    .await;
+                    ) => res,
+                };
                 let source_path = res
                     .format_info
                     .as_ref()
@@ -1127,12 +1441,14 @@ async fn run() -> Result<()> {
                 (canonical, out_path, bm, Some(fetcher))
             };
 
-            let rendered = format_adapter::render_journal_pdf_to_path(
-                &canonical,
-                &default_out,
-                bm_opt.as_deref(),
-            )
-            .await?;
+            let rendered = tokio::select! {
+                _ = cancel.cancelled() => return Ok(finish_cancelled(fetcher_opt.as_ref()).await),
+                res = format_adapter::render_journal_pdf_to_path(
+                    &canonical,
+                    &default_out,
+                    bm_opt.as_deref(),
+                ) => res?,
+            };
             if let Some(fetcher) = fetcher_opt {
                 fetcher.shutdown().await;
             }
@@ -1154,11 +1470,12 @@ async fn run() -> Result<()> {
                     default_out.display()
                 );
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::Mcp {
             browser,
             institution,
+            http,
         } => {
             let mut config = Config::from_env()?;
             if browser {
@@ -1168,18 +1485,49 @@ async fn run() -> Result<()> {
                 config.institution_enabled = true;
             }
             let fetcher = Arc::new(Fetcher::new(config.clone())?);
-            let res = paperforge_fetch::mcp::run_mcp_stdio(config, fetcher.clone()).await;
+            let res = if let Some(addr) = http {
+                paperforge_fetch::mcp::run_mcp_http(config, fetcher.clone(), &addr).await
+            } else {
+                paperforge_fetch::mcp::run_mcp_stdio(config, fetcher.clone()).await
+            };
             fetcher.shutdown().await;
-            res
+            res?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Schools { query, json } => {
+            let config = Config::from_env()?;
+            let presets = institution::search_school_presets_with_dir(
+                query.as_deref(),
+                Some(&config.data_dir),
+            );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&presets)?);
+            } else {
+                print_schools_table(&presets, query.as_deref());
+            }
+            Ok(ExitCode::SUCCESS)
         }
         Command::Init {
-            school,
-            output_dir,
-            email,
-            ensure_pdf,
+            mut school,
+            mut output_dir,
+            mut email,
+            mut ensure_pdf,
             json,
         } => {
             let mut config = Config::from_env()?;
+            let no_flags =
+                school.is_none() && output_dir.is_none() && email.is_none() && !ensure_pdf && !json;
+            let mut matched_preset: Option<institution::SchoolPreset> = None;
+
+            if no_flags && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+                let interactive_choice = run_interactive_init_prompts(&config)?;
+                output_dir = interactive_choice.output_dir;
+                email = interactive_choice.email;
+                ensure_pdf = interactive_choice.ensure_pdf;
+                matched_preset = interactive_choice.preset;
+                school = matched_preset.as_ref().map(|p| p.id.clone());
+            }
+
             let mut updates: Vec<(&str, String)> = Vec::new();
             if let Some(dir) = output_dir {
                 config.output_dir = dir.clone();
@@ -1191,23 +1539,19 @@ async fn run() -> Result<()> {
             if ensure_pdf {
                 updates.push(("PAPERFORGE_FETCH_ENSURE_PDF", "1".into()));
             }
-            let matched_preset = school.as_deref().and_then(|q| {
-                institution::search_school_presets(Some(q))
-                    .into_iter()
-                    .next()
-            });
+            if matched_preset.is_none() {
+                matched_preset = school.as_deref().and_then(|q| {
+                    institution::search_school_presets_with_dir(Some(q), Some(&config.data_dir))
+                        .into_iter()
+                        .next()
+                });
+            }
             if let Some(preset) = &matched_preset {
                 updates.push(("PAPERFORGE_FETCH_INSTITUTION_ENABLED", "1".into()));
                 updates.push(("PAPERFORGE_FETCH_SCHOOL_ID", preset.id.clone()));
                 updates.push(("PAPERFORGE_FETCH_SCHOOL_NAME", preset.name.clone()));
                 updates.push(("PAPERFORGE_FETCH_WEBVPN_BASE", preset.webvpn_base.clone()));
-                let kind_str = match preset.kind {
-                    institution::WebVpnKind::Wrd => "wrd",
-                    institution::WebVpnKind::EzProxy => "ezproxy",
-                    institution::WebVpnKind::Carsi => "carsi",
-                    institution::WebVpnKind::Shibboleth => "shibboleth",
-                    institution::WebVpnKind::Custom => "custom",
-                };
+                let kind_str = preset.kind.as_str();
                 updates.push(("PAPERFORGE_FETCH_WEBVPN_KIND", kind_str.into()));
                 if let Some(tmpl) = &preset.template {
                     updates.push(("PAPERFORGE_FETCH_WEBVPN_TEMPLATE", tmpl.clone()));
@@ -1218,17 +1562,29 @@ async fn run() -> Result<()> {
                 if let Some(style) = &preset.url_style {
                     updates.push(("PAPERFORGE_FETCH_WEBVPN_URL_STYLE", style.clone()));
                 }
+                if let Some(key) = &preset.rewrite_key {
+                    updates.push(("PAPERFORGE_FETCH_WEBVPN_REWRITE_KEY", key.clone()));
+                }
+                if let Some(iv) = &preset.rewrite_iv {
+                    updates.push(("PAPERFORGE_FETCH_WEBVPN_REWRITE_IV", iv.clone()));
+                }
+                if let Some(login_url) = &preset.login_url {
+                    updates.push(("PAPERFORGE_FETCH_WEBVPN_LOGIN_URL", login_url.clone()));
+                }
             }
             std::fs::create_dir_all(&config.output_dir)?;
             std::fs::create_dir_all(&config.data_dir)?;
             let env_path = write_config_env_kv(&config.data_dir, &updates)?;
+            let all_schools =
+                institution::search_school_presets_with_dir(None, Some(&config.data_dir));
             let summary = serde_json::json!({
                 "ok": true,
                 "config_env": env_path,
                 "output_dir": config.output_dir,
                 "data_dir": config.data_dir,
                 "school_preset": matched_preset,
-                "available_schools": institution::search_school_presets(None),
+                "available_schools_count": all_schools.len(),
+                "available_schools": all_schools,
                 "password_stored": false,
                 "next_steps": [
                     "Start daemon + HUD: paperforge-fetch daemon --hud",
@@ -1246,18 +1602,21 @@ async fn run() -> Result<()> {
                 if let Some(p) = matched_preset {
                     println!("Configured school preset: {} ({})", p.name, p.webvpn_base);
                 } else {
-                    println!("Tip: pass `--school zju` (or `--school carsi` / `--school ezproxy`) to pre-configure campus access.");
+                    println!("Tip: run `paperforge-fetch schools <query>` or pass `--school <id>` (e.g. zju, pku, ezproxy) to pre-configure campus access.");
                 }
                 println!("Zero passwords stored. Next: `paperforge-fetch daemon --hud`");
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::ConfigCmd { action, key, value } => {
             let config = Config::from_env()?;
             let env_path = saved_config_env_path(&config.data_dir);
             match action.trim().to_ascii_lowercase().as_str() {
                 "schools" => {
-                    let presets = institution::search_school_presets(key.as_deref());
+                    let presets = institution::search_school_presets_with_dir(
+                        key.as_deref(),
+                        Some(&config.data_dir),
+                    );
                     println!("{}", serde_json::to_string_pretty(&presets)?);
                 }
                 "show" => {
@@ -1291,7 +1650,7 @@ async fn run() -> Result<()> {
                     )));
                 }
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::Check {
             identifiers,
@@ -1318,9 +1677,12 @@ async fn run() -> Result<()> {
                 }
             }
             fetcher.shutdown().await;
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
-        Command::Doctor { json } => Box::pin(doctor(json)).await,
+        Command::Doctor { json } => {
+            Box::pin(doctor(json)).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Daemon {
             listen,
             ui_port,
@@ -1340,7 +1702,8 @@ async fn run() -> Result<()> {
                 ui_listen,
                 open_hud: hud,
             };
-            paperforge_fetch::daemon::serve_with_options(config, &listen, options).await
+            paperforge_fetch::daemon::serve_with_options(config, &listen, options).await?;
+            Ok(ExitCode::SUCCESS)
         }
         Command::Hud {
             daemon_addr,
@@ -1371,7 +1734,7 @@ async fn run() -> Result<()> {
             };
             launch_hud_window(&target_url, width, height)?;
             println!("{target_url}");
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::Sessions {
             daemon_addr,
@@ -1418,7 +1781,7 @@ async fn run() -> Result<()> {
             } else {
                 print_sessions(&report);
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::Unlock {
             action_id,
@@ -1459,7 +1822,7 @@ async fn run() -> Result<()> {
                 } else {
                     println!("{}", serde_json::to_string_pretty(&val)?);
                 }
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
             let mut config = Config::from_env()?;
             config.browser_enabled = true;
@@ -1486,7 +1849,7 @@ async fn run() -> Result<()> {
             } else {
                 println!("{}", serde_json::to_string_pretty(&val)?);
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::Shutdown { daemon_addr } => {
             let mut conn = DaemonConnection::connect(&daemon_addr).await?;
@@ -1502,7 +1865,7 @@ async fn run() -> Result<()> {
                 ));
             }
             println!("daemon shutting down ({daemon_addr})");
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::WebvpnLogin {
             timeout_secs,
@@ -1538,7 +1901,7 @@ async fn run() -> Result<()> {
                         .await;
                 }
                 println!("{}", path.display());
-                Ok(())
+                Ok(ExitCode::SUCCESS)
             }
             #[cfg(not(feature = "browser"))]
             {
@@ -1637,7 +2000,7 @@ async fn run() -> Result<()> {
                         summary.vault_path
                     );
                 }
-                Ok(())
+                Ok(ExitCode::SUCCESS)
             }
             #[cfg(not(feature = "browser"))]
             {
@@ -1676,7 +2039,7 @@ async fn run() -> Result<()> {
             } else {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::WebvpnProbe { json } => {
             let config = Config::from_env()?;
@@ -1694,7 +2057,7 @@ async fn run() -> Result<()> {
                         .unwrap_or_else(|| "WebVPN session is not valid".to_string()),
                 ));
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::Pending { json, limit } => {
             let config = Config::from_env()?;
@@ -1711,8 +2074,175 @@ async fn run() -> Result<()> {
                     println!("{}\t{}\t{}", row.paper_key, row.status, row.input);
                 }
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+struct InteractiveInitChoice {
+    output_dir: Option<PathBuf>,
+    email: Option<String>,
+    ensure_pdf: bool,
+    preset: Option<institution::SchoolPreset>,
+}
+
+fn prompt_stderr_line(prompt: &str) -> Result<String> {
+    let stderr = std::io::stderr();
+    let mut err_lock = stderr.lock();
+    write!(err_lock, "{prompt}")?;
+    err_lock.flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
+fn run_interactive_init_prompts(config: &Config) -> Result<InteractiveInitChoice> {
+    eprintln!("PaperForge-fetch interactive setup (zero passwords are asked for or stored).");
+    let dir_input = prompt_stderr_line(&format!(
+        "Output directory [{}]: ",
+        config.output_dir.display()
+    ))?;
+    let output_dir = if dir_input.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(dir_input))
+    };
+
+    let current_email = config.unpaywall_email.as_deref().unwrap_or("");
+    let email_prompt = if current_email.is_empty() {
+        "Contact email for Unpaywall/polite OA APIs (optional, Enter to skip): ".to_string()
+    } else {
+        format!("Contact email for Unpaywall/polite OA APIs [{current_email}]: ")
+    };
+    let email_input = prompt_stderr_line(&email_prompt)?;
+    let email = if email_input.is_empty() {
+        None
+    } else {
+        Some(email_input)
+    };
+
+    let school_kw = prompt_stderr_line(
+        "Institutional access school keyword (e.g. zju, 北大, thu, ezproxy, carsi; Enter to skip): ",
+    )?;
+    let mut chosen_preset: Option<institution::SchoolPreset> = None;
+    if !school_kw.is_empty() {
+        let matches =
+            institution::search_school_presets_with_dir(Some(&school_kw), Some(&config.data_dir));
+        if matches.is_empty() {
+            eprintln!(
+                "No presets matched `{school_kw}`. You can run `paperforge-fetch schools` later."
+            );
+        } else {
+            let shown = matches.len().min(10);
+            eprintln!(
+                "Matching school presets (showing {shown} of {}):",
+                matches.len()
+            );
+            for (idx, preset) in matches.iter().take(shown).enumerate() {
+                eprintln!(
+                    "  {:>2}. {:<16} [{}] {} ({})",
+                    idx + 1,
+                    preset.id,
+                    preset.kind.as_str(),
+                    preset.name,
+                    preset.webvpn_base
+                );
+            }
+            let pick_raw = prompt_stderr_line("Select preset number [1, or 0 to skip]: ")?;
+            let pick_idx = if pick_raw.is_empty() {
+                1usize
+            } else {
+                pick_raw.parse::<usize>().unwrap_or(0)
+            };
+            if pick_idx >= 1 && pick_idx <= shown {
+                chosen_preset = Some(matches[pick_idx - 1].clone());
+            }
+        }
+    }
+
+    let ensure_input =
+        prompt_stderr_line("Auto-synthesize searchable PDF for JATS XML/HTML results? [y/N]: ")?;
+    let ensure_pdf = matches!(
+        ensure_input.to_ascii_lowercase().as_str(),
+        "y" | "yes" | "1" | "true"
+    );
+
+    Ok(InteractiveInitChoice {
+        output_dir,
+        email,
+        ensure_pdf,
+        preset: chosen_preset,
+    })
+}
+
+fn print_schools_table(presets: &[institution::SchoolPreset], query: Option<&str>) {
+    if presets.is_empty() {
+        if let Some(q) = query {
+            println!("No school presets matched `{q}`.");
+        } else {
+            println!("No school presets available.");
+        }
+        return;
+    }
+    println!("{:<18} {:<10} {:<38} GATEWAY", "ID", "KIND", "NAME");
+    println!("{}", "-".repeat(96));
+    for p in presets {
+        let gateway = if !p.webvpn_base.is_empty() {
+            p.webvpn_base.as_str()
+        } else if let Some(idp) = p.carsi_idp.as_deref() {
+            idp
+        } else {
+            p.template.as_deref().unwrap_or("-")
+        };
+        println!(
+            "{:<18} {:<10} {:<38} {}",
+            p.id,
+            p.kind.as_str(),
+            p.name,
+            gateway
+        );
+    }
+    println!("\nTotal: {} preset(s)", presets.len());
+}
+
+/// Detect whether `path` is a `.jsonl` file containing serialized `PaperResult`
+/// objects (e.g. output from `paperforge-fetch fetch --jsonl`).
+/// Returns `Ok(Some(results))` when all non-empty lines are valid `PaperResult`
+/// JSON objects with a `"status"` field, or `Ok(None)` when the file should be
+/// parsed as identifiers/references instead.
+fn try_load_paper_results_jsonl(path: &Path) -> Result<Option<Vec<PaperResult>>> {
+    let is_jsonl = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+    if !is_jsonl {
+        return Ok(None);
+    }
+    let content = std::fs::read_to_string(path)?;
+    let mut results = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            return Ok(None);
+        };
+        let Some(obj) = val.as_object() else {
+            return Ok(None);
+        };
+        if !obj.contains_key("status") {
+            return Ok(None);
+        }
+        let Ok(pr) = serde_json::from_value::<PaperResult>(val) else {
+            return Ok(None);
+        };
+        results.push(pr);
+    }
+    if results.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(results))
     }
 }
 
@@ -2069,7 +2599,11 @@ async fn doctor(json: bool) -> Result<()> {
         }
         Err(error) => serde_json::json!({"reachable": false, "error": error.to_string()}),
     };
-    let report = serde_json::json!({
+    let browser_executable =
+        paperforge_fetch::browser::detect_browser_executable(config.browser_executable.as_deref());
+    let widget_path = paperforge_fetch::ui_server::native_widget_path();
+    let widget_available = paperforge_fetch::ui_server::native_widget_available();
+    let mut report = serde_json::json!({
         "ok": data_dir_ok && ledger_ok && output_dir_ok,
         "version": env!("CARGO_PKG_VERSION"),
         "output_dir": config.output_dir,
@@ -2116,6 +2650,21 @@ async fn doctor(json: bool) -> Result<()> {
         "route_timeout_secs": config.route_timeout.as_secs(),
         "zotero": zotero_probe,
     });
+    if let Some(obj) = report.as_object_mut() {
+        obj.insert(
+            "browser_detected".into(),
+            serde_json::json!(browser_executable.is_some()),
+        );
+        obj.insert(
+            "browser_executable".into(),
+            serde_json::json!(browser_executable),
+        );
+        obj.insert(
+            "widget_available".into(),
+            serde_json::json!(widget_available),
+        );
+        obj.insert("widget_path".into(), serde_json::json!(widget_path));
+    }
     if json {
         println!("{}", serde_json::to_string(&report)?);
     } else {
@@ -2125,4 +2674,138 @@ async fn doctor(json: bool) -> Result<()> {
         return Err(FetchError::Config("doctor found failing checks".into()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_schools_batch_export_mcp_and_global_no_config() {
+        let parsed = Cli::try_parse_from(["paperforge-fetch", "schools", "ezproxy", "--json"])
+            .expect("parse schools");
+        assert!(!parsed.no_config);
+        match parsed.command {
+            Command::Schools { query, json } => {
+                assert_eq!(query.as_deref(), Some("ezproxy"));
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let parsed = Cli::try_parse_from([
+            "paperforge-fetch",
+            "--no-config",
+            "batch",
+            "--input-file",
+            "papers.xlsx",
+            "--jsonl",
+            "--cancel-stdin",
+        ])
+        .expect("parse batch --input-file");
+        assert!(parsed.no_config);
+        match parsed.command {
+            Command::Batch {
+                file,
+                input_file,
+                jsonl,
+                cancel_stdin,
+                ..
+            } => {
+                assert!(file.is_none());
+                assert_eq!(input_file, Some(PathBuf::from("papers.xlsx")));
+                assert!(jsonl);
+                assert!(cancel_stdin);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let parsed = Cli::try_parse_from([
+            "paperforge-fetch",
+            "export-paperforge",
+            "--input",
+            "results.jsonl",
+            "--output-dir",
+            "./bundle",
+            "--cancel-stdin",
+        ])
+        .expect("parse export-paperforge --output-dir");
+        match parsed.command {
+            Command::ExportPaperforge {
+                input,
+                out_dir,
+                cancel_stdin,
+                ..
+            } => {
+                assert_eq!(input, Some(PathBuf::from("results.jsonl")));
+                assert_eq!(out_dir, Some(PathBuf::from("./bundle")));
+                assert!(cancel_stdin);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let parsed = Cli::try_parse_from(["paperforge-fetch", "mcp", "--http"])
+            .expect("parse mcp --http default");
+        match parsed.command {
+            Command::Mcp { http, .. } => {
+                assert_eq!(http.as_deref(), Some("127.0.0.1:18739"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let parsed = Cli::try_parse_from(["paperforge-fetch", "mcp", "--http", "127.0.0.1:19999"])
+            .expect("parse mcp --http custom");
+        match parsed.command {
+            Command::Mcp { http, .. } => {
+                assert_eq!(http.as_deref(), Some("127.0.0.1:19999"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let parsed = Cli::try_parse_from(["paperforge-fetch", "mcp"]).expect("parse mcp stdio");
+        match parsed.command {
+            Command::Mcp { http, .. } => assert!(http.is_none()),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for args in [
+            vec![
+                "paperforge-fetch",
+                "fetch",
+                "10.1000/test",
+                "--cancel-stdin",
+            ],
+            vec!["paperforge-fetch", "search", "tendon", "--cancel-stdin"],
+            vec!["paperforge-fetch", "render-pdf", "a.xml", "--cancel-stdin"],
+        ] {
+            assert!(
+                Cli::try_parse_from(args.clone()).is_ok(),
+                "expected valid CLI args: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_paperforge_reuses_paper_result_jsonl_and_ignores_id_jsonl() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pr_path = dir.path().join("results.jsonl");
+        let paper = PaperRef::parse_input("10.1038/nature12373").unwrap();
+        let mut res = PaperResult::new(&paper);
+        res.status = OutcomeStatus::FetchedOa;
+        let line = serde_json::to_string(&res).unwrap();
+        std::fs::write(&pr_path, format!("{line}\n")).unwrap();
+
+        let loaded = try_load_paper_results_jsonl(&pr_path).unwrap();
+        assert!(loaded.is_some());
+        let items = loaded.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].doi.as_deref(), Some("10.1038/nature12373"));
+        assert_eq!(items[0].status, OutcomeStatus::FetchedOa);
+
+        // Plain identifier JSONL (no `status` field) should return None so
+        // `read_inputs_universal` handles it as an input queue.
+        let ids_path = dir.path().join("ids.jsonl");
+        std::fs::write(&ids_path, "{\"doi\":\"10.1038/nature12373\"}\n").unwrap();
+        assert!(try_load_paper_results_jsonl(&ids_path).unwrap().is_none());
+    }
 }

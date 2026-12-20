@@ -1,7 +1,220 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lang {
+    Zh,
+    En,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Clone, Copy)]
+struct Strings {
+    window_title: &'static str,
+    step_challenge: &'static str,
+    step_webvpn: &'static str,
+    step_institution: &'static str,
+    hint_in_progress: &'static str,
+    hint_idle: &'static str,
+    loading_status: &'static str,
+    status_done_ended: &'static str,
+    status_waiting: &'static str,
+    status_manual: &'static str,
+    status_downloading: &'static str,
+    status_partial_failed: &'static str,
+    status_completed: &'static str,
+    pinned: &'static str,
+    pin: &'static str,
+    section_paper: &'static str,
+    label_action_needed: &'static str,
+    section_batch: &'static str,
+    waiting_batch: &'static str,
+    stat_ready: &'static str,
+    stat_running: &'static str,
+    stat_manual: &'static str,
+    stat_failed: &'static str,
+    inactive_footer: &'static str,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const ZH: Strings = Strings {
+    window_title: "PaperForge · 需要你完成一步操作",
+    step_challenge: "完成一次人机验证",
+    step_webvpn: "登录学校 WebVPN",
+    step_institution: "登录机构账号",
+    hint_in_progress: "完成后会自动下载并校验，无需手动继续。",
+    hint_idle: "页面提示无权限时直接关闭即可，无需重复登录。",
+    loading_status: "正在加载下载状态…",
+    status_done_ended: "已完成 / 已结束",
+    status_waiting: "等待你操作",
+    status_manual: "需要人工介入",
+    status_downloading: "自动下载中",
+    status_partial_failed: "部分失败",
+    status_completed: "已完成",
+    pinned: "已固定",
+    pin: "固定",
+    section_paper: "这篇文献",
+    label_action_needed: "需要你做",
+    section_batch: "当前批次进度",
+    waiting_batch: "等待批次状态…",
+    stat_ready: "已下载",
+    stat_running: "处理中",
+    stat_manual: "待人工",
+    stat_failed: "失败/无权限",
+    inactive_footer: "该人工步骤已完成或已结束。若登录成功，后续下载会在后台继续，可关闭此窗口。",
+};
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const EN: Strings = Strings {
+    window_title: "PaperForge · Action Required",
+    step_challenge: "Complete human verification",
+    step_webvpn: "Sign in to school WebVPN",
+    step_institution: "Sign in with institutional account",
+    hint_in_progress: "Downloads and verification resume automatically once complete.",
+    hint_idle: "If the page shows no access, simply close it without retrying.",
+    loading_status: "Loading download status…",
+    status_done_ended: "Done / Ended",
+    status_waiting: "Waiting for you",
+    status_manual: "Action needed",
+    status_downloading: "Downloading",
+    status_partial_failed: "Partially failed",
+    status_completed: "Completed",
+    pinned: "Pinned",
+    pin: "Pin",
+    section_paper: "Current Paper",
+    label_action_needed: "Action needed",
+    section_batch: "Batch Progress",
+    waiting_batch: "Waiting for batch status…",
+    stat_ready: "Ready",
+    stat_running: "Running",
+    stat_manual: "Manual",
+    stat_failed: "Failed / Locked",
+    inactive_footer: "This manual step has finished. If sign-in succeeded, remaining downloads continue in the background; you may close this window.",
+};
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl Lang {
+    fn strings(self) -> &'static Strings {
+        match self {
+            Lang::Zh => &ZH,
+            Lang::En => &EN,
+        }
+    }
+
+    fn batch_progress_line(self, done: usize, total: usize, manual: usize) -> String {
+        match self {
+            Lang::Zh => format!(
+                "已完成 {} / {}{}",
+                done,
+                total,
+                if manual > 0 {
+                    format!("，{} 篇需要人工介入", manual)
+                } else {
+                    String::new()
+                }
+            ),
+            Lang::En => format!(
+                "Completed {} / {}{}",
+                done,
+                total,
+                if manual > 0 {
+                    format!(", {} need manual action", manual)
+                } else {
+                    String::new()
+                }
+            ),
+        }
+    }
+
+    fn waiting_scope_line(self, waiting_count: usize) -> String {
+        match self {
+            Lang::Zh => format!("同一范围内还有 {waiting_count} 篇文献在等待这次解锁"),
+            Lang::En => {
+                if waiting_count == 1 {
+                    "1 more paper in this scope is waiting for this unlock".to_owned()
+                } else {
+                    format!("{waiting_count} more papers in this scope are waiting for this unlock")
+                }
+            }
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_lang_tag(raw: &str) -> Option<Lang> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "zh"
+        || trimmed.starts_with("zh-")
+        || trimmed.starts_with("zh_")
+        || trimmed.starts_with("chinese")
+    {
+        return Some(Lang::Zh);
+    }
+    if trimmed == "en"
+        || trimmed.starts_with("en-")
+        || trimmed.starts_with("en_")
+        || trimmed.starts_with("english")
+    {
+        return Some(Lang::En);
+    }
+    None
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn detect_lang_from(
+    explicit_env: Option<&str>,
+    posix_locales: &[Option<&str>],
+    os_locale: Option<&str>,
+) -> Lang {
+    if let Some(lang) = explicit_env.and_then(parse_lang_tag) {
+        return lang;
+    }
+    for loc in posix_locales {
+        if let Some(lang) = loc.and_then(parse_lang_tag) {
+            return lang;
+        }
+    }
+    if let Some(lang) = os_locale.and_then(parse_lang_tag) {
+        return lang;
+    }
+    Lang::En
+}
+
+#[cfg(target_os = "windows")]
+fn system_locale_name() -> Option<String> {
+    unsafe extern "system" {
+        fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+    }
+    let mut buf = [0u16; 85];
+    // SAFETY: `buf` is a valid writable UTF-16 buffer of length 85 (LOCALE_NAME_MAX_LENGTH).
+    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 1 {
+        return None;
+    }
+    let slice = &buf[..(len as usize - 1)];
+    Some(String::from_utf16_lossy(slice))
+}
+
+#[cfg(target_os = "windows")]
+fn detect_lang() -> Lang {
+    let explicit = std::env::var("PAPERFORGE_WIDGET_LANG").ok();
+    let lc_all = std::env::var("LC_ALL").ok();
+    let lc_messages = std::env::var("LC_MESSAGES").ok();
+    let lang = std::env::var("LANG").ok();
+    let os_loc = system_locale_name();
+    detect_lang_from(
+        explicit.as_deref(),
+        &[lc_all.as_deref(), lc_messages.as_deref(), lang.as_deref()],
+        os_loc.as_deref(),
+    )
+}
+
 #[cfg(target_os = "windows")]
 mod app {
+    use super::{Lang, Strings, detect_lang};
     use nsh_core::{
         Color, WindowsBackdrop,
         desktop::{WindowAttributes, WindowFrame, WindowFrameStyle, WindowLevel, WindowPosition},
@@ -63,6 +276,13 @@ mod app {
         recent: Vec<Recent>,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum StatusTone {
+        Success,
+        Warning,
+        Info,
+    }
+
     fn top_right() -> (f32, f32) {
         let displays = desktop::displays();
         let display = displays
@@ -119,25 +339,25 @@ mod app {
         parts.join(" · ")
     }
 
-    fn action_step(s: &WidgetState) -> String {
+    fn action_step(s: &WidgetState, t: &'static Strings) -> String {
         match s.action.channel.as_deref().unwrap_or("") {
-            "challenge" => "完成一次人机验证".to_owned(),
-            "webvpn" => "登录学校 WebVPN".to_owned(),
-            _ => "登录机构账号".to_owned(),
+            "challenge" => t.step_challenge.to_owned(),
+            "webvpn" => t.step_webvpn.to_owned(),
+            _ => t.step_institution.to_owned(),
         }
     }
 
-    fn action_hint(s: &WidgetState) -> String {
+    fn action_hint(s: &WidgetState, t: &'static Strings) -> String {
         if s.action.state.as_deref() == Some("in_progress") {
-            "完成后会自动下载并校验，无需手动继续。".to_owned()
+            t.hint_in_progress.to_owned()
         } else {
-            "页面提示无权限时直接关闭即可，无需重复登录。".to_owned()
+            t.hint_idle.to_owned()
         }
     }
 
-    fn title_of(s: &WidgetState) -> String {
-        if let Some(t) = s.title.as_ref().filter(|t| !t.is_empty()) {
-            return t.clone();
+    fn title_of(s: &WidgetState, t: &'static Strings) -> String {
+        if let Some(title) = s.title.as_ref().filter(|title| !title.is_empty()) {
+            return title.clone();
         }
         if let Some(doi) = s.action.doi.as_ref() {
             return format!("DOI: {doi}");
@@ -145,30 +365,32 @@ mod app {
         if let Some(key) = s.action.paper_key.as_ref() {
             return key.clone();
         }
-        "正在加载下载状态…".to_owned()
+        t.loading_status.to_owned()
     }
 
-    fn status_of(s: &WidgetState) -> (&'static str, u32) {
+    fn status_of(s: &WidgetState, t: &'static Strings) -> (&'static str, u32, StatusTone) {
         if !s.active {
-            return ("已完成 / 已结束", 0x5f_d3_9a_ff);
+            return (t.status_done_ended, 0x5f_d3_9a_ff, StatusTone::Success);
         }
         if s.action.state.as_deref() == Some("in_progress") {
-            return ("等待你操作", 0xff_b8_4d_ff);
+            return (t.status_waiting, 0xff_b8_4d_ff, StatusTone::Warning);
         }
         if s.progress.manual > 0 {
-            return ("需要人工介入", 0xff_b8_4d_ff);
+            return (t.status_manual, 0xff_b8_4d_ff, StatusTone::Warning);
         }
         if s.progress.running > 0 || s.progress.active {
-            return ("自动下载中", 0x6e_a8_ff_ff);
+            return (t.status_downloading, 0x6e_a8_ff_ff, StatusTone::Info);
         }
         if s.progress.failed > 0 {
-            return ("部分失败", 0xff_b8_4d_ff);
+            return (t.status_partial_failed, 0xff_b8_4d_ff, StatusTone::Warning);
         }
-        ("已完成", 0x5f_d3_9a_ff)
+        (t.status_completed, 0x5f_d3_9a_ff, StatusTone::Success)
     }
 
     #[component]
     pub fn Widget() -> impl IntoElement {
+        let lang: Lang = detect_lang();
+        let t: &'static Strings = lang.strings();
         let state = signal(WidgetState::default());
         let expanded = signal(false);
         let expanded_up = signal(false);
@@ -283,11 +505,11 @@ mod app {
                 pinned.set(!pinned.get());
             };
 
-            let status = move || status_of(&state.get());
+            let status = move || status_of(&state.get(), t);
             let status_label = move || status().0.to_owned();
             let status_color = move || Color(status().1);
             let status_dot = status_color;
-            let title = move || title_of(&state.get());
+            let title = move || title_of(&state.get(), t);
             let total = move || state.get().progress.total;
             let done = move || {
                 let p = state.get().progress;
@@ -296,21 +518,17 @@ mod app {
                     .min(p.total)
             };
             let fill_width = move || {
-                let t = total();
-                if t == 0 {
+                let total_count = total();
+                if total_count == 0 {
                     px(0.0)
                 } else {
-                    px(((done() as f32 / t as f32) * 300.0).clamp(0.0, 300.0))
+                    px(((done() as f32 / total_count as f32) * 300.0).clamp(0.0, 300.0))
                 }
             };
-            let fill_color = move || {
-                if !state.get().active || (status().0 == "已完成") {
-                    Color(0x5f_d3_9a_ff)
-                } else if status().0 == "需要人工介入" || status().0 == "等待你操作" {
-                    Color(0xff_b8_4d_ff)
-                } else {
-                    Color(0x6e_a8_ff_ff)
-                }
+            let fill_color = move || match status().2 {
+                StatusTone::Success => Color(0x5f_d3_9a_ff),
+                StatusTone::Warning => Color(0xff_b8_4d_ff),
+                StatusTone::Info => Color(0x6e_a8_ff_ff),
             };
 
             let compact = view()
@@ -366,11 +584,11 @@ mod app {
                                 .child(
                                     view().flex_1().child(
                                         text(move || {
-                                            let t = total();
-                                            if t == 0 {
+                                            let total_count = total();
+                                            if total_count == 0 {
                                                 "— / —".to_owned()
                                             } else {
-                                                format!("{} / {}", done(), t)
+                                                format!("{} / {}", done(), total_count)
                                             }
                                         })
                                         .text_xs()
@@ -425,7 +643,7 @@ mod app {
                             }
                         })
                         .child(
-                            text(move || if pinned.get() { "已固定" } else { "固定" }.to_owned())
+                            text(move || if pinned.get() { t.pinned } else { t.pin }.to_owned())
                                 .text_xs()
                                 .text_color(move || {
                                     if pinned.get() {
@@ -451,7 +669,7 @@ mod app {
                 .px(px(14.0))
                 .pb(px(14.0))
                 .child(
-                    text("这篇文献")
+                    text(t.section_paper)
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(Color(0xeb_f0_fa_88)),
@@ -466,7 +684,7 @@ mod app {
                         .flex_col()
                         .gap(px(4.0))
                         .child(
-                            text(move || title_of(&state.get()))
+                            text(move || title_of(&state.get(), t))
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(Color(0xf5_f7_fa_ff))
@@ -503,26 +721,26 @@ mod app {
                                         .items_center()
                                         .gap(px(6.0))
                                         .child(
-                                            text("需要你做")
+                                            text(t.label_action_needed)
                                                 .text_xs()
                                                 .text_color(Color(0xeb_f0_fa_99)),
                                         )
                                         .child(
-                                            text(move || action_step(&state.get()))
+                                            text(move || action_step(&state.get(), t))
                                                 .text_sm()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(Color(0xff_d5_8f_ff)),
                                         ),
                                 )
                                 .child(
-                                    text(move || action_hint(&state.get()))
+                                    text(move || action_hint(&state.get(), t))
                                         .text_xs()
                                         .text_color(Color(0xeb_f0_fa_aa)),
                                 ),
                         ),
                 )
                 .child(
-                    text("当前批次进度")
+                    text(t.section_batch)
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(Color(0xeb_f0_fa_88)),
@@ -541,18 +759,9 @@ mod app {
                                 let s = state.get();
                                 let p = s.progress;
                                 if p.total == 0 {
-                                    "等待批次状态…".to_owned()
+                                    t.waiting_batch.to_owned()
                                 } else {
-                                    format!(
-                                        "已完成 {} / {}{}",
-                                        done(),
-                                        p.total,
-                                        if p.manual > 0 {
-                                            format!("，{} 篇需要人工介入", p.manual)
-                                        } else {
-                                            String::new()
-                                        }
-                                    )
+                                    lang.batch_progress_line(done(), p.total, p.manual)
                                 }
                             })
                             .text_xs()
@@ -562,10 +771,12 @@ mod app {
                             view()
                                 .flex_row()
                                 .gap(px(6.0))
-                                .child(stat_box("已下载", move || state.get().progress.ready))
-                                .child(stat_box("处理中", move || state.get().progress.running))
-                                .child(stat_box("待人工", move || state.get().progress.manual))
-                                .child(stat_box("失败/无权限", move || {
+                                .child(stat_box(t.stat_ready, move || state.get().progress.ready))
+                                .child(stat_box(t.stat_running, move || {
+                                    state.get().progress.running
+                                }))
+                                .child(stat_box(t.stat_manual, move || state.get().progress.manual))
+                                .child(stat_box(t.stat_failed, move || {
                                     let p = state.get().progress;
                                     p.failed + p.not_entitled
                                 })),
@@ -575,7 +786,7 @@ mod app {
                     text(move || {
                         let s = state.get();
                         if s.waiting_count > 0 {
-                            format!("同一范围内还有 {} 篇文献在等待这次解锁", s.waiting_count)
+                            lang.waiting_scope_line(s.waiting_count)
                         } else {
                             String::new()
                         }
@@ -589,7 +800,7 @@ mod app {
                         if s.active {
                             String::new()
                         } else {
-                            "该人工步骤已完成或已结束。若登录成功，后续下载会在后台继续，可关闭此窗口。".to_owned()
+                            t.inactive_footer.to_owned()
                         }
                     })
                     .text_xs()
@@ -613,7 +824,7 @@ mod app {
 
         desktop::window()
             .id("main")
-            .title("PaperForge · 需要你完成一步操作")
+            .title(t.window_title)
             .default_size(size(px(WIDTH), px(COMPACT_HEIGHT)))
             .default_position(WindowPosition::At(point(px(x), px(y))))
             .attributes(attrs)
@@ -651,3 +862,47 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(not(target_os = "windows"))]
 fn main() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_env_overrides_locale() {
+        assert_eq!(
+            detect_lang_from(Some("en"), &[Some("zh_CN.UTF-8")], Some("zh-CN")),
+            Lang::En
+        );
+        assert_eq!(
+            detect_lang_from(Some("zh-CN"), &[Some("en_US.UTF-8")], Some("en-US")),
+            Lang::Zh
+        );
+        assert_eq!(detect_lang_from(Some("ZH"), &[], None), Lang::Zh);
+    }
+
+    #[test]
+    fn autodetects_os_and_posix_locale_and_defaults_to_english() {
+        assert_eq!(
+            detect_lang_from(None, &[Some("zh_CN.UTF-8")], None),
+            Lang::Zh
+        );
+        assert_eq!(detect_lang_from(None, &[], Some("zh-TW")), Lang::Zh);
+        assert_eq!(detect_lang_from(None, &[], Some("en-US")), Lang::En);
+        assert_eq!(detect_lang_from(None, &[], Some("de-DE")), Lang::En);
+        assert_eq!(detect_lang_from(None, &[], None), Lang::En);
+    }
+
+    #[test]
+    fn localized_strings_are_non_empty() {
+        for lang in [Lang::Zh, Lang::En] {
+            let s = lang.strings();
+            assert!(!s.window_title.is_empty());
+            assert!(!s.step_challenge.is_empty());
+            assert!(!s.step_webvpn.is_empty());
+            assert!(!s.step_institution.is_empty());
+            assert!(!lang.batch_progress_line(3, 10, 2).is_empty());
+            assert!(!lang.waiting_scope_line(1).is_empty());
+            assert!(!lang.waiting_scope_line(4).is_empty());
+        }
+    }
+}

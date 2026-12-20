@@ -26,35 +26,71 @@ jobs:
         run: cargo test
       - name: Test with browser feature
         run: cargo test --features browser
+      - name: Check native NSH widget (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          cargo fmt --check --manifest-path nsh-widget/Cargo.toml
+          cargo clippy --all-targets --manifest-path nsh-widget/Cargo.toml -- -D warnings
+          cargo test --manifest-path nsh-widget/Cargo.toml
 
   release-build:
-    name: release build (windows)
-    runs-on: windows-latest
+    name: release build (${{ matrix.os }})
     needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: paperforge-fetch-windows-x64
+            bin_name: paperforge-fetch.exe
+          - os: macos-latest
+            artifact_name: paperforge-fetch-macos-arm64
+            bin_name: paperforge-fetch
+          - os: ubuntu-latest
+            artifact_name: paperforge-fetch-linux-x64
+            bin_name: paperforge-fetch
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
         run: cargo build --release --features browser
-      - name: Build native NSH widget
-        run: cargo build --release --manifest-path nsh-widget/Cargo.toml
-      - name: Stage native NSH widget
+      - name: Build and stage native NSH widget (Windows)
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          cargo build --release --manifest-path nsh-widget/Cargo.toml
           Copy-Item nsh-widget/target/release/paperforge-widget.exe target/release/paperforge-widget.exe
-      - name: Verify version and doctor JSON
+      - name: Verify version and doctor JSON (Windows)
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $env:PAPERFORGE_FETCH_DATA_DIR = Join-Path $env:RUNNER_TEMP 'paperforge-ci-data'
           $env:PAPERFORGE_FETCH_OUTPUT_DIR = Join-Path $env:RUNNER_TEMP 'paperforge-ci-out'
           .\target\release\paperforge-fetch.exe --version
-          $report = .\target\release\paperforge-fetch.exe doctor --json | ConvertFrom-Json
+          $report = .\target\release\paperforge-fetch.exe --no-config doctor --json | ConvertFrom-Json
           if (-not $report.ok) { throw "doctor failed: $($report | ConvertTo-Json -Depth 4)" }
+          if (-not $report.widget_available) { throw "expected staged paperforge-widget.exe to be detected" }
+      - name: Verify version and doctor JSON (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          export PAPERFORGE_FETCH_DATA_DIR="${RUNNER_TEMP}/paperforge-ci-data"
+          export PAPERFORGE_FETCH_OUTPUT_DIR="${RUNNER_TEMP}/paperforge-ci-out"
+          ./target/release/paperforge-fetch --version
+          ./target/release/paperforge-fetch --no-config doctor --json | grep -q '"ok":true'
       - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
         with:
-          name: paperforge-fetch-windows-x64
+          name: ${{ matrix.artifact_name }}
           path: |
             target/release/paperforge-fetch.exe
             target/release/paperforge-widget.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: runner.os != 'Windows'
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: target/release/${{ matrix.bin_name }}
           if-no-files-found: error

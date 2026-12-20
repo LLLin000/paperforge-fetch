@@ -1749,7 +1749,7 @@ dependencies = [
 
 [[package]]
 name = "paperforge-fetch"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes 0.8.4",
  "base64 0.22.1",

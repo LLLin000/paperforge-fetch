@@ -1,4 +1,5 @@
-//! Native zero-dependency Model Context Protocol (MCP) stdio JSON-RPC 2.0 server.
+//! Native zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 server
+//! supporting both `stdio` and loopback Streamable HTTP (`--http`) transports.
 //!
 //! Exposes PaperForge-fetch's legal, entitlement-aware academic search,
 //! reference parsing, citation expansion, parallel multi-lane fetch, FSM batch
@@ -7,8 +8,9 @@
 //! diagnostics to AI agents (Claude Code, Cursor, Antigravity, Codex, etc.).
 //!
 //! Protocol notes:
-//! - Transport: newline-delimited JSON-RPC 2.0 on stdin/stdout (logs go only
-//!   to stderr via `tracing`).
+//! - Transports: newline-delimited (or Content-Length framed) JSON-RPC 2.0 on
+//!   stdin/stdout (default), or loopback Streamable HTTP (`POST /mcp`, `GET /health`).
+//!   Logs go only to stderr via `tracing`.
 //! - Compliance: strictly legal sources only; never bypasses CAPTCHAs/WAFs/
 //!   paywalls, never stores passwords, and never exposes raw cookies/secrets.
 
@@ -32,11 +34,17 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, Read as _, Write as _};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 const SUPPORTED_PROTOCOL_VERSION: &str = "2024-11-05";
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const JSONRPC_PARSE_ERROR: i64 = -32700;
 const JSONRPC_INVALID_REQUEST: i64 = -32600;
 const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
@@ -230,6 +238,461 @@ pub async fn run_mcp_stdio(config: Config, fetcher: Arc<Fetcher>) -> Result<()> 
     Ok(())
 }
 
+/// Validate that a bind address targets loopback only (`127.0.0.1`, `::1`, or `localhost`).
+pub fn validate_loopback_addr(listen_addr: &str) -> Result<String> {
+    let trimmed = listen_addr.trim();
+    if trimmed.is_empty() {
+        return Err(FetchError::Config(
+            "MCP HTTP listen address cannot be empty".into(),
+        ));
+    }
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        if sock.ip().is_loopback() {
+            return Ok(sock.to_string());
+        }
+        return Err(FetchError::Config(format!(
+            "MCP HTTP server only permits loopback bind addresses (127.0.0.1, ::1, localhost); refused `{trimmed}`"
+        )));
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| FetchError::Config(format!("invalid MCP HTTP port in `{trimmed}`")))?;
+        let host_clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+        if host_clean.eq_ignore_ascii_case("localhost") {
+            return Ok(format!("127.0.0.1:{port}"));
+        }
+        if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
+            if ip.is_loopback() {
+                return Ok(SocketAddr::new(ip, port).to_string());
+            }
+        }
+    }
+    Err(FetchError::Config(format!(
+        "MCP HTTP server only permits loopback bind addresses (127.0.0.1, ::1, localhost); refused `{trimmed}`"
+    )))
+}
+
+/// Run the loopback-only Streamable HTTP MCP JSON-RPC 2.0 server until Ctrl-C.
+///
+/// Endpoints:
+/// - `POST /mcp`: JSON-RPC 2.0 request (returns `200 OK` + `application/json`) or
+///   notification (returns `202 Accepted`).
+/// - `GET /health`: returns `{"ok":true,"transport":"streamable_http","protocol":"2024-11-05"}`.
+pub async fn run_mcp_http(config: Config, fetcher: Arc<Fetcher>, listen_addr: &str) -> Result<()> {
+    let validated = validate_loopback_addr(listen_addr)?;
+    let listener = TcpListener::bind(&validated).await?;
+    let bound = listener.local_addr()?;
+    if !bound.ip().is_loopback() {
+        return Err(FetchError::Config(format!(
+            "refusing non-loopback bound address {bound}"
+        )));
+    }
+    eprintln!("paperforge-fetch mcp http listening on http://{bound}/mcp");
+    let ctx = Arc::new(McpContext::new(config, fetcher)?);
+    let cancel = CancellationToken::new();
+    let cancel_sig = cancel.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            cancel_sig.cancel();
+        }
+    });
+    let res = serve_mcp_http_listener(listener, ctx.clone(), cancel).await;
+    ctx.fetcher.shutdown().await;
+    res
+}
+
+/// Serve MCP Streamable HTTP on an already-bound loopback `TcpListener` until `cancel` fires.
+pub async fn serve_mcp_http_listener(
+    listener: TcpListener,
+    ctx: Arc<McpContext>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, _peer)) => {
+                        let ctx = ctx.clone();
+                        tasks.spawn(async move {
+                            let _ = handle_http_connection(stream, ctx).await;
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "mcp http accept error");
+                    }
+                }
+            }
+        }
+    }
+    while tasks.join_next().await.is_some() {}
+    Ok(())
+}
+
+async fn handle_http_connection(mut stream: TcpStream, ctx: Arc<McpContext>) -> Result<()> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+            write_http_response(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                "application/json",
+                br#"{"error":"request headers too large"}"#,
+                &[],
+            )
+            .await?;
+            return Ok(());
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let header_bytes = &buf[..header_end];
+    let header_text = String::from_utf8_lossy(header_bytes);
+    let mut lines = header_text.split("\r\n");
+    let Some(request_line) = lines.next() else {
+        write_http_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            "application/json",
+            br#"{"error":"empty HTTP request"}"#,
+            &[],
+        )
+        .await?;
+        return Ok(());
+    };
+    let mut req_parts = request_line.split_whitespace();
+    let method = req_parts.next().unwrap_or("");
+    let raw_target = req_parts.next().unwrap_or("");
+    let path = raw_target.split('?').next().unwrap_or(raw_target);
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut origin_header: Option<String> = None;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            let name_lc = name.trim().to_ascii_lowercase();
+            let val_trim = val.trim();
+            match name_lc.as_str() {
+                "content-length" => {
+                    if let Ok(len) = val_trim.parse::<usize>() {
+                        content_length = Some(len);
+                    }
+                }
+                "transfer-encoding" => {
+                    if val_trim.to_ascii_lowercase().contains("chunked") {
+                        is_chunked = true;
+                    }
+                }
+                "origin" => {
+                    origin_header = Some(val_trim.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(origin) = origin_header.as_deref() {
+        if !is_loopback_origin(origin) {
+            write_http_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                "application/json",
+                br#"{"error":"forbidden non-loopback Origin header"}"#,
+                &[],
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+
+    let body_start = header_end + 4;
+    let mut body = buf[body_start..].to_vec();
+
+    if method.eq_ignore_ascii_case("GET") && path == "/health" {
+        let payload = serde_json::to_vec(&json!({
+            "ok": true,
+            "transport": "streamable_http",
+            "protocol": SUPPORTED_PROTOCOL_VERSION,
+        }))?;
+        write_http_response(&mut stream, 200, "OK", "application/json", &payload, &[]).await?;
+        return Ok(());
+    }
+
+    if path == "/mcp" && method.eq_ignore_ascii_case("OPTIONS") {
+        write_http_response(
+            &mut stream,
+            204,
+            "No Content",
+            "text/plain",
+            b"",
+            &[("Allow", "POST, OPTIONS")],
+        )
+        .await?;
+        return Ok(());
+    }
+
+    if path != "/mcp" {
+        write_http_response(
+            &mut stream,
+            404,
+            "Not Found",
+            "application/json",
+            br#"{"error":"not found"}"#,
+            &[],
+        )
+        .await?;
+        return Ok(());
+    }
+
+    if !method.eq_ignore_ascii_case("POST") {
+        write_http_response(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            "application/json",
+            br#"{"error":"method not allowed; use POST /mcp"}"#,
+            &[("Allow", "POST, OPTIONS")],
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let body_bytes = if is_chunked {
+        match read_chunked_body(&mut stream, body).await {
+            Ok(b) => b,
+            Err(msg) => {
+                let err = serde_json::to_vec(&json!({"error": msg}))?;
+                write_http_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    &err,
+                    &[],
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+    } else if let Some(expected) = content_length {
+        if expected > MAX_HTTP_BODY_BYTES {
+            write_http_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "application/json",
+                br#"{"error":"request body too large"}"#,
+                &[],
+            )
+            .await?;
+            return Ok(());
+        }
+        while body.len() < expected {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(expected);
+        body
+    } else {
+        body
+    };
+
+    let parsed: Value = match serde_json::from_slice(&body_bytes) {
+        Ok(v) => v,
+        Err(err) => {
+            let mut err_resp = jsonrpc_error(
+                Value::Null,
+                JSONRPC_PARSE_ERROR,
+                format!("JSON parse error: {err}"),
+            );
+            redact_mcp_value(&mut err_resp, ctx.config.openalex_api_key.as_deref());
+            let payload = serde_json::to_vec(&err_resp)?;
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "application/json",
+                &payload,
+                &[("MCP-Protocol-Version", SUPPORTED_PROTOCOL_VERSION)],
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    if let Value::Array(batch) = parsed {
+        let mut responses = Vec::new();
+        for item in batch {
+            if let Some(resp) = handle_mcp_request(item, &ctx).await {
+                responses.push(resp);
+            }
+        }
+        if responses.is_empty() {
+            write_http_response(
+                &mut stream,
+                202,
+                "Accepted",
+                "application/json",
+                b"",
+                &[("MCP-Protocol-Version", SUPPORTED_PROTOCOL_VERSION)],
+            )
+            .await?;
+        } else {
+            let payload = serde_json::to_vec(&Value::Array(responses))?;
+            write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                &payload,
+                &[("MCP-Protocol-Version", SUPPORTED_PROTOCOL_VERSION)],
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+
+    match handle_mcp_request(parsed, &ctx).await {
+        Some(resp) => {
+            let payload = serde_json::to_vec(&resp)?;
+            write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                &payload,
+                &[("MCP-Protocol-Version", SUPPORTED_PROTOCOL_VERSION)],
+            )
+            .await?;
+        }
+        None => {
+            write_http_response(
+                &mut stream,
+                202,
+                "Accepted",
+                "application/json",
+                b"",
+                &[("MCP-Protocol-Version", SUPPORTED_PROTOCOL_VERSION)],
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(origin) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let clean = host.trim_start_matches('[').trim_end_matches(']');
+    if clean.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    clean
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+async fn read_chunked_body(
+    stream: &mut TcpStream,
+    mut raw: Vec<u8>,
+) -> std::result::Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    let mut tmp = [0u8; 4096];
+    loop {
+        let line_end = loop {
+            if let Some(rel) = raw[cursor..].windows(2).position(|w| w == b"\r\n") {
+                break cursor + rel;
+            }
+            if raw.len() > MAX_HTTP_BODY_BYTES {
+                return Err("chunked request body too large".into());
+            }
+            let n = stream
+                .read(&mut tmp)
+                .await
+                .map_err(|e| format!("read error: {e}"))?;
+            if n == 0 {
+                return Err("unexpected EOF in chunked body".into());
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        };
+        let size_line = std::str::from_utf8(&raw[cursor..line_end])
+            .map_err(|_| "invalid chunk size header".to_string())?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("invalid chunk size `{size_hex}`"))?;
+        cursor = line_end + 2;
+        if size == 0 {
+            break;
+        }
+        if out.len().saturating_add(size) > MAX_HTTP_BODY_BYTES {
+            return Err("chunked request body exceeds limit".into());
+        }
+        while raw.len() < cursor + size + 2 {
+            let n = stream
+                .read(&mut tmp)
+                .await
+                .map_err(|e| format!("read error: {e}"))?;
+            if n == 0 {
+                return Err("unexpected EOF reading chunk payload".into());
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        }
+        out.extend_from_slice(&raw[cursor..cursor + size]);
+        cursor += size + 2;
+    }
+    Ok(out)
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+    extra_headers: &[(&str, &str)],
+) -> Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).await?;
+    if !body.is_empty() {
+        stream.write_all(body).await?;
+    }
+    stream.flush().await?;
+    Ok(())
+}
+
 /// Parse and handle one JSON-RPC 2.0 text line. Returns `None` for notifications.
 pub async fn handle_mcp_line(line: &str, ctx: &McpContext) -> Option<String> {
     let parsed: Value = match serde_json::from_str(line) {
@@ -403,7 +866,7 @@ async fn handle_tools_call(
         "export_citations" => tool_export_citations(&args, ctx).await,
         "export_paperforge" => tool_export_paperforge(&args, ctx).await,
         "zotero_push" => tool_zotero_push(&args, ctx).await,
-        "schools" => tool_schools(&args),
+        "schools" => tool_schools(&args, ctx),
         "doctor" => tool_doctor(ctx).await,
         other => return Err((JSONRPC_METHOD_NOT_FOUND, format!("unknown tool: {other}"))),
     };
@@ -1008,7 +1471,8 @@ async fn tool_session_status(args: &Value, ctx: &McpContext) -> Result<Value> {
     let report = ctx.fetcher.session_status().await;
     let mut val = serde_json::to_value(report)?;
     if let Some(q) = args.get("school_query").and_then(|v| v.as_str()) {
-        let presets = institution::search_school_presets(Some(q));
+        let presets =
+            institution::search_school_presets_with_dir(Some(q), Some(&ctx.config.data_dir));
         if let Some(obj) = val.as_object_mut() {
             obj.insert("school_presets".into(), serde_json::to_value(presets)?);
         }
@@ -1385,9 +1849,9 @@ async fn tool_zotero_push(args: &Value, ctx: &McpContext) -> Result<Value> {
     }))
 }
 
-fn tool_schools(args: &Value) -> Result<Value> {
+fn tool_schools(args: &Value, ctx: &McpContext) -> Result<Value> {
     let query = args.get("query").and_then(|v| v.as_str());
-    let presets = institution::search_school_presets(query);
+    let presets = institution::search_school_presets_with_dir(query, Some(&ctx.config.data_dir));
     Ok(json!({
         "count": presets.len(),
         "presets": presets,
@@ -1398,6 +1862,10 @@ async fn tool_doctor(ctx: &McpContext) -> Result<Value> {
     let cfg = &ctx.config;
     let ledger_ok = Ledger::open(&cfg.ledger_path()).is_ok();
     let output_dir_ok = std::fs::create_dir_all(&cfg.output_dir).is_ok();
+    let browser_executable =
+        crate::browser::detect_browser_executable(cfg.browser_executable.as_deref());
+    let widget_path = crate::ui_server::native_widget_path();
+    let widget_available = crate::ui_server::native_widget_available();
     let institution = InstitutionClient::new(cfg)?;
     let webvpn_probe = if cfg.institution_enabled
         || cfg.institution_mode != "direct"
@@ -1444,6 +1912,10 @@ async fn tool_doctor(ctx: &McpContext) -> Result<Value> {
         "springer_key_configured": cfg.springer_api_key.is_some(),
         "browser_enabled": cfg.browser_enabled,
         "browser_feature_built": cfg!(feature = "browser"),
+        "browser_detected": browser_executable.is_some(),
+        "browser_executable": browser_executable,
+        "widget_available": widget_available,
+        "widget_path": widget_path,
         "institution_enabled": cfg.institution_enabled,
         "institution_mode": cfg.institution_mode,
         "institution_effective_mode": match institution.effective_mode() {
@@ -1985,5 +2457,145 @@ mod tests {
         assert_eq!(sc["synthesized_pdf_count"], 1);
         let manifest_path = PathBuf::from(sc["manifest_path"].as_str().unwrap());
         assert!(manifest_path.exists());
+    }
+
+    #[test]
+    fn loopback_addr_guard_rejects_external_interfaces() {
+        assert!(validate_loopback_addr("127.0.0.1:18739").is_ok());
+        assert!(validate_loopback_addr("localhost:18739").is_ok());
+        assert!(validate_loopback_addr("[::1]:18739").is_ok());
+        assert!(validate_loopback_addr("0.0.0.0:18739").is_err());
+        assert!(validate_loopback_addr("192.168.1.5:18739").is_err());
+        assert!(validate_loopback_addr("").is_err());
+    }
+
+    #[tokio::test]
+    async fn mcp_streamable_http_end_to_end() {
+        let (_dir, ctx) = test_ctx();
+        let ctx = Arc::new(ctx);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let server_cancel = cancel.clone();
+        let server_ctx = ctx.clone();
+        let server = tokio::spawn(async move {
+            serve_mcp_http_listener(listener, server_ctx, server_cancel)
+                .await
+                .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // 1. GET /health
+        let health = client.get(format!("{base}/health")).send().await.unwrap();
+        assert_eq!(health.status(), 200);
+        let health_json: Value = health.json().await.unwrap();
+        assert_eq!(health_json["ok"], true);
+        assert_eq!(health_json["transport"], "streamable_http");
+        assert_eq!(health_json["protocol"], "2024-11-05");
+
+        // 2. POST /mcp initialize
+        let init_resp = client
+            .post(format!("{base}/mcp"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2024-11-05" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init_resp.status(), 200);
+        let init_json: Value = init_resp.json().await.unwrap();
+        assert_eq!(init_json["id"], 1);
+        assert_eq!(
+            init_json["result"]["serverInfo"]["name"],
+            "paperforge-fetch"
+        );
+
+        // 3. POST /mcp notification -> 202 Accepted
+        let notif_resp = client
+            .post(format!("{base}/mcp"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(notif_resp.status(), 202);
+
+        // 4. POST /mcp tools/list + tools/call (schools & doctor)
+        let list_resp = client
+            .post(format!("{base}/mcp"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), 200);
+        let list_json: Value = list_resp.json().await.unwrap();
+        assert!(list_json["result"]["tools"].as_array().unwrap().len() >= 10);
+
+        let schools_resp = client
+            .post(format!("{base}/mcp"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "schools", "arguments": { "query": "ezproxy" } }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(schools_resp.status(), 200);
+        let schools_json: Value = schools_resp.json().await.unwrap();
+        assert_eq!(schools_json["result"]["isError"], false);
+        assert!(
+            schools_json["result"]["structuredContent"]["count"]
+                .as_u64()
+                .unwrap()
+                >= 1
+        );
+
+        let doctor_resp = client
+            .post(format!("{base}/mcp"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "doctor", "arguments": {} }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(doctor_resp.status(), 200);
+        let doctor_json: Value = doctor_resp.json().await.unwrap();
+        assert_eq!(
+            doctor_json["result"]["structuredContent"]["compliance_mode"],
+            "legal_only"
+        );
+
+        // 5. Reject non-loopback Origin header
+        let bad_origin = client
+            .post(format!("{base}/mcp"))
+            .header("Origin", "https://evil.example")
+            .json(&json!({"jsonrpc": "2.0", "id": 5, "method": "ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_origin.status(), 403);
+
+        // 6. Unknown path -> 404
+        let not_found = client.get(format!("{base}/nope")).send().await.unwrap();
+        assert_eq!(not_found.status(), 404);
+
+        cancel.cancel();
+        server.await.unwrap();
     }
 }

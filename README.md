@@ -1,42 +1,20 @@
 # PaperForge-fetch
 
-Standalone, entitlement-aware, fail-fast Rust full-text acquisition engine for **PaperForge** (built in a single native binary with zero Python/Node runtime required). Official external integration layer: [PaperForge-sdk](https://github.com/LLLin000/PaperForge-sdk) (Rust, protocol `0.1.0`); see [docs/SDK.md](docs/SDK.md) for the CLI/JSON contract and mandatory change rules. Combines 7-source federated search, universal `.xlsx`/`.bib`/`.ris`/CJK DOI ingestion, parallel OA/TDM/institutional routing, strict artifact verification, lossless JATS XML/HTML → searchable journal-typeset PDF synthesis, Zotero 10+ writeback, an embedded HTTP/SSE Floating HUD, and a native stdio MCP server — while strictly respecting copyright, institutional access boundaries, and honest telemetry.
+Standalone, entitlement-aware, fail-fast Rust full-text acquisition engine for **PaperForge** (built in a single native binary with zero Python/Node runtime required). Official external integration layer: [PaperForge-sdk](https://github.com/LLLin000/PaperForge-sdk) (Rust, protocol `0.1.0`); see [docs/SDK.md](docs/SDK.md) for the CLI/JSON contract and mandatory change rules. Combines 7-source federated search, universal `.xlsx`/`.bib`/`.ris`/CJK DOI ingestion, 100+ bilingual university WebVPN/CARSI/EZproxy presets, parallel OA/TDM/institutional routing, strict artifact verification, lossless JATS XML/HTML → searchable journal-typeset PDF synthesis, Zotero 10+ writeback, an embedded HTTP/SSE Floating HUD, and a native MCP server (`stdio` and loopback Streamable HTTP) — while strictly respecting copyright, institutional access boundaries, and honest telemetry.
 
-## Current release status (v0.1.0)
+## Current release status (v0.1.1)
 
-- **Repository**: `paperforge-fetch v0.1.0`, Rust 2021; official external boundary is
-  [PaperForge-sdk](https://github.com/LLLin000/PaperForge-sdk) / protocol `0.1.0`
-  ([docs/SDK.md](docs/SDK.md)).
-- **Build and automated checks** (Windows x64, local reproducible run):
-  - `cargo test --offline --tests`: **209 passed, 0 failed, 2 ignored** (170 unit + 39 integration + native NSH widget smoke tests)
-  - `cargo test --offline --tests --features browser`: **209 passed, 0 failed, 4 ignored**
-  - `cargo clippy --all-targets --features browser -- -D warnings` and `cargo fmt --check`:
-    clean; both enforced in CI
-  - Fresh-install coverage: `doctor --json` creates a missing nested `data_dir` and passes
-    `data_dir_ok` / `ledger_ok`; ledger open creates parent directories and propagates errors
-  - 1000-paper incremental checkpoint/restart soak test passes
-  - SDK `cargo test --offline`: **17 passed** (1 mapping unit + 10 adapter + 5 protocol +
-    1 real-binary contract with `PAPERFORGE_FETCH_BIN`)
-  - `cargo build --release --features browser` and `cargo build --release --manifest-path nsh-widget/Cargo.toml`
-    succeed; the manual-unlock prompt is rendered by the native NSH widget (`paperforge-widget.exe`)
-    and the browser feature is only needed for the publisher browser / optional Chrome HUD fallback
-- **Release validation** (fixed 60-DOI OA manifest, fresh state, browser/institution disabled,
-  45s harness timeout, **strict success = successful status + verified artifact + PDF on disk**):
-  **3 repeats = 180 runs, 131 verified results (72.8%, 95% CI 65.9%–78.8%)**, repeats
-  **43/46/42** (71.7% / 76.7% / 70.0%), **0 harness timeouts**, 2 internal `TIMEOUT` statuses,
-  all-sample P50 **3.88s**, P95 **9.58s**. Per-DOI: **41/60 always success, 14/60 always fail,
-  5/60 flapping; 46/60 (76.7%) succeeded at least once in 3 runs; 54/60 had stable status.**
-  Failure classes: `BLOCKED_BY_HOST` 29, `VERIFY_REJECTED` 13, `NEEDS_LOGIN` 4, `TIMEOUT` 2,
-  `NETWORK_ERROR` 1; 9 `VERIFY_REJECTED` rows still carry `manual_download.reason_kind=login_required`
-  (classification mismatch tracked in `status_manual_reason_crosstab`);
-  see `benchmarks/release-validation.json`.
-- **Core capabilities**: federated search; universal input parsing; streaming candidate
-  race with OpenAlex/Unpaywall/Europe PMC/NCBI/Springer/publisher-direct routes; strict
-  PDF/JATS identity and body verification; PMC PoW solve/retry; checkpointed batch
-  `JobManager`; shared cookie jar + persistent browser session vault; single-instance
-  manual-unlock prompt rendered by a native NSH (Native Shell) glass widget that is draggable,
-  auto-expands on hover, expands upward near the bottom edge, pins only via its pin button;
-  PaperForge bundle export/JATS→PDF rendering; MCP server.
+- **Repository**: `paperforge-fetch v0.1.1`, Rust 2021; official external boundary is
+  [PaperForge-sdk](https://github.com/LLLin000/PaperForge-sdk) (`v0.1.3` / protocol `0.1.0`,
+  [docs/SDK.md](docs/SDK.md)).
+- **Core capabilities**:
+  - Federated 7-source search (`search`) and universal input parsing (`.xlsx`, `.bib`, `.ris`, `.csv`, `.tsv`, `.jsonl`, DOIs including CJK/full-width forms, PMIDs, PMCIDs, arXiv IDs).
+  - **197 built-in university gateway presets** (`schools [QUERY] [--json]`) covering WRD WebVPN, CARSI, Shibboleth, and EZproxy with bilingual Chinese/English/abbreviation search and optional `<data_dir>/schools.json` overrides.
+  - True incremental line-by-line `--jsonl` streaming on `fetch` and `batch`, plus `--cancel-stdin` (graceful shutdown & browser/widget cleanup with exit code `130`) and `--no-config` (`PAPERFORGE_FETCH_NO_CONFIG=1`) for isolated CI/SDK runs.
+  - Strict PDF/JATS identity and body verification; consistent status/remediation classification; PMC PoW solve/retry; checkpointed batch `JobManager`; shared cookie jar + persistent browser session vault.
+  - Single-instance manual-unlock prompt rendered by a native NSH glass widget on Windows (`paperforge-widget.exe`, bilingual Chinese/English via `PAPERFORGE_WIDGET_LANG=zh|en` or OS locale) with automatic HTML prompt fallback when the widget binary is absent.
+  - PaperForge bundle export (`export-paperforge`, reusing serialized `PaperResult` `.jsonl` directly without re-fetching) and standalone JATS/HTML→PDF rendering (`render-pdf`).
+  - Native zero-dependency MCP server supporting both `stdio` (`mcp`) and loopback Streamable HTTP (`mcp --http [127.0.0.1:18739]`).
 - **Reliability boundaries**: network success depends on institution entitlement, publisher
   anti-bot behavior, API keys and publisher changes. The engine is designed to never turn
   a challenge, login page, empty JATS body or first-page preview into a successful result;
@@ -48,38 +26,65 @@ Standalone, entitlement-aware, fail-fast Rust full-text acquisition engine for *
   the current user's DPAPI key (legacy plaintext files still load on first read); on
   other platforms it is a local file protected by directory permissions. Do not share `data_dir`,
   logs, or exported MCP/SDK metadata. API keys/cookies are never emitted in stdout JSON.
+  Chrome sandboxing stays enabled by default (opt-in `PAPERFORGE_FETCH_BROWSER_NO_SANDBOX=1`
+  only for containerized Linux environments).
 - **Verification docs**: [benchmarks/](benchmarks/) contains reproducible harnesses and
   historical raw results; live-network results are environment-dependent and must be
-  re-measured on the target campus network. CI workflow: `.github/workflows/ci.yml`.
+  re-measured on the target campus network. Cross-platform CI workflow: `.github/workflows/ci.yml`.
+
+## Installation
+
+Install from GitHub Releases (with automatic local Cargo fallback inside a clone):
+
+```powershell
+# Windows (installs paperforge-fetch.exe + paperforge-widget.exe into ~/.local/bin)
+.\scripts\install.ps1
+# Or force a local release build from source:
+.\scripts\install.ps1 -FromSource -AddToPath
+```
+
+```bash
+# macOS / Linux
+./scripts/install.sh
+# Or build locally from source:
+./scripts/install.sh --from-source
+```
 
 ## Quickstart
 
 ```powershell
-# Build release binary + native NSH manual prompt widget
+# Build release binary + native NSH manual prompt widget (Windows)
 cargo build --release --features browser
 cargo build --release --manifest-path nsh-widget/Cargo.toml
 Copy-Item nsh-widget\target\release\paperforge-widget.exe target\release\paperforge-widget.exe
 
-# 0. Interactive first-run setup, school presets, and diagnostics
+# 0. Interactive first-run setup (on TTY), school preset search (100+ universities), and diagnostics
 .\target\release\paperforge-fetch.exe init
 .\target\release\paperforge-fetch.exe schools ezproxy
-.\target\release\paperforge-fetch.exe doctor
+.\target\release\paperforge-fetch.exe schools 浙大
+.\target\release\paperforge-fetch.exe doctor --json
 
 # 1. Start the long-lived daemon + Floating HUD (127.0.0.1:18737 / :18738)
 .\target\release\paperforge-fetch.exe daemon --listen 127.0.0.1:18737 --ui-port 18738 --hud
 
-# 2. Federated OA search & direct batch acquisition from .xlsx / .bib / .ris / DOIs
+# 2. Federated OA search & streaming / batch acquisition from .xlsx / .bib / .ris / DOIs
 .\target\release\paperforge-fetch.exe search "rotator cuff tendon" --oa --limit 10
+.\target\release\paperforge-fetch.exe fetch 10.1371/journal.pone.0000308 --jsonl --cancel-stdin
 .\target\release\paperforge-fetch.exe batch --use-daemon --institution --ensure-pdf --input-file papers.xlsx --report-dir ./out/reports
 
 # 3. Synthesize a standalone journal-typeset PDF & export a PaperForge import bundle
+#    (reuses serialized PaperResult .jsonl directly without re-fetching)
 .\target\release\paperforge-fetch.exe render-pdf article.xml --out article_journal.pdf
 .\target\release\paperforge-fetch.exe export-paperforge --input results.jsonl --output-dir ./paperforge-bundle
 
-# 4. Run native stdio MCP server (for Claude Code / Cursor / Antigravity / Codex)
+# 4. Run native MCP server (stdio default, or loopback Streamable HTTP)
 .\target\release\paperforge-fetch.exe mcp
+.\target\release\paperforge-fetch.exe mcp --http 127.0.0.1:18739
 
-# 5. Inspect session vault (zero secrets) or shut down daemon & managed browsers cleanly
+# 5. Isolated CI/SDK invocation (ignores saved ~/.paperforge-fetch/config.env)
+.\target\release\paperforge-fetch.exe --no-config doctor --json
+
+# 6. Inspect session vault (zero secrets) or shut down daemon & managed browsers cleanly
 .\target\release\paperforge-fetch.exe sessions --daemon-addr 127.0.0.1:18737
 .\target\release\paperforge-fetch.exe shutdown --daemon-addr 127.0.0.1:18737
 ```
