@@ -34,14 +34,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-pub const DEFAULT_WEBVPN_BASE: &str = "https://webvpn.zju.edu.cn";
+pub const DEFAULT_WEBVPN_BASE: &str = "";
 pub const DEFAULT_REWRITE_KEY: &str = "wrdvpnisthebest!";
 pub const DEFAULT_LOGIN_KEY: &str = "wrdvpnisawesome!";
 pub const TICKET_PREFIX: &str = VAULT_TICKET_PREFIX;
 const PUBLISHER_WEBVPN_BLOCK_TTL: Duration = Duration::from_secs(1800);
+const EMBEDDED_SCHOOLS_JSON: &str = include_str!("../data/schools.json");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,16 +88,18 @@ impl WebVpnUrlStyle {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WebVpnKind {
     /// Sangfor WRD/Wengine WebVPN (ZJU and many Chinese universities).
     Wrd,
     /// EZproxy `login?url=` or `{host_dashed}` host-rewrite deployments.
+    #[serde(rename = "ezproxy", alias = "ez_proxy")]
     EzProxy,
     /// CARSI / Shibboleth SAML WAYFless institutional federation.
     Carsi,
     /// OpenAthens / generic Shibboleth WAYF institutional SSO.
+    #[serde(alias = "openathens")]
     Shibboleth,
     /// Generic prefix/query template with `{base}`, `{url}`, `{url_encoded}`, `{host}`, `{host_dashed}`.
     Custom,
@@ -124,6 +127,10 @@ impl WebVpnKind {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Curated school gateway preset (zero passwords stored).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SchoolPreset {
@@ -137,89 +144,217 @@ pub struct SchoolPreset {
     pub carsi_idp: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chinese_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub province: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite_iv: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_url: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub verified: bool,
 }
 
-/// Return built-in multi-school presets and filter by optional search query.
+static BUILTIN_SCHOOLS: OnceLock<Vec<SchoolPreset>> = OnceLock::new();
+
+/// Return the embedded built-in multi-school preset catalog (`data/schools.json`).
+pub fn builtin_school_presets() -> &'static [SchoolPreset] {
+    BUILTIN_SCHOOLS.get_or_init(|| {
+        serde_json::from_str::<Vec<SchoolPreset>>(EMBEDDED_SCHOOLS_JSON)
+            .expect("embedded data/schools.json must be valid JSON")
+    })
+}
+
+/// Parse a user override `schools.json` file (accepts either a JSON array or `{"schools": [...]}`).
+fn load_user_school_overrides(data_dir: &Path) -> Vec<SchoolPreset> {
+    let path = data_dir.join("schools.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    if let Ok(list) = serde_json::from_str::<Vec<SchoolPreset>>(&raw) {
+        return list;
+    }
+    #[derive(Deserialize)]
+    struct Wrapped {
+        schools: Vec<SchoolPreset>,
+    }
+    match serde_json::from_str::<Wrapped>(&raw) {
+        Ok(wrapped) => wrapped.schools,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "ignoring malformed user schools.json override"
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// Load built-in presets merged with optional user overrides from `<data_dir>/schools.json`.
+///
+/// User entries with the same case-insensitive `id` replace the built-in entry;
+/// new user entries are appended.
+pub fn load_school_presets(data_dir: Option<&Path>) -> Vec<SchoolPreset> {
+    let mut merged = builtin_school_presets().to_vec();
+    let Some(dir) = data_dir else {
+        return merged;
+    };
+    let overrides = load_user_school_overrides(dir);
+    for custom in overrides {
+        let custom_id = custom.id.trim().to_ascii_lowercase();
+        if custom_id.is_empty() {
+            continue;
+        }
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|p| p.id.trim().to_ascii_lowercase() == custom_id)
+        {
+            *existing = custom;
+        } else {
+            merged.push(custom);
+        }
+    }
+    merged
+}
+
+fn kind_rank(kind: WebVpnKind) -> u8 {
+    match kind {
+        WebVpnKind::Wrd => 0,
+        WebVpnKind::Carsi => 1,
+        WebVpnKind::EzProxy => 2,
+        WebVpnKind::Shibboleth => 3,
+        WebVpnKind::Custom => 4,
+    }
+}
+
+fn preset_matches_token(p: &SchoolPreset, token: &str) -> bool {
+    if p.id.to_lowercase().contains(token)
+        || p.name.to_lowercase().contains(token)
+        || p.webvpn_base.to_lowercase().contains(token)
+        || p.kind.as_str().contains(token)
+    {
+        return true;
+    }
+    if p.chinese_name
+        .as_deref()
+        .is_some_and(|cn| cn.to_lowercase().contains(token))
+    {
+        return true;
+    }
+    if p.aliases.iter().any(|a| a.to_lowercase().contains(token)) {
+        return true;
+    }
+    if p.carsi_idp
+        .as_deref()
+        .is_some_and(|v| v.to_lowercase().contains(token))
+    {
+        return true;
+    }
+    if p.template
+        .as_deref()
+        .is_some_and(|v| v.to_lowercase().contains(token))
+    {
+        return true;
+    }
+    if p.country
+        .as_deref()
+        .is_some_and(|v| v.to_lowercase().contains(token))
+    {
+        return true;
+    }
+    if p.province
+        .as_deref()
+        .is_some_and(|v| v.to_lowercase().contains(token))
+    {
+        return true;
+    }
+    false
+}
+
+fn score_school_preset(p: &SchoolPreset, q: &str) -> Option<u8> {
+    let id_l = p.id.to_lowercase();
+    if id_l == q {
+        return Some(0);
+    }
+    if p.chinese_name
+        .as_deref()
+        .is_some_and(|cn| cn.to_lowercase() == q)
+        || p.aliases.iter().any(|a| a.to_lowercase() == q)
+    {
+        return Some(1);
+    }
+    if id_l.starts_with(&format!("{q}-")) {
+        return Some(2);
+    }
+    if p.kind.as_str() == q
+        || p.country.as_deref().is_some_and(|c| c.to_lowercase() == q)
+        || p.province
+            .as_deref()
+            .is_some_and(|prov| prov.to_lowercase() == q)
+    {
+        return Some(3);
+    }
+    if p.name.to_lowercase().starts_with(q)
+        || p.chinese_name
+            .as_deref()
+            .is_some_and(|cn| cn.to_lowercase().starts_with(q))
+        || p.aliases.iter().any(|a| a.to_lowercase().starts_with(q))
+        || id_l.starts_with(q)
+    {
+        return Some(4);
+    }
+    if preset_matches_token(p, q) {
+        return Some(5);
+    }
+    let tokens: Vec<&str> = q.split_whitespace().filter(|t| !t.is_empty()).collect();
+    if tokens.len() > 1 && tokens.iter().all(|tok| preset_matches_token(p, tok)) {
+        return Some(6);
+    }
+    None
+}
+
+/// Return built-in multi-school presets and filter by optional bilingual search query.
 pub fn search_school_presets(query: Option<&str>) -> Vec<SchoolPreset> {
-    let presets = vec![
-        SchoolPreset {
-            id: "zju".into(),
-            name: "Zhejiang University (ZJU WebVPN)".into(),
-            kind: WebVpnKind::Wrd,
-            webvpn_base: "https://webvpn.zju.edu.cn".into(),
-            template: None,
-            carsi_idp: Some("https://idp.zju.edu.cn/idp/shibboleth".into()),
-            url_style: Some("plain".into()),
-        },
-        SchoolPreset {
-            id: "zju-carsi".into(),
-            name: "Zhejiang University (CARSI Shibboleth)".into(),
-            kind: WebVpnKind::Carsi,
-            webvpn_base: "https://idp.zju.edu.cn".into(),
-            template: None,
-            carsi_idp: Some("https://idp.zju.edu.cn/idp/shibboleth".into()),
-            url_style: None,
-        },
-        SchoolPreset {
-            id: "thu-wrd".into(),
-            name: "Tsinghua University (WRD WebVPN)".into(),
-            kind: WebVpnKind::Wrd,
-            webvpn_base: "https://webvpn.tsinghua.edu.cn".into(),
-            template: None,
-            carsi_idp: Some("https://idp.tsinghua.edu.cn/idp/shibboleth".into()),
-            url_style: Some("plain".into()),
-        },
-        SchoolPreset {
-            id: "pku-carsi".into(),
-            name: "Peking University (CARSI)".into(),
-            kind: WebVpnKind::Carsi,
-            webvpn_base: "https://idp.pku.edu.cn".into(),
-            template: None,
-            carsi_idp: Some("https://idp.pku.edu.cn/idp/shibboleth".into()),
-            url_style: None,
-        },
-        SchoolPreset {
-            id: "sjtu-wrd".into(),
-            name: "Shanghai Jiao Tong University (WRD WebVPN)".into(),
-            kind: WebVpnKind::Wrd,
-            webvpn_base: "https://wvpn.sjtu.edu.cn".into(),
-            template: None,
-            carsi_idp: None,
-            url_style: Some("plain".into()),
-        },
-        SchoolPreset {
-            id: "ezproxy-login".into(),
-            name: "Generic EZproxy (login?url=)".into(),
-            kind: WebVpnKind::EzProxy,
-            webvpn_base: "https://ezproxy.example.edu".into(),
-            template: Some("{base}/login?url={url_encoded}".into()),
-            carsi_idp: None,
-            url_style: None,
-        },
-        SchoolPreset {
-            id: "ezproxy-dashed".into(),
-            name: "Generic EZproxy ({host_dashed})".into(),
-            kind: WebVpnKind::EzProxy,
-            webvpn_base: "https://ezproxy.example.edu".into(),
-            template: Some("https://{host_dashed}.ezproxy.example.edu{path}".into()),
-            carsi_idp: None,
-            url_style: None,
-        },
-    ];
+    search_school_presets_with_dir(query, None)
+}
+
+/// Return built-in multi-school presets merged with optional `<data_dir>/schools.json`
+/// overrides, filtered and ranked by an optional bilingual query (Chinese name,
+/// pinyin/abbr alias, English name, domain, country/province, or gateway kind).
+pub fn search_school_presets_with_dir(
+    query: Option<&str>,
+    data_dir: Option<&Path>,
+) -> Vec<SchoolPreset> {
+    let presets = load_school_presets(data_dir);
     let Some(q) = query
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
     else {
         return presets;
     };
-    presets
+    let mut scored: Vec<(u8, bool, u8, usize, SchoolPreset)> = presets
         .into_iter()
-        .filter(|p| {
-            p.id.to_ascii_lowercase().contains(&q)
-                || p.name.to_ascii_lowercase().contains(&q)
-                || p.webvpn_base.to_ascii_lowercase().contains(&q)
+        .enumerate()
+        .filter_map(|(idx, p)| {
+            let score = score_school_preset(&p, &q)?;
+            let unverified_rank = !p.verified;
+            let k_rank = kind_rank(p.kind);
+            Some((score, unverified_rank, k_rank, idx, p))
         })
-        .collect()
+        .collect();
+    scored.sort_by_key(|(score, unverified, k_rank, idx, _)| (*score, *unverified, *k_rank, *idx));
+    scored.into_iter().map(|(_, _, _, _, p)| p).collect()
 }
 
 /// Build a CARSI / Shibboleth WAYFless institutional SSO initiation URL for
@@ -347,6 +482,7 @@ pub struct InstitutionClient {
     webvpn_host: String,
     kind: WebVpnKind,
     rewrite_key: String,
+    rewrite_iv: Option<String>,
     url_style: WebVpnUrlStyle,
     template: Option<String>,
     login_url: Option<String>,
@@ -387,13 +523,18 @@ impl InstitutionClient {
         vault: Arc<SessionVault>,
     ) -> Result<Self> {
         let config = Arc::new(config.clone());
-        let webvpn_base = config.webvpn_base.trim_end_matches('/').to_string();
-        let base_url = url::Url::parse(&webvpn_base)
-            .map_err(|e| FetchError::Config(format!("invalid WebVPN base URL: {e}")))?;
-        let webvpn_host = base_url
-            .host_str()
-            .ok_or_else(|| FetchError::Config("WebVPN base URL has no host".into()))?
-            .to_ascii_lowercase();
+        let webvpn_base = config.webvpn_base.trim().trim_end_matches('/').to_string();
+        let (base_url, webvpn_host) = if webvpn_base.is_empty() {
+            (None, String::new())
+        } else {
+            let parsed = url::Url::parse(&webvpn_base)
+                .map_err(|e| FetchError::Config(format!("invalid WebVPN base URL: {e}")))?;
+            let host = parsed
+                .host_str()
+                .ok_or_else(|| FetchError::Config("WebVPN base URL has no host".into()))?
+                .to_ascii_lowercase();
+            (Some(parsed), host)
+        };
         let kind = WebVpnKind::parse(&config.webvpn_kind);
         if kind == WebVpnKind::Wrd && webvpn_host == "vpn.zju.edu.cn" {
             return Err(FetchError::Config(
@@ -410,6 +551,7 @@ impl InstitutionClient {
             .clone()
             .unwrap_or_else(|| default_school_name(&webvpn_host));
         let rewrite_key = config.webvpn_rewrite_key.clone();
+        let rewrite_iv = config.webvpn_rewrite_iv.clone();
         let url_style = WebVpnUrlStyle::parse(&config.webvpn_url_style);
         let template = config.webvpn_template.clone();
         let login_url = config.webvpn_login_url.clone();
@@ -425,7 +567,7 @@ impl InstitutionClient {
             cookie_name_override.as_deref(),
             &vault,
             &jar,
-            &base_url,
+            base_url.as_ref(),
         );
         vault.populate_cookie_jar(&jar);
         let http = build_institution_http(&config, &jar)?;
@@ -439,6 +581,7 @@ impl InstitutionClient {
             webvpn_host,
             kind,
             rewrite_key,
+            rewrite_iv,
             url_style,
             template,
             login_url,
@@ -496,11 +639,24 @@ impl InstitutionClient {
         }
     }
 
+    pub fn is_webvpn_configured(&self) -> bool {
+        !self.webvpn_base.is_empty()
+    }
+
+    fn is_gateway_configured(&self) -> bool {
+        self.is_webvpn_configured()
+            || (matches!(self.kind, WebVpnKind::Carsi | WebVpnKind::Shibboleth)
+                && (self.config.carsi_idp.is_some() || self.config.shibboleth_wayf.is_some()))
+    }
+
     pub fn effective_mode(&self) -> InstitutionMode {
         let state = self.auth_snapshot();
         match self.requested_mode {
             InstitutionMode::Auto => {
-                if self.has_credentials(&state) && state.session_valid != Some(false) {
+                if self.is_gateway_configured()
+                    && self.has_credentials(&state)
+                    && state.session_valid != Some(false)
+                {
                     InstitutionMode::WebVpn
                 } else {
                     InstitutionMode::Direct
@@ -534,6 +690,7 @@ impl InstitutionClient {
     pub fn webvpn_ready(&self) -> bool {
         let state = self.auth_snapshot();
         self.requested_mode != InstitutionMode::Direct
+            && self.is_gateway_configured()
             && self.has_credentials(&state)
             && state.session_valid != Some(false)
     }
@@ -657,13 +814,30 @@ impl InstitutionClient {
 
     pub fn rewrite_url(&self, real_url: &str) -> Result<String> {
         match self.kind {
-            WebVpnKind::Wrd => rewrite_url(
-                real_url,
-                &self.webvpn_base,
-                &self.rewrite_key,
-                self.url_style,
-            ),
+            WebVpnKind::Wrd => {
+                if self.webvpn_base.is_empty() {
+                    return Err(FetchError::Config(
+                        "WebVPN base URL is not configured; run `paperforge-fetch init --school <query>` or set PAPERFORGE_FETCH_WEBVPN_BASE".into(),
+                    ));
+                }
+                let iv = self
+                    .rewrite_iv
+                    .as_deref()
+                    .unwrap_or(self.rewrite_key.as_str());
+                rewrite_url_with_iv(
+                    real_url,
+                    &self.webvpn_base,
+                    &self.rewrite_key,
+                    iv,
+                    self.url_style,
+                )
+            }
             WebVpnKind::EzProxy | WebVpnKind::Custom => {
+                if self.webvpn_base.is_empty() {
+                    return Err(FetchError::Config(
+                        "WebVPN base URL is not configured; run `paperforge-fetch init --school <query>` or set PAPERFORGE_FETCH_WEBVPN_BASE".into(),
+                    ));
+                }
                 let template =
                     self.template
                         .as_deref()
@@ -683,7 +857,12 @@ impl InstitutionClient {
                         .carsi_idp
                         .as_deref()
                         .or(self.config.shibboleth_wayf.as_deref())
-                        .unwrap_or(&self.webvpn_base);
+                        .or_else(|| (!self.webvpn_base.is_empty()).then_some(self.webvpn_base.as_str()))
+                        .ok_or_else(|| {
+                            FetchError::Config(
+                                "CARSI/Shibboleth IdP is not configured; run `paperforge-fetch init --school <query>` or set PAPERFORGE_FETCH_CARSI_IDP".into(),
+                            )
+                        })?;
                     carsi_wayfless_url(real_url, idp)
                 }
             }
@@ -714,8 +893,14 @@ impl InstitutionClient {
     /// without restarting the daemon.
     pub async fn reload_auth(&self) -> Result<bool> {
         let _ = self.vault.reload();
-        let base_url = url::Url::parse(&self.webvpn_base)
-            .map_err(|e| FetchError::Config(format!("invalid WebVPN base URL: {e}")))?;
+        let base_url = if self.webvpn_base.is_empty() {
+            None
+        } else {
+            Some(
+                url::Url::parse(&self.webvpn_base)
+                    .map_err(|e| FetchError::Config(format!("invalid WebVPN base URL: {e}")))?,
+            )
+        };
         let state = load_auth_state(
             &self.config,
             &self.school_id,
@@ -724,7 +909,7 @@ impl InstitutionClient {
             self.cookie_name_override.as_deref(),
             &self.vault,
             &self.jar,
-            &base_url,
+            base_url.as_ref(),
         );
         self.vault.populate_cookie_jar(&self.jar);
         let present = self.has_credentials(&state);
@@ -760,9 +945,13 @@ impl InstitutionClient {
         if !vault_changed && current == previous {
             return false;
         }
-        let base_url = match url::Url::parse(&self.webvpn_base) {
-            Ok(u) => u,
-            Err(_) => return false,
+        let base_url = if self.webvpn_base.is_empty() {
+            None
+        } else {
+            match url::Url::parse(&self.webvpn_base) {
+                Ok(u) => Some(u),
+                Err(_) => return false,
+            }
         };
         let state = load_auth_state(
             &self.config,
@@ -772,7 +961,7 @@ impl InstitutionClient {
             self.cookie_name_override.as_deref(),
             &self.vault,
             &self.jar,
-            &base_url,
+            base_url.as_ref(),
         );
         self.vault.populate_cookie_jar(&self.jar);
         let present = self.has_credentials(&state);
@@ -827,7 +1016,7 @@ impl InstitutionClient {
                 state: state.to_string(),
                 valid: session_valid,
                 cookie_count: self.auth_snapshot().cookies.len(),
-                base_url: Some(self.webvpn_base.clone()),
+                base_url: (!self.webvpn_base.is_empty()).then(|| self.webvpn_base.clone()),
                 updated_at_ms: Some(crate::events::now_ms()),
                 message: message.map(ToString::to_string),
             });
@@ -850,6 +1039,8 @@ impl InstitutionClient {
         let valid = self.session_valid();
         let webvpn_state = if self.requested_mode == InstitutionMode::Direct {
             "direct_only"
+        } else if !self.is_gateway_configured() && !ticket_present {
+            "unconfigured"
         } else if !ticket_present {
             "missing"
         } else if valid == Some(false) {
@@ -879,7 +1070,7 @@ impl InstitutionClient {
             state: webvpn_state.to_string(),
             valid,
             cookie_count: self.auth_snapshot().cookies.len(),
-            base_url: Some(self.webvpn_base.clone()),
+            base_url: (!self.webvpn_base.is_empty()).then(|| self.webvpn_base.clone()),
             updated_at_ms: Some(crate::events::now_ms()),
             message: None,
         });
@@ -969,15 +1160,23 @@ impl InstitutionClient {
     }
 
     pub fn login_url(&self) -> String {
-        self.login_url
-            .clone()
-            .unwrap_or_else(|| format!("{}/login", self.webvpn_base.trim_end_matches('/')))
+        self.login_url.clone().unwrap_or_else(|| {
+            if self.webvpn_base.is_empty() {
+                String::new()
+            } else {
+                format!("{}/login", self.webvpn_base.trim_end_matches('/'))
+            }
+        })
     }
 
     pub fn probe_url(&self) -> String {
-        self.probe_url
-            .clone()
-            .unwrap_or_else(|| format!("{}/", self.webvpn_base.trim_end_matches('/')))
+        self.probe_url.clone().unwrap_or_else(|| {
+            if self.webvpn_base.is_empty() {
+                String::new()
+            } else {
+                format!("{}/", self.webvpn_base.trim_end_matches('/'))
+            }
+        })
     }
 
     /// On-demand, single-flight one-shot WebVPN login integrated directly into
@@ -1029,6 +1228,21 @@ impl InstitutionClient {
                 status: None,
                 final_url: None,
                 message: Some("direct campus mode (WebVPN not active)".to_string()),
+            };
+        }
+        if !self.is_gateway_configured() {
+            return WebVpnProbe {
+                webvpn_base: base,
+                mode: mode.to_string(),
+                ticket_present: self.ticket_present(),
+                reachable: false,
+                session_valid: false,
+                status: None,
+                final_url: None,
+                message: Some(
+                    "WebVPN is not configured; run `paperforge-fetch init --school <query>` or set PAPERFORGE_FETCH_WEBVPN_BASE"
+                        .to_string(),
+                ),
             };
         }
         if !self.ticket_present() {
@@ -1230,20 +1444,36 @@ impl InstitutionClient {
 
 fn default_school_id(host: &str) -> String {
     let lower = host.trim().to_ascii_lowercase();
-    if lower == "webvpn.zju.edu.cn" {
-        "zju".to_string()
-    } else {
-        lower
+    if lower.is_empty() {
+        return "unconfigured".to_string();
     }
+    if let Some(preset) = builtin_school_presets().iter().find(|p| {
+        url::Url::parse(&p.webvpn_base)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .as_deref()
+            == Some(lower.as_str())
+    }) {
+        return preset.id.clone();
+    }
+    lower
 }
 
 fn default_school_name(host: &str) -> String {
     let lower = host.trim().to_ascii_lowercase();
-    if lower == "webvpn.zju.edu.cn" {
-        "Zhejiang University (ZJU WebVPN)".to_string()
-    } else {
-        lower
+    if lower.is_empty() {
+        return "Unconfigured Institution".to_string();
     }
+    if let Some(preset) = builtin_school_presets().iter().find(|p| {
+        url::Url::parse(&p.webvpn_base)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .as_deref()
+            == Some(lower.as_str())
+    }) {
+        return preset.name.clone();
+    }
+    lower
 }
 
 fn normalize_host(raw: &str) -> String {
@@ -1368,26 +1598,33 @@ fn load_auth_state(
     cookie_name_override: Option<&str>,
     vault: &SessionVault,
     jar: &Arc<reqwest::cookie::Jar>,
-    base_url: &url::Url,
+    base_url: Option<&url::Url>,
 ) -> AuthState {
     let fallback_ticket_name = cookie_name_override
         .map(ToString::to_string)
         .or_else(|| env_nonempty("PAPERFORGE_FETCH_WEBVPN_COOKIE_NAME"))
-        .unwrap_or_else(|| format!("{}{}", TICKET_PREFIX, host.replace('.', "_")));
+        .unwrap_or_else(|| {
+            if host.is_empty() {
+                format!("{TICKET_PREFIX}default")
+            } else {
+                format!("{}{}", TICKET_PREFIX, host.replace('.', "_"))
+            }
+        });
 
     let mut cookies: Vec<SavedCookie> = Vec::new();
     if let Some(ticket) = env_nonempty("PAPERFORGE_FETCH_WEBVPN_TICKET") {
+        let domain = (!host.is_empty()).then(|| host.to_string());
         cookies.push(SavedCookie::simple(
             fallback_ticket_name.clone(),
             ticket,
-            Some(host.to_string()),
+            domain.clone(),
             Some("/".to_string()),
         ));
         if let Some(route) = env_nonempty("PAPERFORGE_FETCH_WEBVPN_ROUTE") {
             cookies.push(SavedCookie::simple(
                 "route",
                 route,
-                Some(host.to_string()),
+                domain,
                 Some("/".to_string()),
             ));
         }
@@ -1400,7 +1637,7 @@ fn load_auth_state(
         let from_vault = vault.school_cookies(school_id);
         if !from_vault.is_empty() {
             cookies = from_vault;
-        } else {
+        } else if !host.is_empty() {
             cookies = vault.school_cookies(host);
         }
     }
@@ -1428,27 +1665,29 @@ fn load_auth_state(
         .find(|c| c.name == "route")
         .map(|c| c.value.clone());
 
-    let secure = if base_url.scheme() == "https" {
-        "; Secure"
-    } else {
-        ""
-    };
-    for cookie in &cookies {
-        if cookie.name.trim().is_empty() {
-            continue;
+    if let Some(base_url) = base_url {
+        let secure = if base_url.scheme() == "https" {
+            "; Secure"
+        } else {
+            ""
+        };
+        for cookie in &cookies {
+            if cookie.name.trim().is_empty() {
+                continue;
+            }
+            let domain = cookie
+                .domain
+                .as_deref()
+                .map(|d| d.trim_start_matches('.'))
+                .filter(|d| !d.is_empty())
+                .unwrap_or(host);
+            let path = cookie.path.as_deref().unwrap_or("/");
+            let line = format!(
+                "{}={}; Domain={}; Path={}{}",
+                cookie.name, cookie.value, domain, path, secure
+            );
+            jar.add_cookie_str(&line, base_url);
         }
-        let domain = cookie
-            .domain
-            .as_deref()
-            .map(|d| d.trim_start_matches('.'))
-            .filter(|d| !d.is_empty())
-            .unwrap_or(host);
-        let path = cookie.path.as_deref().unwrap_or("/");
-        let line = format!(
-            "{}={}; Domain={}; Path={}{}",
-            cookie.name, cookie.value, domain, path, secure
-        );
-        jar.add_cookie_str(&line, base_url);
     }
 
     AuthState {
@@ -1626,7 +1865,12 @@ pub async fn interactive_webvpn_login_with_vault(
     use chromiumoxide::cdp::browser_protocol::page::{EventFrameNavigated, EventLoadEventFired};
     use futures_util::StreamExt;
 
-    let base = config.webvpn_base.trim_end_matches('/').to_string();
+    let base = config.webvpn_base.trim().trim_end_matches('/').to_string();
+    if base.is_empty() {
+        return Err(FetchError::Config(
+            "WebVPN base URL is not configured; run `paperforge-fetch init --school <query>` or set PAPERFORGE_FETCH_WEBVPN_BASE".into(),
+        ));
+    }
     let webvpn_host = url::Url::parse(&base)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
@@ -1863,12 +2107,27 @@ fn aes128_cfb_encrypt(key: &[u8], iv: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub fn encode_host(host: &str, key: &str) -> Result<String> {
+    encode_host_with_iv(host, key, key)
+}
+
+pub fn encode_host_with_iv(host: &str, key: &str, iv: &str) -> Result<String> {
     let key_bytes = key.as_bytes();
-    let cipher = aes128_cfb_encrypt(key_bytes, key_bytes, host.to_ascii_lowercase().as_bytes())?;
-    Ok(format!("{}{}", hex::encode(key_bytes), hex::encode(cipher)))
+    let iv_bytes = iv.as_bytes();
+    let cipher = aes128_cfb_encrypt(key_bytes, iv_bytes, host.to_ascii_lowercase().as_bytes())?;
+    Ok(format!("{}{}", hex::encode(iv_bytes), hex::encode(cipher)))
 }
 
 pub fn rewrite_url(real_url: &str, base: &str, key: &str, style: WebVpnUrlStyle) -> Result<String> {
+    rewrite_url_with_iv(real_url, base, key, key, style)
+}
+
+pub fn rewrite_url_with_iv(
+    real_url: &str,
+    base: &str,
+    key: &str,
+    iv: &str,
+    style: WebVpnUrlStyle,
+) -> Result<String> {
     let parsed = url::Url::parse(real_url)?;
     let host = parsed
         .host_str()
@@ -1883,7 +2142,7 @@ pub fn rewrite_url(real_url: &str, base: &str, key: &str, style: WebVpnUrlStyle)
     }
     let scheme = parsed.scheme();
     let port = parsed.port().map(|p| format!("-{p}")).unwrap_or_default();
-    let encoded = encode_host(&host, key)?;
+    let encoded = encode_host_with_iv(&host, key, iv)?;
     let mut out = format!(
         "{}/{}{}/{}{}",
         base_trimmed,
@@ -2007,6 +2266,7 @@ mod tests {
         .unwrap();
         let mut config = Config::default();
         config.data_dir = dir.path().to_path_buf();
+        config.webvpn_base = "https://webvpn.zju.edu.cn".into();
         config.webvpn_ticket_file = Some(file);
         config.institution_enabled = true;
         config.institution_mode = "auto".into();
@@ -2048,6 +2308,7 @@ mod tests {
         let file = dir.path().join("webvpn.json");
         let mut config = Config::default();
         config.data_dir = dir.path().to_path_buf();
+        config.webvpn_base = "https://webvpn.example.edu".into();
         config.webvpn_ticket_file = Some(file.clone());
         config.institution_enabled = true;
         config.institution_mode = "auto".into();
@@ -2108,6 +2369,7 @@ mod tests {
         .unwrap();
         let mut config = Config::default();
         config.data_dir = dir.path().to_path_buf();
+        config.webvpn_base = "https://webvpn.zju.edu.cn".into();
         config.webvpn_ticket_file = Some(file);
         config.institution_enabled = true;
         let client = InstitutionClient::new(&config).unwrap();
@@ -2141,5 +2403,18 @@ mod tests {
         assert!(carsi_url.contains("entityID=https%3A%2F%2Fidp.zju.edu.cn"));
 
         assert!(!search_school_presets(Some("zju")).is_empty());
+    }
+
+    #[test]
+    fn default_config_does_not_hardcode_zju() {
+        let cfg = Config::default();
+        assert!(cfg.webvpn_base.is_empty());
+        let client = InstitutionClient::new(&cfg).expect("unconfigured client constructs cleanly");
+        assert!(!client.is_webvpn_configured());
+        assert!(!client.webvpn_ready());
+        assert_eq!(client.effective_mode(), InstitutionMode::Direct);
+        assert!(client
+            .rewrite_url("https://www.nature.com/articles/1")
+            .is_err());
     }
 }

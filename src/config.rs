@@ -40,9 +40,10 @@ pub struct Config {
     pub institution_enabled: bool,
     pub institution_mode: String,
     pub webvpn_base: String,
-    /// `wrd` (Sangfor WRD), `ezproxy`, or `custom` template.
+    /// `wrd` (Sangfor WRD), `ezproxy`, `carsi`, `shibboleth`, or `custom` template.
     pub webvpn_kind: String,
     pub webvpn_rewrite_key: String,
+    pub webvpn_rewrite_iv: Option<String>,
     pub webvpn_login_key: String,
     pub webvpn_url_style: String,
     pub webvpn_template: Option<String>,
@@ -120,9 +121,10 @@ impl Default for Config {
             browser_idle_timeout: Duration::from_secs(30),
             institution_enabled: false,
             institution_mode: "auto".to_string(),
-            webvpn_base: "https://webvpn.zju.edu.cn".to_string(),
+            webvpn_base: String::new(),
             webvpn_kind: "wrd".to_string(),
             webvpn_rewrite_key: "wrdvpnisthebest!".to_string(),
+            webvpn_rewrite_iv: None,
             webvpn_login_key: "wrdvpnisawesome!".to_string(),
             webvpn_url_style: "plain".to_string(),
             webvpn_template: None,
@@ -272,6 +274,9 @@ impl Config {
         if let Some(v) = env_nonempty("PAPERFORGE_FETCH_WEBVPN_REWRITE_KEY") {
             cfg.webvpn_rewrite_key = v;
         }
+        if let Some(v) = env_nonempty("PAPERFORGE_FETCH_WEBVPN_REWRITE_IV") {
+            cfg.webvpn_rewrite_iv = Some(v);
+        }
         if let Some(v) = env_nonempty("PAPERFORGE_FETCH_WEBVPN_LOGIN_KEY") {
             cfg.webvpn_login_key = v;
         }
@@ -355,6 +360,31 @@ impl Config {
         self.session_vault_file
             .clone()
             .unwrap_or_else(|| self.data_dir.join("session-vault.json"))
+    }
+
+    pub fn schools_override_path(&self) -> PathBuf {
+        self.data_dir.join("schools.json")
+    }
+
+    /// Apply a `SchoolPreset` onto this configuration (never stores passwords).
+    pub fn apply_school_preset(&mut self, preset: &crate::institution::SchoolPreset) {
+        self.institution_enabled = true;
+        self.school_id = Some(preset.id.clone());
+        self.school_name = Some(preset.name.clone());
+        self.webvpn_base = preset.webvpn_base.trim_end_matches('/').to_string();
+        self.webvpn_kind = preset.kind.as_str().to_string();
+        self.webvpn_template = preset.template.clone();
+        self.carsi_idp = preset.carsi_idp.clone();
+        self.webvpn_url_style = preset
+            .url_style
+            .clone()
+            .unwrap_or_else(|| "plain".to_string());
+        self.webvpn_rewrite_key = preset
+            .rewrite_key
+            .clone()
+            .unwrap_or_else(|| crate::institution::DEFAULT_REWRITE_KEY.to_string());
+        self.webvpn_rewrite_iv = preset.rewrite_iv.clone();
+        self.webvpn_login_url = preset.login_url.clone();
     }
 }
 

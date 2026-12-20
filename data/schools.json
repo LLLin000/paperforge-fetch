@@ -1,0 +1,3059 @@
+[
+  {
+    "id": "zju",
+    "name": "Zhejiang University (ZJU WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.zju.edu.cn",
+    "carsi_idp": "https://idp.zju.edu.cn/idp/shibboleth",
+    "url_style": "plain",
+    "chinese_name": "浙江大学",
+    "aliases": [
+      "zju",
+      "zhejiang",
+      "浙大",
+      "浙江大学"
+    ],
+    "country": "CN",
+    "province": "浙江",
+    "verified": true
+  },
+  {
+    "id": "zju-carsi",
+    "name": "Zhejiang University (CARSI Shibboleth)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.zju.edu.cn",
+    "carsi_idp": "https://idp.zju.edu.cn/idp/shibboleth",
+    "chinese_name": "浙江大学",
+    "aliases": [
+      "zju",
+      "zhejiang",
+      "浙大",
+      "浙江大学",
+      "zju-carsi"
+    ],
+    "country": "CN",
+    "province": "浙江",
+    "verified": true
+  },
+  {
+    "id": "thu-wrd",
+    "name": "Tsinghua University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.tsinghua.edu.cn",
+    "carsi_idp": "https://idp.tsinghua.edu.cn/idp/shibboleth",
+    "url_style": "plain",
+    "chinese_name": "清华大学",
+    "aliases": [
+      "thu",
+      "tsinghua",
+      "清华",
+      "清华大学"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "thu-carsi",
+    "name": "Tsinghua University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.tsinghua.edu.cn",
+    "carsi_idp": "https://idp.tsinghua.edu.cn/idp/shibboleth",
+    "chinese_name": "清华大学",
+    "aliases": [
+      "thu",
+      "tsinghua",
+      "清华",
+      "清华大学"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "pku-wrd",
+    "name": "Peking University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://wpn.pku.edu.cn",
+    "carsi_idp": "https://idp.pku.edu.cn/idp/shibboleth",
+    "url_style": "plain",
+    "chinese_name": "北京大学",
+    "aliases": [
+      "pku",
+      "peking",
+      "beida",
+      "北大",
+      "北京大学"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "pku-carsi",
+    "name": "Peking University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.pku.edu.cn",
+    "carsi_idp": "https://idp.pku.edu.cn/idp/shibboleth",
+    "chinese_name": "北京大学",
+    "aliases": [
+      "pku",
+      "peking",
+      "beida",
+      "北大",
+      "北京大学"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "sjtu-wrd",
+    "name": "Shanghai Jiao Tong University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://wvpn.sjtu.edu.cn",
+    "carsi_idp": "https://jaccount.sjtu.edu.cn/idp/shibboleth",
+    "url_style": "plain",
+    "chinese_name": "上海交通大学",
+    "aliases": [
+      "sjtu",
+      "上交",
+      "交大",
+      "上海交大",
+      "上海交通大学"
+    ],
+    "country": "CN",
+    "province": "上海",
+    "verified": true
+  },
+  {
+    "id": "sjtu-carsi",
+    "name": "Shanghai Jiao Tong University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://jaccount.sjtu.edu.cn",
+    "carsi_idp": "https://jaccount.sjtu.edu.cn/idp/shibboleth",
+    "chinese_name": "上海交通大学",
+    "aliases": [
+      "sjtu",
+      "上交",
+      "交大",
+      "上海交大",
+      "上海交通大学"
+    ],
+    "country": "CN",
+    "province": "上海",
+    "verified": true
+  },
+  {
+    "id": "fdu-wrd",
+    "name": "Fudan University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.fudan.edu.cn",
+    "carsi_idp": "https://idpfudan.fudan.edu.cn/idp/shibboleth",
+    "url_style": "plain",
+    "chinese_name": "复旦大学",
+    "aliases": [
+      "fdu",
+      "fudan",
+      "复旦",
+      "复旦大学"
+    ],
+    "country": "CN",
+    "province": "上海",
+    "verified": true
+  },
+  {
+    "id": "fdu-carsi",
+    "name": "Fudan University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idpfudan.fudan.edu.cn",
+    "carsi_idp": "https://idpfudan.fudan.edu.cn/idp/shibboleth",
+    "chinese_name": "复旦大学",
+    "aliases": [
+      "fdu",
+      "fudan",
+      "复旦",
+      "复旦大学"
+    ],
+    "country": "CN",
+    "province": "上海",
+    "verified": true
+  },
+  {
+    "id": "pumc-wrd",
+    "name": "Peking Union Medical College / CAMS (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.cams.cn",
+    "url_style": "plain",
+    "chinese_name": "北京协和医学院",
+    "aliases": [
+      "pumc",
+      "cams",
+      "协和",
+      "协和医学院",
+      "北京协和医学院",
+      "中国医学科学院"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "scu-wrd",
+    "name": "Sichuan University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.scu.edu.cn",
+    "carsi_idp": "https://idp.scu.edu.cn/idp/shibboleth",
+    "url_style": "plain",
+    "chinese_name": "四川大学",
+    "aliases": [
+      "scu",
+      "sichuan",
+      "川大",
+      "四川大学",
+      "华西"
+    ],
+    "country": "CN",
+    "province": "四川",
+    "verified": true
+  },
+  {
+    "id": "ucas-wrd",
+    "name": "University of Chinese Academy of Sciences / NSL (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.las.ac.cn",
+    "url_style": "plain",
+    "chinese_name": "中国科学院大学",
+    "aliases": [
+      "ucas",
+      "cas",
+      "las",
+      "国科大",
+      "中科院",
+      "中国科学院大学",
+      "中国科学院文献情报中心"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "ustc-wrd",
+    "name": "University of Science and Technology of China (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://wvpn.ustc.edu.cn",
+    "carsi_idp": "https://idp.ustc.edu.cn/idp/shibboleth",
+    "url_style": "plain",
+    "chinese_name": "中国科学技术大学",
+    "aliases": [
+      "ustc",
+      "中科大",
+      "中国科大",
+      "科大"
+    ],
+    "country": "CN",
+    "province": "安徽",
+    "verified": true
+  },
+  {
+    "id": "wnmc-wrd",
+    "name": "Wannan Medical College (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.wnmc.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "皖南医学院",
+    "aliases": [
+      "wnmc",
+      "皖医"
+    ],
+    "country": "CN",
+    "province": "安徽",
+    "verified": true
+  },
+  {
+    "id": "hfut-wrd",
+    "name": "Hefei University of Technology (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.hfut.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "合肥工业大学",
+    "aliases": [
+      "hfut",
+      "合工大"
+    ],
+    "country": "CN",
+    "province": "安徽",
+    "verified": true
+  },
+  {
+    "id": "tlu-wrd",
+    "name": "Tongling University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.tlu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "铜陵学院",
+    "aliases": [
+      "tlu"
+    ],
+    "country": "CN",
+    "province": "安徽",
+    "verified": true
+  },
+  {
+    "id": "wxc-wrd",
+    "name": "West Anhui University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.wxc.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "皖西学院",
+    "aliases": [
+      "wxc"
+    ],
+    "country": "CN",
+    "province": "安徽",
+    "verified": true
+  },
+  {
+    "id": "fynu-wrd",
+    "name": "Fuyang Normal University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.fynu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "阜阳师范大学",
+    "aliases": [
+      "fynu",
+      "阜阳师大"
+    ],
+    "country": "CN",
+    "province": "安徽",
+    "verified": true
+  },
+  {
+    "id": "ahmu-wrd",
+    "name": "Anhui Medical University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.ahmu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "安徽医科大学",
+    "aliases": [
+      "ahmu",
+      "安医大",
+      "安医"
+    ],
+    "country": "CN",
+    "province": "安徽",
+    "verified": true
+  },
+  {
+    "id": "ahu-wrd",
+    "name": "Anhui University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://wvpn.ahu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "安徽大学",
+    "aliases": [
+      "ahu",
+      "安大"
+    ],
+    "country": "CN",
+    "province": "安徽",
+    "verified": true
+  },
+  {
+    "id": "ahut-wrd",
+    "name": "Anhui University of Technology (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://vpncas.ahut.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "安徽工业大学",
+    "aliases": [
+      "ahut",
+      "安工大"
+    ],
+    "country": "CN",
+    "province": "安徽",
+    "verified": true
+  },
+  {
+    "id": "bua-wrd",
+    "name": "Beijing University of Agriculture (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.bua.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "北京农学院",
+    "aliases": [
+      "bua",
+      "北农"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "bfsu-wrd",
+    "name": "Beijing Foreign Studies University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.bfsu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "北京外国语大学",
+    "aliases": [
+      "bfsu",
+      "北外"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "ruc-wrd",
+    "name": "Renmin University of China (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.ruc.edu.cn",
+    "carsi_idp": "https://idp.ruc.edu.cn/idp/shibboleth",
+    "url_style": "plain",
+    "chinese_name": "中国人民大学",
+    "aliases": [
+      "ruc",
+      "renmin",
+      "人大"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "bupt-wrd",
+    "name": "Beijing University of Posts and Telecommunications (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.bupt.edu.cn",
+    "carsi_idp": "https://idp.bupt.edu.cn/idp/shibboleth",
+    "url_style": "plain",
+    "chinese_name": "北京邮电大学",
+    "aliases": [
+      "bupt",
+      "北邮"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "bipt-wrd",
+    "name": "Beijing Institute of Petrochemical Technology (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.bipt.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "北京石油化工学院",
+    "aliases": [
+      "bipt"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "bnu-wrd",
+    "name": "Beijing Normal University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://onevpn.bnu.edu.cn",
+    "carsi_idp": "https://idp.bnu.edu.cn/idp/shibboleth",
+    "url_style": "plain",
+    "chinese_name": "北京师范大学",
+    "aliases": [
+      "bnu",
+      "北师大",
+      "北师"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "bit-wrd",
+    "name": "Beijing Institute of Technology (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.bit.edu.cn",
+    "carsi_idp": "https://idp.bit.edu.cn/idp/shibboleth",
+    "url_style": "plain",
+    "chinese_name": "北京理工大学",
+    "aliases": [
+      "bit",
+      "北理工",
+      "北理"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "buaa-wrd",
+    "name": "Beihang University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://d.buaa.edu.cn",
+    "carsi_idp": "https://idp.buaa.edu.cn/idp/shibboleth",
+    "url_style": "plain",
+    "chinese_name": "北京航空航天大学",
+    "aliases": [
+      "buaa",
+      "beihang",
+      "北航"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "buct-wrd",
+    "name": "Beijing University of Chemical Technology (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://w.buct.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "北京化工大学",
+    "aliases": [
+      "buct",
+      "北化"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "bucea-wrd",
+    "name": "Beijing University of Civil Engineering and Architecture (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.bucea.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "北京建筑大学",
+    "aliases": [
+      "bucea",
+      "北建大"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "cyu-wrd",
+    "name": "China Youth University of Political Studies (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.cyu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "中国青年政治学院",
+    "aliases": [
+      "cyu",
+      "中青院"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "cuc-wrd",
+    "name": "Communication University of China (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.cuc.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "中国传媒大学",
+    "aliases": [
+      "cuc",
+      "中传"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "bjut-wrd",
+    "name": "Beijing University of Technology (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.bjut.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "北京工业大学",
+    "aliases": [
+      "bjut",
+      "北工大"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "ppsuc-wrd",
+    "name": "People's Public Security University of China (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.ppsuc.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "中国人民公安大学",
+    "aliases": [
+      "ppsuc",
+      "公大"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "ustb-wrd",
+    "name": "University of Science and Technology Beijing (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://n.ustb.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "北京科技大学（校园网内不可用）",
+    "aliases": [
+      "ustb",
+      "北科大",
+      "北京科技大学"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "ustb-lib-wrd",
+    "name": "University of Science and Technology Beijing Library (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://elib.ustb.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "北京科技大学（图书馆/校园网内可用）",
+    "aliases": [
+      "ustb-lib",
+      "北科大图书馆",
+      "北京科技大学"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "ncepu-wrd",
+    "name": "North China Electric Power University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://myvpn.ncepu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "华北电力大学",
+    "aliases": [
+      "ncepu",
+      "华电"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "bucm-wrd",
+    "name": "Beijing University of Chinese Medicine (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.bucm.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "北京中医药大学",
+    "aliases": [
+      "bucm",
+      "北中医"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "xmu-wrd",
+    "name": "Xiamen University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.xmu.edu.cn",
+    "carsi_idp": "https://idp.xmu.edu.cn/idp/shibboleth",
+    "url_style": "plain",
+    "chinese_name": "厦门大学",
+    "aliases": [
+      "xmu",
+      "xiamen",
+      "厦大"
+    ],
+    "country": "CN",
+    "province": "福建",
+    "verified": true
+  },
+  {
+    "id": "fzu-wrd",
+    "name": "Fuzhou University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.fzu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "福州大学",
+    "aliases": [
+      "fzu",
+      "福大"
+    ],
+    "country": "CN",
+    "province": "福建",
+    "verified": true
+  },
+  {
+    "id": "gsupl-wrd",
+    "name": "Gansu University of Political Science and Law (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.gsupl.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "甘肃政法大学",
+    "aliases": [
+      "gsupl"
+    ],
+    "country": "CN",
+    "province": "甘肃",
+    "verified": true
+  },
+  {
+    "id": "gsau-wrd",
+    "name": "Gansu Agricultural University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.gsau.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "甘肃农业大学",
+    "aliases": [
+      "gsau",
+      "甘农大"
+    ],
+    "country": "CN",
+    "province": "甘肃",
+    "verified": true
+  },
+  {
+    "id": "nwnu-wrd",
+    "name": "Northwest Normal University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.nwnu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "西北师范大学",
+    "aliases": [
+      "nwnu",
+      "西北师大"
+    ],
+    "country": "CN",
+    "province": "甘肃",
+    "verified": true
+  },
+  {
+    "id": "lzit-wrd",
+    "name": "Lanzhou Institute of Technology (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.lzit.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "兰州工业学院",
+    "aliases": [
+      "lzit"
+    ],
+    "country": "CN",
+    "province": "甘肃",
+    "verified": true
+  },
+  {
+    "id": "lzu-wrd",
+    "name": "Lanzhou University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://vpnx.lzu.edu.cn",
+    "carsi_idp": "https://idp.lzu.edu.cn/idp/shibboleth",
+    "url_style": "plain",
+    "chinese_name": "兰州大学",
+    "aliases": [
+      "lzu",
+      "lanzhou",
+      "兰大"
+    ],
+    "country": "CN",
+    "province": "甘肃",
+    "verified": true
+  },
+  {
+    "id": "gzhmu-wrd",
+    "name": "Guangzhou Medical University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.gzhmu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "广州医科大学",
+    "aliases": [
+      "gzhmu",
+      "广医",
+      "广医大"
+    ],
+    "country": "CN",
+    "province": "广东",
+    "verified": true
+  },
+  {
+    "id": "zqu-wrd",
+    "name": "Zhaoqing University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.zqu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "肇庆学院",
+    "aliases": [
+      "zqu"
+    ],
+    "country": "CN",
+    "province": "广东",
+    "verified": true,
+    "rewrite_key": "a#08w3%r8*4GkTcH",
+    "rewrite_iv": "4&0TB20Ujm%mvT.K"
+  },
+  {
+    "id": "gzhu-wrd",
+    "name": "Guangzhou University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.gzhu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "广州大学",
+    "aliases": [
+      "gzhu",
+      "广大"
+    ],
+    "country": "CN",
+    "province": "广东",
+    "verified": true
+  },
+  {
+    "id": "hstc-wrd",
+    "name": "Hanshan Normal University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.hstc.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "韩山师范学院",
+    "aliases": [
+      "hstc"
+    ],
+    "country": "CN",
+    "province": "广东",
+    "verified": true
+  },
+  {
+    "id": "gdou-wrd",
+    "name": "Guangdong Ocean University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.gdou.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "广东海洋大学",
+    "aliases": [
+      "gdou",
+      "广海大"
+    ],
+    "country": "CN",
+    "province": "广东",
+    "verified": true
+  },
+  {
+    "id": "lingnan-wrd",
+    "name": "Lingnan Normal University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://csvpn.lingnan.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "岭南师范学院",
+    "aliases": [
+      "lingnan",
+      "岭师"
+    ],
+    "country": "CN",
+    "province": "广东",
+    "verified": true
+  },
+  {
+    "id": "guat-wrd",
+    "name": "Guilin University of Aerospace Technology (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.guat.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "桂林航天工业学院",
+    "aliases": [
+      "guat"
+    ],
+    "country": "CN",
+    "province": "广西",
+    "verified": true
+  },
+  {
+    "id": "hcnu-wrd",
+    "name": "Hechi University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.hcnu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "河池学院",
+    "aliases": [
+      "hcnu"
+    ],
+    "country": "CN",
+    "province": "广西",
+    "verified": true
+  },
+  {
+    "id": "hainanu-wrd",
+    "name": "Hainan University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.hainanu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "海南大学",
+    "aliases": [
+      "hainanu",
+      "海大",
+      "海南大学"
+    ],
+    "country": "CN",
+    "province": "海南",
+    "verified": true
+  },
+  {
+    "id": "hebuee-wrd",
+    "name": "Hebei University of Environmental Engineering (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.hebuee.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "河北环境工程学院",
+    "aliases": [
+      "hebuee"
+    ],
+    "country": "CN",
+    "province": "河北",
+    "verified": true
+  },
+  {
+    "id": "hebmu-wrd",
+    "name": "Hebei Medical University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.hebmu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "河北医科大学",
+    "aliases": [
+      "hebmu",
+      "河北医大"
+    ],
+    "country": "CN",
+    "province": "河北",
+    "verified": true
+  },
+  {
+    "id": "cppu-wrd",
+    "name": "China People's Police University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.cppu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "中国人民警察大学",
+    "aliases": [
+      "cppu"
+    ],
+    "country": "CN",
+    "province": "河北",
+    "verified": true
+  },
+  {
+    "id": "hgu-wrd",
+    "name": "Hebei GEO University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.hgu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "河北地质大学",
+    "aliases": [
+      "hgu"
+    ],
+    "country": "CN",
+    "province": "河北",
+    "verified": true
+  },
+  {
+    "id": "neuq-wrd",
+    "name": "Northeastern University at Qinhuangdao (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://vpn.neuq.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "东北大学秦皇岛分校",
+    "aliases": [
+      "neuq",
+      "东秦"
+    ],
+    "country": "CN",
+    "province": "河北",
+    "verified": true
+  },
+  {
+    "id": "hbu-wrd",
+    "name": "Hebei University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://v.hbu.cn",
+    "url_style": "plain",
+    "chinese_name": "河北大学",
+    "aliases": [
+      "hbu",
+      "河大"
+    ],
+    "country": "CN",
+    "province": "河北",
+    "verified": true
+  },
+  {
+    "id": "hebau-wrd",
+    "name": "Hebei Agricultural University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.hebau.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "河北农业大学",
+    "aliases": [
+      "hebau"
+    ],
+    "country": "CN",
+    "province": "河北",
+    "verified": true
+  },
+  {
+    "id": "hbiibe-wrd",
+    "name": "Hebei Vocational College of Foreign Trade and Economics (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://vpn.hbiibe.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "河北对外经贸职业学院",
+    "aliases": [
+      "hbiibe"
+    ],
+    "country": "CN",
+    "province": "河北",
+    "verified": true
+  },
+  {
+    "id": "sjzc-wrd",
+    "name": "Shijiazhuang University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://wvpn.sjzc.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "石家庄学院",
+    "aliases": [
+      "sjzc"
+    ],
+    "country": "CN",
+    "province": "河北",
+    "verified": true
+  },
+  {
+    "id": "lynu-wrd",
+    "name": "Luoyang Normal University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.lynu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "洛阳师范学院",
+    "aliases": [
+      "lynu"
+    ],
+    "country": "CN",
+    "province": "河南",
+    "verified": true
+  },
+  {
+    "id": "zzuli-wrd",
+    "name": "Zhengzhou University of Light Industry (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.zzuli.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "郑州轻工业大学",
+    "aliases": [
+      "zzuli",
+      "郑轻大"
+    ],
+    "country": "CN",
+    "province": "河南",
+    "verified": true
+  },
+  {
+    "id": "zua-wrd",
+    "name": "Zhengzhou University of Aeronautics (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.zua.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "郑州航空工业管理学院",
+    "aliases": [
+      "zua",
+      "郑航"
+    ],
+    "country": "CN",
+    "province": "河南",
+    "verified": true
+  },
+  {
+    "id": "hgnu-wrd",
+    "name": "Huanggang Normal University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.hgnu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "黄冈师范学院",
+    "aliases": [
+      "hgnu"
+    ],
+    "country": "CN",
+    "province": "湖北",
+    "verified": true
+  },
+  {
+    "id": "hjnu-wrd",
+    "name": "Hanjiang Normal University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.hjnu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "汉江师范学院",
+    "aliases": [
+      "hjnu"
+    ],
+    "country": "CN",
+    "province": "湖北",
+    "verified": true,
+    "rewrite_key": "snmp-agentcommun"
+  },
+  {
+    "id": "hbpa-wrd",
+    "name": "Hubei University of Police (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.hbpa.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "湖北警官学院",
+    "aliases": [
+      "hbpa"
+    ],
+    "country": "CN",
+    "province": "湖北",
+    "verified": true
+  },
+  {
+    "id": "whut-wrd",
+    "name": "Wuhan University of Technology (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.whut.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "武汉理工大学",
+    "aliases": [
+      "whut",
+      "武汉理工",
+      "武理工"
+    ],
+    "country": "CN",
+    "province": "湖北",
+    "verified": true
+  },
+  {
+    "id": "ccnu-wrd",
+    "name": "Central China Normal University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.ccnu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "华中师范大学",
+    "aliases": [
+      "ccnu",
+      "华师",
+      "华中师大"
+    ],
+    "country": "CN",
+    "province": "湖北",
+    "verified": true
+  },
+  {
+    "id": "hubu-wrd",
+    "name": "Hubei University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.hubu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "湖北大学",
+    "aliases": [
+      "hubu",
+      "湖大"
+    ],
+    "country": "CN",
+    "province": "湖北",
+    "verified": true
+  },
+  {
+    "id": "hnsyu-wrd",
+    "name": "Shaoyang University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.hnsyu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "邵阳学院",
+    "aliases": [
+      "hnsyu"
+    ],
+    "country": "CN",
+    "province": "湖南",
+    "verified": true
+  },
+  {
+    "id": "hnust-wrd",
+    "name": "Hunan University of Science and Technology (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.hnust.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "湖南科技大学",
+    "aliases": [
+      "hnust",
+      "湖科大"
+    ],
+    "country": "CN",
+    "province": "湖南",
+    "verified": true
+  },
+  {
+    "id": "hunau-wrd",
+    "name": "Hunan Agricultural University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.hunau.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "湖南农业大学",
+    "aliases": [
+      "hunau",
+      "湘农",
+      "湖南农大"
+    ],
+    "country": "CN",
+    "province": "湖南",
+    "verified": true,
+    "rewrite_key": "wwwvpnisthebest!"
+  },
+  {
+    "id": "jsu-wrd",
+    "name": "Jishou University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.jsu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "吉首大学",
+    "aliases": [
+      "jsu"
+    ],
+    "country": "CN",
+    "province": "湖南",
+    "verified": true
+  },
+  {
+    "id": "sdw-hunnu-wrd",
+    "name": "Shuda College of Hunan Normal University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.sdw.hunnu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "树达学院",
+    "aliases": [
+      "sdw",
+      "树达"
+    ],
+    "country": "CN",
+    "province": "湖南",
+    "verified": true
+  },
+  {
+    "id": "csust-wrd",
+    "name": "Changsha University of Science and Technology (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://vpn.csust.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "长沙理工大学",
+    "aliases": [
+      "csust",
+      "长理"
+    ],
+    "country": "CN",
+    "province": "湖南",
+    "verified": true,
+    "rewrite_key": "WRDvpnisthebest!"
+  },
+  {
+    "id": "hnjdzy-wrd",
+    "name": "Hunan Mechanical & Electrical Polytechnic (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.hnjdzy.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "湖南机电职业技术学院",
+    "aliases": [
+      "hnjdzy"
+    ],
+    "country": "CN",
+    "province": "湖南",
+    "verified": true
+  },
+  {
+    "id": "njust-wrd",
+    "name": "Nanjing University of Science and Technology (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.njust.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "南京理工大学",
+    "aliases": [
+      "njust",
+      "南理工"
+    ],
+    "country": "CN",
+    "province": "江苏",
+    "verified": true
+  },
+  {
+    "id": "njau-wrd",
+    "name": "Nanjing Agricultural University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.njau.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "南京农业大学",
+    "aliases": [
+      "njau",
+      "南农"
+    ],
+    "country": "CN",
+    "province": "江苏",
+    "verified": true
+  },
+  {
+    "id": "njit-wrd",
+    "name": "Nanjing Institute of Technology (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.njit.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "南京工程学院",
+    "aliases": [
+      "njit",
+      "南工程"
+    ],
+    "country": "CN",
+    "province": "江苏",
+    "verified": true
+  },
+  {
+    "id": "ujs-wrd",
+    "name": "Jiangsu University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.ujs.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "江苏大学",
+    "aliases": [
+      "ujs",
+      "江大"
+    ],
+    "country": "CN",
+    "province": "江苏",
+    "verified": true
+  },
+  {
+    "id": "hhu-wrd",
+    "name": "Hohai University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.hhu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "河海大学",
+    "aliases": [
+      "hhu",
+      "河海"
+    ],
+    "country": "CN",
+    "province": "江苏",
+    "verified": true
+  },
+  {
+    "id": "cwxu-wrd",
+    "name": "Wuxi University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.cwxu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "无锡学院",
+    "aliases": [
+      "cwxu"
+    ],
+    "country": "CN",
+    "province": "江苏",
+    "verified": true
+  },
+  {
+    "id": "szut-wrd",
+    "name": "Suzhou University of Technology (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.szut.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "苏州工学院",
+    "aliases": [
+      "szut"
+    ],
+    "country": "CN",
+    "province": "江苏",
+    "verified": true
+  },
+  {
+    "id": "szcu-wrd",
+    "name": "Suzhou City University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.szcu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "苏州城市学院",
+    "aliases": [
+      "szcu"
+    ],
+    "country": "CN",
+    "province": "江苏",
+    "verified": true
+  },
+  {
+    "id": "yzu-wrd",
+    "name": "Yangzhou University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.yzu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "扬州大学",
+    "aliases": [
+      "yzu",
+      "扬大"
+    ],
+    "country": "CN",
+    "province": "江苏",
+    "verified": true
+  },
+  {
+    "id": "jou-wrd",
+    "name": "Jiangsu Ocean University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.jou.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "江苏海洋大学",
+    "aliases": [
+      "jou"
+    ],
+    "country": "CN",
+    "province": "江苏",
+    "verified": true
+  },
+  {
+    "id": "tpxy-usts-wrd",
+    "name": "Tianping College of USTS (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.tpxy.usts.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "天平学院",
+    "aliases": [
+      "tpxy"
+    ],
+    "country": "CN",
+    "province": "江苏",
+    "verified": true
+  },
+  {
+    "id": "usts-wrd",
+    "name": "Suzhou University of Science and Technology (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.usts.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "苏州科技大学",
+    "aliases": [
+      "usts",
+      "苏科大"
+    ],
+    "country": "CN",
+    "province": "江苏",
+    "verified": true
+  },
+  {
+    "id": "cpu-wrd",
+    "name": "China Pharmaceutical University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.cpu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "中国药科大学",
+    "aliases": [
+      "cpu",
+      "中国药大",
+      "药大"
+    ],
+    "country": "CN",
+    "province": "江苏",
+    "verified": true
+  },
+  {
+    "id": "jlu-wrd",
+    "name": "Jilin University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.jlu.edu.cn",
+    "carsi_idp": "https://idp.jlu.edu.cn/idp/shibboleth",
+    "url_style": "plain",
+    "chinese_name": "吉林大学",
+    "aliases": [
+      "jlu",
+      "jilin",
+      "吉大"
+    ],
+    "country": "CN",
+    "province": "吉林",
+    "verified": true
+  },
+  {
+    "id": "ccrw-wrd",
+    "name": "Changchun Humanities and Sciences College (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.ccrw.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "长春人文学院",
+    "aliases": [
+      "ccrw"
+    ],
+    "country": "CN",
+    "province": "吉林",
+    "verified": true,
+    "rewrite_key": "pIS7w5FW3OabpG6k"
+  },
+  {
+    "id": "bhu-wrd",
+    "name": "Bohai University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.bhu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "渤海大学",
+    "aliases": [
+      "bhu",
+      "渤大"
+    ],
+    "country": "CN",
+    "province": "辽宁",
+    "verified": true
+  },
+  {
+    "id": "dlut-wrd",
+    "name": "Dalian University of Technology (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.dlut.edu.cn",
+    "carsi_idp": "https://idp.dlut.edu.cn/idp/shibboleth",
+    "url_style": "plain",
+    "chinese_name": "大连理工大学",
+    "aliases": [
+      "dlut",
+      "大工",
+      "大连理工"
+    ],
+    "country": "CN",
+    "province": "辽宁",
+    "verified": true,
+    "rewrite_key": "Wxzxvpn2023key@$"
+  },
+  {
+    "id": "sie-wrd",
+    "name": "Shenyang Institute of Engineering (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.sie.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "沈阳工程学院",
+    "aliases": [
+      "sie"
+    ],
+    "country": "CN",
+    "province": "辽宁",
+    "verified": true
+  },
+  {
+    "id": "dlpu-wrd",
+    "name": "Dalian Polytechnic University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.dlpu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "大连工业大学",
+    "aliases": [
+      "dlpu"
+    ],
+    "country": "CN",
+    "province": "辽宁",
+    "verified": true
+  },
+  {
+    "id": "syau-wrd",
+    "name": "Shenyang Agricultural University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.syau.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "沈阳农业大学",
+    "aliases": [
+      "syau",
+      "沈农"
+    ],
+    "country": "CN",
+    "province": "辽宁",
+    "verified": true
+  },
+  {
+    "id": "sjzu-wrd",
+    "name": "Shenyang Jianzhu University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.sjzu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "沈阳建筑大学",
+    "aliases": [
+      "sjzu",
+      "沈建"
+    ],
+    "country": "CN",
+    "province": "辽宁",
+    "verified": true
+  },
+  {
+    "id": "lntu-wrd",
+    "name": "Liaoning Technical University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.lntu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "辽宁工程技术大学",
+    "aliases": [
+      "lntu",
+      "辽工大"
+    ],
+    "country": "CN",
+    "province": "辽宁",
+    "verified": true
+  },
+  {
+    "id": "neu-wrd",
+    "name": "Northeastern University China (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.neu.edu.cn",
+    "carsi_idp": "https://idp.neu.edu.cn/idp/shibboleth",
+    "url_style": "plain",
+    "chinese_name": "东北大学",
+    "aliases": [
+      "neu",
+      "东北大学",
+      "东大"
+    ],
+    "country": "CN",
+    "province": "辽宁",
+    "verified": true,
+    "rewrite_key": "b0A58a69394ce73@"
+  },
+  {
+    "id": "nxu-wrd",
+    "name": "Ningxia University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.nxu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "宁夏大学",
+    "aliases": [
+      "nxu",
+      "宁大"
+    ],
+    "country": "CN",
+    "province": "宁夏",
+    "verified": true
+  },
+  {
+    "id": "swut-wrd",
+    "name": "Shandong Foreign Languages Vocational University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.swut.cn",
+    "url_style": "plain",
+    "chinese_name": "山东外国语职业技术大学",
+    "aliases": [
+      "swut"
+    ],
+    "country": "CN",
+    "province": "山东",
+    "verified": true
+  },
+  {
+    "id": "uzz-wrd",
+    "name": "Zaozhuang University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.uzz.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "枣庄学院",
+    "aliases": [
+      "uzz"
+    ],
+    "country": "CN",
+    "province": "山东",
+    "verified": true
+  },
+  {
+    "id": "ujn-wrd",
+    "name": "University of Jinan (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.ujn.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "济南大学",
+    "aliases": [
+      "ujn",
+      "济大"
+    ],
+    "country": "CN",
+    "province": "山东",
+    "verified": true
+  },
+  {
+    "id": "sdyu-wrd",
+    "name": "Shandong Youth University of Political Science (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.sdyu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "山东青年政治学院",
+    "aliases": [
+      "sdyu"
+    ],
+    "country": "CN",
+    "province": "山东",
+    "verified": true
+  },
+  {
+    "id": "sdust-wrd",
+    "name": "Shandong University of Science and Technology (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.sdust.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "山东科技大学",
+    "aliases": [
+      "sdust",
+      "山科",
+      "山科大"
+    ],
+    "country": "CN",
+    "province": "山东",
+    "verified": true
+  },
+  {
+    "id": "jnxy-wrd",
+    "name": "Jining University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.jnxy.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "济宁学院",
+    "aliases": [
+      "jnxy"
+    ],
+    "country": "CN",
+    "province": "山东",
+    "verified": true
+  },
+  {
+    "id": "sdipct-wrd",
+    "name": "Shandong Institute of Petroleum and Chemical Technology (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.sdipct.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "山东石油化工学院",
+    "aliases": [
+      "sdipct"
+    ],
+    "country": "CN",
+    "province": "山东",
+    "verified": true
+  },
+  {
+    "id": "sdufe-wrd",
+    "name": "Shandong University of Finance and Economics (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.sdufe.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "山东财经大学",
+    "aliases": [
+      "sdufe",
+      "山财"
+    ],
+    "country": "CN",
+    "province": "山东",
+    "verified": true
+  },
+  {
+    "id": "qdu-wrd",
+    "name": "Qingdao University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.qdu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "青岛大学",
+    "aliases": [
+      "qdu",
+      "青大"
+    ],
+    "country": "CN",
+    "province": "山东",
+    "verified": true
+  },
+  {
+    "id": "ytu-wrd",
+    "name": "Yantai University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.ytu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "烟台大学",
+    "aliases": [
+      "ytu",
+      "烟大"
+    ],
+    "country": "CN",
+    "province": "山东",
+    "verified": true
+  },
+  {
+    "id": "sdu-wrd",
+    "name": "Shandong University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.sdu.edu.cn",
+    "carsi_idp": "https://idp.sdu.edu.cn/idp/shibboleth",
+    "url_style": "plain",
+    "chinese_name": "山东大学",
+    "aliases": [
+      "sdu",
+      "shandong",
+      "山大"
+    ],
+    "country": "CN",
+    "province": "山东",
+    "verified": true
+  },
+  {
+    "id": "wfmc-wrd",
+    "name": "Shandong Second Medical University / Weifang Medical University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.wfmc.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "潍坊医学院",
+    "aliases": [
+      "wfmc",
+      "潍医",
+      "山东第二医科大学"
+    ],
+    "country": "CN",
+    "province": "山东",
+    "verified": true
+  },
+  {
+    "id": "qust-wrd",
+    "name": "Qingdao University of Science and Technology (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://wvpn.qust.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "青岛科技大学",
+    "aliases": [
+      "qust",
+      "青科大"
+    ],
+    "country": "CN",
+    "province": "山东",
+    "verified": true
+  },
+  {
+    "id": "shmtu-wrd",
+    "name": "Shanghai Maritime University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.shmtu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "上海海事大学",
+    "aliases": [
+      "shmtu",
+      "上海海事"
+    ],
+    "country": "CN",
+    "province": "上海",
+    "verified": true
+  },
+  {
+    "id": "dhu-wrd",
+    "name": "Donghua University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.dhu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "东华大学",
+    "aliases": [
+      "dhu",
+      "东华"
+    ],
+    "country": "CN",
+    "province": "上海",
+    "verified": true,
+    "rewrite_key": "DjPa!@#202211DhU"
+  },
+  {
+    "id": "sues-wrd",
+    "name": "Shanghai University of Engineering Science (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.sues.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "上海工程技术大学",
+    "aliases": [
+      "sues",
+      "上工程"
+    ],
+    "country": "CN",
+    "province": "上海",
+    "verified": true
+  },
+  {
+    "id": "shsmu-wrd",
+    "name": "Shanghai Jiao Tong University School of Medicine (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.shsmu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "上海交通大学医学院",
+    "aliases": [
+      "shsmu",
+      "上交医",
+      "交医",
+      "上海交大医学院"
+    ],
+    "country": "CN",
+    "province": "上海",
+    "verified": true
+  },
+  {
+    "id": "xaau-wrd",
+    "name": "Xi'an Aeronautical Institute (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.xaau.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "西安航空学院",
+    "aliases": [
+      "xaau"
+    ],
+    "country": "CN",
+    "province": "陕西",
+    "verified": true
+  },
+  {
+    "id": "xust-wrd",
+    "name": "Xi'an University of Science and Technology (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.xust.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "西安科技大学",
+    "aliases": [
+      "xust",
+      "西科大"
+    ],
+    "country": "CN",
+    "province": "陕西",
+    "verified": true
+  },
+  {
+    "id": "xjtu-wrd",
+    "name": "Xi'an Jiaotong University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.xjtu.edu.cn",
+    "carsi_idp": "https://idp.xjtu.edu.cn/idp/shibboleth",
+    "url_style": "plain",
+    "chinese_name": "西安交通大学",
+    "aliases": [
+      "xjtu",
+      "西交",
+      "西交大",
+      "西安交大"
+    ],
+    "country": "CN",
+    "province": "陕西",
+    "verified": true
+  },
+  {
+    "id": "xaufe-wrd",
+    "name": "Xi'an University of Finance and Economics (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.xaufe.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "西安财经大学",
+    "aliases": [
+      "xaufe",
+      "西财"
+    ],
+    "country": "CN",
+    "province": "陕西",
+    "verified": true
+  },
+  {
+    "id": "xaut-wrd",
+    "name": "Xi'an University of Technology (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.xaut.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "西安理工大学",
+    "aliases": [
+      "xaut",
+      "西理工"
+    ],
+    "country": "CN",
+    "province": "陕西",
+    "verified": true
+  },
+  {
+    "id": "xauat-wrd",
+    "name": "Xi'an University of Architecture and Technology (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.xauat.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "西安建筑科技大学",
+    "aliases": [
+      "xauat",
+      "西建大"
+    ],
+    "country": "CN",
+    "province": "陕西",
+    "verified": true
+  },
+  {
+    "id": "eurasia-wrd",
+    "name": "Xi'an Eurasia University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.eurasia.edu",
+    "url_style": "plain",
+    "chinese_name": "西安欧亚学院",
+    "aliases": [
+      "eurasia",
+      "欧亚学院"
+    ],
+    "country": "CN",
+    "province": "陕西",
+    "verified": true
+  },
+  {
+    "id": "nwu-wrd",
+    "name": "Northwest University China (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.nwu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "西北大学",
+    "aliases": [
+      "nwu",
+      "西大",
+      "西北大"
+    ],
+    "country": "CN",
+    "province": "陕西",
+    "verified": true
+  },
+  {
+    "id": "aku-wrd",
+    "name": "Ankang University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.aku.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "安康学院",
+    "aliases": [
+      "aku"
+    ],
+    "country": "CN",
+    "province": "陕西",
+    "verified": true
+  },
+  {
+    "id": "cwnu-wrd",
+    "name": "China West Normal University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.cwnu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "西华师范大学",
+    "aliases": [
+      "cwnu",
+      "西华师大"
+    ],
+    "country": "CN",
+    "province": "四川",
+    "verified": true
+  },
+  {
+    "id": "sicnu-wrd",
+    "name": "Sichuan Normal University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.sicnu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "四川师范大学",
+    "aliases": [
+      "sicnu",
+      "川师",
+      "川师大"
+    ],
+    "country": "CN",
+    "province": "四川",
+    "verified": true
+  },
+  {
+    "id": "scmc-wrd",
+    "name": "Sichuan University of Media and Communications (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.scmc.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "四川传媒学院",
+    "aliases": [
+      "scmc"
+    ],
+    "country": "CN",
+    "province": "四川",
+    "verified": true
+  },
+  {
+    "id": "uestc-wrd",
+    "name": "University of Electronic Science and Technology of China (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.uestc.edu.cn",
+    "carsi_idp": "https://idp.uestc.edu.cn/idp/shibboleth",
+    "url_style": "plain",
+    "chinese_name": "电子科技大学",
+    "aliases": [
+      "uestc",
+      "成电",
+      "电子科大"
+    ],
+    "country": "CN",
+    "province": "四川",
+    "verified": true
+  },
+  {
+    "id": "nankai-wrd",
+    "name": "Nankai University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.nankai.edu.cn",
+    "carsi_idp": "https://idp.nankai.edu.cn/idp/shibboleth",
+    "url_style": "plain",
+    "chinese_name": "南开大学",
+    "aliases": [
+      "nankai",
+      "nku",
+      "南开"
+    ],
+    "country": "CN",
+    "province": "天津",
+    "verified": true
+  },
+  {
+    "id": "tcu-wrd",
+    "name": "Tianjin Chengjian University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn1.tcu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "天津城建大学",
+    "aliases": [
+      "tcu",
+      "天城大"
+    ],
+    "country": "CN",
+    "province": "天津",
+    "verified": true
+  },
+  {
+    "id": "tcu-faculty-wrd",
+    "name": "Tianjin Chengjian University Faculty (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.tcu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "天津城建大学（教师）",
+    "aliases": [
+      "tcu-faculty",
+      "天城大教师",
+      "天津城建大学"
+    ],
+    "country": "CN",
+    "province": "天津",
+    "verified": true
+  },
+  {
+    "id": "ynu-wrd",
+    "name": "Yunnan University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.ynu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "云南大学",
+    "aliases": [
+      "ynu",
+      "云大"
+    ],
+    "country": "CN",
+    "province": "云南",
+    "verified": true
+  },
+  {
+    "id": "ynutcm-wrd",
+    "name": "Yunnan University of Chinese Medicine (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.ynutcm.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "云南中医药大学",
+    "aliases": [
+      "ynutcm",
+      "云中医"
+    ],
+    "country": "CN",
+    "province": "云南",
+    "verified": true
+  },
+  {
+    "id": "yxnu-wrd",
+    "name": "Yuxi Normal University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.yxnu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "玉溪师范学院",
+    "aliases": [
+      "yxnu"
+    ],
+    "country": "CN",
+    "province": "云南",
+    "verified": true
+  },
+  {
+    "id": "bsnc-wrd",
+    "name": "Baoshan University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.bsnc.cn",
+    "url_style": "plain",
+    "chinese_name": "保山学院",
+    "aliases": [
+      "bsnc"
+    ],
+    "country": "CN",
+    "province": "云南",
+    "verified": true
+  },
+  {
+    "id": "wmu-wrd",
+    "name": "Wenzhou Medical University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.wmu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "温州医科大学",
+    "aliases": [
+      "wmu",
+      "温医",
+      "温医大"
+    ],
+    "country": "CN",
+    "province": "浙江",
+    "verified": true
+  },
+  {
+    "id": "zjxu-wrd",
+    "name": "Jiaxing University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.zjxu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "嘉兴学院",
+    "aliases": [
+      "zjxu",
+      "嘉兴大学"
+    ],
+    "country": "CN",
+    "province": "浙江",
+    "verified": true
+  },
+  {
+    "id": "jxnhu-wrd",
+    "name": "Jiaxing Nanhu University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.jxnhu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "嘉兴南湖学院",
+    "aliases": [
+      "jxnhu"
+    ],
+    "country": "CN",
+    "province": "浙江",
+    "verified": true
+  },
+  {
+    "id": "caa-wrd",
+    "name": "China Academy of Art (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.caa.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "中国美术学院",
+    "aliases": [
+      "caa",
+      "国美",
+      "中美院"
+    ],
+    "country": "CN",
+    "province": "浙江",
+    "verified": true
+  },
+  {
+    "id": "shufe-zj-wrd",
+    "name": "Zhejiang College of SUFE (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.shufe-zj.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "浙江学院",
+    "aliases": [
+      "shufe-zj",
+      "上财浙院"
+    ],
+    "country": "CN",
+    "province": "浙江",
+    "verified": true
+  },
+  {
+    "id": "zjnu-wrd",
+    "name": "Zhejiang Normal University (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.zjnu.edu.cn",
+    "url_style": "plain",
+    "chinese_name": "浙江师范大学",
+    "aliases": [
+      "zjnu",
+      "浙师",
+      "浙师大"
+    ],
+    "country": "CN",
+    "province": "浙江",
+    "verified": true
+  },
+  {
+    "id": "zjjcxy-wrd",
+    "name": "Zhejiang Police College (WRD WebVPN)",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.zjjcxy.cn",
+    "url_style": "plain",
+    "chinese_name": "浙江警察学院",
+    "aliases": [
+      "zjjcxy",
+      "浙警院"
+    ],
+    "country": "CN",
+    "province": "浙江",
+    "verified": true
+  },
+  {
+    "id": "sysu-carsi",
+    "name": "Sun Yat-sen University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.sysu.edu.cn",
+    "carsi_idp": "https://idp.sysu.edu.cn/idp/shibboleth",
+    "chinese_name": "中山大学",
+    "aliases": [
+      "sysu",
+      "zsu",
+      "中山",
+      "中大",
+      "中山大学"
+    ],
+    "country": "CN",
+    "province": "广东",
+    "verified": true
+  },
+  {
+    "id": "whu-carsi",
+    "name": "Wuhan University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.whu.edu.cn",
+    "carsi_idp": "https://idp.whu.edu.cn/idp/shibboleth",
+    "chinese_name": "武汉大学",
+    "aliases": [
+      "whu",
+      "wuhan",
+      "武大",
+      "武汉大学"
+    ],
+    "country": "CN",
+    "province": "湖北",
+    "verified": true
+  },
+  {
+    "id": "nju-carsi",
+    "name": "Nanjing University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.nju.edu.cn",
+    "carsi_idp": "https://idp.nju.edu.cn/idp/shibboleth",
+    "chinese_name": "南京大学",
+    "aliases": [
+      "nju",
+      "nanjing",
+      "南大",
+      "南京大学"
+    ],
+    "country": "CN",
+    "province": "江苏",
+    "verified": true
+  },
+  {
+    "id": "hust-carsi",
+    "name": "Huazhong University of Science and Technology (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.hust.edu.cn",
+    "carsi_idp": "https://idp.hust.edu.cn/idp/shibboleth",
+    "chinese_name": "华中科技大学",
+    "aliases": [
+      "hust",
+      "华科",
+      "华中科大",
+      "华中科技大学",
+      "同济医学院"
+    ],
+    "country": "CN",
+    "province": "湖北",
+    "verified": true
+  },
+  {
+    "id": "scu-carsi",
+    "name": "Sichuan University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.scu.edu.cn",
+    "carsi_idp": "https://idp.scu.edu.cn/idp/shibboleth",
+    "chinese_name": "四川大学",
+    "aliases": [
+      "scu",
+      "川大",
+      "四川大学",
+      "华西"
+    ],
+    "country": "CN",
+    "province": "四川",
+    "verified": true
+  },
+  {
+    "id": "hit-carsi",
+    "name": "Harbin Institute of Technology (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.hit.edu.cn",
+    "carsi_idp": "https://idp.hit.edu.cn/idp/shibboleth",
+    "chinese_name": "哈尔滨工业大学",
+    "aliases": [
+      "hit",
+      "hitsz",
+      "哈工大",
+      "哈尔滨工业大学"
+    ],
+    "country": "CN",
+    "province": "黑龙江",
+    "verified": true
+  },
+  {
+    "id": "ustc-carsi",
+    "name": "University of Science and Technology of China (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.ustc.edu.cn",
+    "carsi_idp": "https://idp.ustc.edu.cn/idp/shibboleth",
+    "chinese_name": "中国科学技术大学",
+    "aliases": [
+      "ustc",
+      "中科大",
+      "中国科大"
+    ],
+    "country": "CN",
+    "province": "安徽",
+    "verified": true
+  },
+  {
+    "id": "csu-carsi",
+    "name": "Central South University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.csu.edu.cn",
+    "carsi_idp": "https://idp.csu.edu.cn/idp/shibboleth",
+    "chinese_name": "中南大学",
+    "aliases": [
+      "csu",
+      "中南",
+      "中南大学",
+      "湘雅",
+      "湘雅医学院"
+    ],
+    "country": "CN",
+    "province": "湖南",
+    "verified": true
+  },
+  {
+    "id": "seu-carsi",
+    "name": "Southeast University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.seu.edu.cn",
+    "carsi_idp": "https://idp.seu.edu.cn/idp/shibboleth",
+    "chinese_name": "东南大学",
+    "aliases": [
+      "seu",
+      "东大",
+      "东南",
+      "东南大学"
+    ],
+    "country": "CN",
+    "province": "江苏",
+    "verified": true
+  },
+  {
+    "id": "tongji-carsi",
+    "name": "Tongji University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.tongji.edu.cn",
+    "carsi_idp": "https://idp.tongji.edu.cn/idp/shibboleth",
+    "chinese_name": "同济大学",
+    "aliases": [
+      "tongji",
+      "tju-sh",
+      "同济",
+      "同济大学"
+    ],
+    "country": "CN",
+    "province": "上海",
+    "verified": true
+  },
+  {
+    "id": "tju-carsi",
+    "name": "Tianjin University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.tju.edu.cn",
+    "carsi_idp": "https://idp.tju.edu.cn/idp/shibboleth",
+    "chinese_name": "天津大学",
+    "aliases": [
+      "tju",
+      "天大",
+      "天津大学"
+    ],
+    "country": "CN",
+    "province": "天津",
+    "verified": true
+  },
+  {
+    "id": "ouc-carsi",
+    "name": "Ocean University of China (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.ouc.edu.cn",
+    "carsi_idp": "https://idp.ouc.edu.cn/idp/shibboleth",
+    "chinese_name": "中国海洋大学",
+    "aliases": [
+      "ouc",
+      "中国海大",
+      "中国海洋大学"
+    ],
+    "country": "CN",
+    "province": "山东",
+    "verified": true
+  },
+  {
+    "id": "ecnu-carsi",
+    "name": "East China Normal University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.ecnu.edu.cn",
+    "carsi_idp": "https://idp.ecnu.edu.cn/idp/shibboleth",
+    "chinese_name": "华东师范大学",
+    "aliases": [
+      "ecnu",
+      "华师大",
+      "华东师大",
+      "华东师范大学"
+    ],
+    "country": "CN",
+    "province": "上海",
+    "verified": true
+  },
+  {
+    "id": "scut-carsi",
+    "name": "South China University of Technology (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.scut.edu.cn",
+    "carsi_idp": "https://idp.scut.edu.cn/idp/shibboleth",
+    "chinese_name": "华南理工大学",
+    "aliases": [
+      "scut",
+      "华工",
+      "华南理工",
+      "华南理工大学"
+    ],
+    "country": "CN",
+    "province": "广东",
+    "verified": true
+  },
+  {
+    "id": "cqu-carsi",
+    "name": "Chongqing University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.cqu.edu.cn",
+    "carsi_idp": "https://idp.cqu.edu.cn/idp/shibboleth",
+    "chinese_name": "重庆大学",
+    "aliases": [
+      "cqu",
+      "重大",
+      "重庆大学"
+    ],
+    "country": "CN",
+    "province": "重庆",
+    "verified": true
+  },
+  {
+    "id": "nwpu-carsi",
+    "name": "Northwestern Polytechnical University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.nwpu.edu.cn",
+    "carsi_idp": "https://idp.nwpu.edu.cn/idp/shibboleth",
+    "chinese_name": "西北工业大学",
+    "aliases": [
+      "nwpu",
+      "西工大",
+      "西北工业大学"
+    ],
+    "country": "CN",
+    "province": "陕西",
+    "verified": true
+  },
+  {
+    "id": "cau-carsi",
+    "name": "China Agricultural University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.cau.edu.cn",
+    "carsi_idp": "https://idp.cau.edu.cn/idp/shibboleth",
+    "chinese_name": "中国农业大学",
+    "aliases": [
+      "cau",
+      "中农",
+      "农大",
+      "中国农业大学"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "njmu-carsi",
+    "name": "Nanjing Medical University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.njmu.edu.cn",
+    "carsi_idp": "https://idp.njmu.edu.cn/idp/shibboleth",
+    "chinese_name": "南京医科大学",
+    "aliases": [
+      "njmu",
+      "南医大",
+      "南京医科大学"
+    ],
+    "country": "CN",
+    "province": "江苏",
+    "verified": true
+  },
+  {
+    "id": "ccmu-carsi",
+    "name": "Capital Medical University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.ccmu.edu.cn",
+    "carsi_idp": "https://idp.ccmu.edu.cn/idp/shibboleth",
+    "chinese_name": "首都医科大学",
+    "aliases": [
+      "ccmu",
+      "首医",
+      "首都医科大学"
+    ],
+    "country": "CN",
+    "province": "北京",
+    "verified": true
+  },
+  {
+    "id": "smu-carsi",
+    "name": "Southern Medical University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.smu.edu.cn",
+    "carsi_idp": "https://idp.smu.edu.cn/idp/shibboleth",
+    "chinese_name": "南方医科大学",
+    "aliases": [
+      "smu",
+      "南医",
+      "南方医科大学"
+    ],
+    "country": "CN",
+    "province": "广东",
+    "verified": true
+  },
+  {
+    "id": "hrbmu-carsi",
+    "name": "Harbin Medical University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.hrbmu.edu.cn",
+    "carsi_idp": "https://idp.hrbmu.edu.cn/idp/shibboleth",
+    "chinese_name": "哈尔滨医科大学",
+    "aliases": [
+      "hrbmu",
+      "哈医大",
+      "哈尔滨医科大学"
+    ],
+    "country": "CN",
+    "province": "黑龙江",
+    "verified": true
+  },
+  {
+    "id": "cmu-carsi",
+    "name": "China Medical University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.cmu.edu.cn",
+    "carsi_idp": "https://idp.cmu.edu.cn/idp/shibboleth",
+    "chinese_name": "中国医科大学",
+    "aliases": [
+      "cmu",
+      "中国医大",
+      "中国医科大学"
+    ],
+    "country": "CN",
+    "province": "辽宁",
+    "verified": true
+  },
+  {
+    "id": "cqmu-carsi",
+    "name": "Chongqing Medical University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.cqmu.edu.cn",
+    "carsi_idp": "https://idp.cqmu.edu.cn/idp/shibboleth",
+    "chinese_name": "重庆医科大学",
+    "aliases": [
+      "cqmu",
+      "重医",
+      "重庆医科大学"
+    ],
+    "country": "CN",
+    "province": "重庆",
+    "verified": true
+  },
+  {
+    "id": "xjtu-carsi",
+    "name": "Xi'an Jiaotong University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.xjtu.edu.cn",
+    "carsi_idp": "https://idp.xjtu.edu.cn/idp/shibboleth",
+    "chinese_name": "西安交通大学",
+    "aliases": [
+      "xjtu",
+      "西交",
+      "西安交大"
+    ],
+    "country": "CN",
+    "province": "陕西",
+    "verified": true
+  },
+  {
+    "id": "xmu-carsi",
+    "name": "Xiamen University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.xmu.edu.cn",
+    "carsi_idp": "https://idp.xmu.edu.cn/idp/shibboleth",
+    "chinese_name": "厦门大学",
+    "aliases": [
+      "xmu",
+      "厦大"
+    ],
+    "country": "CN",
+    "province": "福建",
+    "verified": true
+  },
+  {
+    "id": "sdu-carsi",
+    "name": "Shandong University (CARSI)",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.sdu.edu.cn",
+    "carsi_idp": "https://idp.sdu.edu.cn/idp/shibboleth",
+    "chinese_name": "山东大学",
+    "aliases": [
+      "sdu",
+      "山大",
+      "齐鲁医学院"
+    ],
+    "country": "CN",
+    "province": "山东",
+    "verified": true
+  },
+  {
+    "id": "harvard-openathens",
+    "name": "Harvard University Library (OpenAthens)",
+    "kind": "shibboleth",
+    "webvpn_base": "https://go.openathens.net",
+    "template": "https://go.openathens.net/redirector/library.harvard.edu?url={url_encoded}",
+    "chinese_name": "哈佛大学",
+    "aliases": [
+      "harvard",
+      "openathens",
+      "哈佛",
+      "哈佛大学"
+    ],
+    "country": "US",
+    "verified": true
+  },
+  {
+    "id": "mit-ezproxy",
+    "name": "MIT Libraries (EZproxy)",
+    "kind": "ezproxy",
+    "webvpn_base": "https://libproxy.mit.edu",
+    "template": "{base}/login?url={url_encoded}",
+    "chinese_name": "麻省理工学院",
+    "aliases": [
+      "mit",
+      "麻省理工",
+      "麻省理工学院"
+    ],
+    "country": "US",
+    "verified": true
+  },
+  {
+    "id": "stanford-lane-ezproxy",
+    "name": "Stanford Lane Medical Library (EZproxy)",
+    "kind": "ezproxy",
+    "webvpn_base": "https://login.laneproxy.stanford.edu",
+    "template": "{base}/login?url={url_encoded}",
+    "chinese_name": "斯坦福大学",
+    "aliases": [
+      "stanford",
+      "lane",
+      "斯坦福",
+      "斯坦福大学"
+    ],
+    "country": "US",
+    "verified": true
+  },
+  {
+    "id": "berkeley-ezproxy",
+    "name": "UC Berkeley Library (EZproxy Host-Dashed)",
+    "kind": "ezproxy",
+    "webvpn_base": "https://libproxy.berkeley.edu",
+    "template": "https://{host_dashed}.libproxy.berkeley.edu{path}",
+    "chinese_name": "加州大学伯克利分校",
+    "aliases": [
+      "berkeley",
+      "ucb",
+      "uc-berkeley",
+      "伯克利",
+      "加州大学伯克利分校"
+    ],
+    "country": "US",
+    "verified": true
+  },
+  {
+    "id": "columbia-ezproxy",
+    "name": "Columbia University Libraries (EZproxy)",
+    "kind": "ezproxy",
+    "webvpn_base": "https://ezproxy.cul.columbia.edu",
+    "template": "{base}/login?url={url_encoded}",
+    "chinese_name": "哥伦比亚大学",
+    "aliases": [
+      "columbia",
+      "cul",
+      "哥大",
+      "哥伦比亚大学"
+    ],
+    "country": "US",
+    "verified": true
+  },
+  {
+    "id": "oxford-ezproxy",
+    "name": "University of Oxford Bodleian Libraries (EZproxy)",
+    "kind": "ezproxy",
+    "webvpn_base": "https://ezproxy-prd.bodleian.ox.ac.uk",
+    "template": "{base}/login?url={url_encoded}",
+    "chinese_name": "牛津大学",
+    "aliases": [
+      "oxford",
+      "bodleian",
+      "ox",
+      "牛津",
+      "牛津大学"
+    ],
+    "country": "GB",
+    "verified": true
+  },
+  {
+    "id": "ucl-ezproxy",
+    "name": "University College London Library (EZproxy)",
+    "kind": "ezproxy",
+    "webvpn_base": "https://libproxy.ucl.ac.uk",
+    "template": "{base}/login?url={url_encoded}",
+    "chinese_name": "伦敦大学学院",
+    "aliases": [
+      "ucl",
+      "伦敦大学学院"
+    ],
+    "country": "GB",
+    "verified": true
+  },
+  {
+    "id": "utoronto-openathens",
+    "name": "University of Toronto Libraries (OpenAthens)",
+    "kind": "shibboleth",
+    "webvpn_base": "https://go.openathens.net",
+    "template": "https://go.openathens.net/redirector/utoronto.ca?url={url_encoded}",
+    "chinese_name": "多伦多大学",
+    "aliases": [
+      "utoronto",
+      "uoft",
+      "openathens",
+      "多大",
+      "多伦多大学"
+    ],
+    "country": "CA",
+    "verified": true
+  },
+  {
+    "id": "ubc-ezproxy",
+    "name": "University of British Columbia Library (EZproxy)",
+    "kind": "ezproxy",
+    "webvpn_base": "https://ezproxy.library.ubc.ca",
+    "template": "{base}/login?url={url_encoded}",
+    "chinese_name": "英属哥伦比亚大学",
+    "aliases": [
+      "ubc",
+      "英属哥伦比亚大学",
+      "卑诗大学"
+    ],
+    "country": "CA",
+    "verified": true
+  },
+  {
+    "id": "mcgill-ezproxy",
+    "name": "McGill University Library (EZproxy)",
+    "kind": "ezproxy",
+    "webvpn_base": "https://proxy.library.mcgill.ca",
+    "template": "{base}/login?url={url_encoded}",
+    "chinese_name": "麦吉尔大学",
+    "aliases": [
+      "mcgill",
+      "麦吉尔",
+      "麦吉尔大学"
+    ],
+    "country": "CA",
+    "verified": true
+  },
+  {
+    "id": "nus-ezproxy",
+    "name": "National University of Singapore Libraries (EZproxy)",
+    "kind": "ezproxy",
+    "webvpn_base": "https://libproxy1.nus.edu.sg",
+    "template": "{base}/login?url={url_encoded}",
+    "chinese_name": "新加坡国立大学",
+    "aliases": [
+      "nus",
+      "新加坡国立大学",
+      "新国大"
+    ],
+    "country": "SG",
+    "verified": true
+  },
+  {
+    "id": "ntu-sg-ezproxy",
+    "name": "Nanyang Technological University Library (EZproxy)",
+    "kind": "ezproxy",
+    "webvpn_base": "https://ezlibproxy1.ntu.edu.sg",
+    "template": "{base}/login?url={url_encoded}",
+    "chinese_name": "南洋理工大学",
+    "aliases": [
+      "ntu",
+      "ntu-sg",
+      "南洋理工",
+      "南洋理工大学"
+    ],
+    "country": "SG",
+    "verified": true
+  },
+  {
+    "id": "hku-ezproxy",
+    "name": "The University of Hong Kong Libraries (EZproxy)",
+    "kind": "ezproxy",
+    "webvpn_base": "https://eproxy.lib.hku.hk",
+    "template": "{base}/login?url={url_encoded}",
+    "chinese_name": "香港大学",
+    "aliases": [
+      "hku",
+      "港大",
+      "香港大学"
+    ],
+    "country": "HK",
+    "verified": true
+  },
+  {
+    "id": "hkust-ezproxy",
+    "name": "HKUST Library (EZproxy Host-Dashed)",
+    "kind": "ezproxy",
+    "webvpn_base": "https://lib.ezproxy.hkust.edu.hk",
+    "template": "https://{host_dashed}.lib.ezproxy.hkust.edu.hk{path}",
+    "chinese_name": "香港科技大学",
+    "aliases": [
+      "hkust",
+      "港科大",
+      "香港科技大学"
+    ],
+    "country": "HK",
+    "verified": true
+  },
+  {
+    "id": "cuhk-ezproxy",
+    "name": "The Chinese University of Hong Kong Library (EZproxy)",
+    "kind": "ezproxy",
+    "webvpn_base": "https://easylogin1.lib.cuhk.edu.hk",
+    "template": "{base}/login?url={url_encoded}",
+    "chinese_name": "香港中文大学",
+    "aliases": [
+      "cuhk",
+      "港中大",
+      "香港中文大学"
+    ],
+    "country": "HK",
+    "verified": true
+  },
+  {
+    "id": "usyd-ezproxy",
+    "name": "University of Sydney Library (EZproxy)",
+    "kind": "ezproxy",
+    "webvpn_base": "https://ezproxy.library.usyd.edu.au",
+    "template": "{base}/login?url={url_encoded}",
+    "chinese_name": "悉尼大学",
+    "aliases": [
+      "usyd",
+      "sydney",
+      "悉尼大学"
+    ],
+    "country": "AU",
+    "verified": true
+  },
+  {
+    "id": "generic-wrd",
+    "name": "Generic Sangfor WRD/Wengine WebVPN",
+    "kind": "wrd",
+    "webvpn_base": "https://webvpn.example.edu.cn",
+    "url_style": "plain",
+    "aliases": [
+      "generic",
+      "wrd",
+      "wengine",
+      "webvpn",
+      "通用webvpn"
+    ],
+    "verified": false
+  },
+  {
+    "id": "generic-carsi",
+    "name": "Generic CARSI Shibboleth IdP",
+    "kind": "carsi",
+    "webvpn_base": "https://idp.example.edu.cn",
+    "carsi_idp": "https://idp.example.edu.cn/idp/shibboleth",
+    "aliases": [
+      "generic",
+      "carsi",
+      "通用carsi"
+    ],
+    "verified": false
+  },
+  {
+    "id": "ezproxy-login",
+    "name": "Generic EZproxy (login?url=)",
+    "kind": "ezproxy",
+    "webvpn_base": "https://ezproxy.example.edu",
+    "template": "{base}/login?url={url_encoded}",
+    "aliases": [
+      "generic",
+      "ezproxy",
+      "ezproxy-login"
+    ],
+    "verified": false
+  },
+  {
+    "id": "ezproxy-dashed",
+    "name": "Generic EZproxy ({host_dashed})",
+    "kind": "ezproxy",
+    "webvpn_base": "https://ezproxy.example.edu",
+    "template": "https://{host_dashed}.ezproxy.example.edu{path}",
+    "aliases": [
+      "generic",
+      "ezproxy",
+      "ezproxy-dashed",
+      "host-dashed"
+    ],
+    "verified": false
+  },
+  {
+    "id": "generic-openathens",
+    "name": "Generic OpenAthens Redirector",
+    "kind": "shibboleth",
+    "webvpn_base": "https://go.openathens.net",
+    "template": "https://go.openathens.net/redirector/example.edu?url={url_encoded}",
+    "aliases": [
+      "generic",
+      "openathens",
+      "shibboleth"
+    ],
+    "verified": false
+  },
+  {
+    "id": "generic-shibboleth",
+    "name": "Generic Shibboleth / Institutional WAYF",
+    "kind": "shibboleth",
+    "webvpn_base": "https://idp.example.edu",
+    "carsi_idp": "https://idp.example.edu/idp/shibboleth",
+    "aliases": [
+      "generic",
+      "shibboleth",
+      "wayf",
+      "idp"
+    ],
+    "verified": false
+  }
+]
