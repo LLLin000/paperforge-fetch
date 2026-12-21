@@ -1,0 +1,150 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to publish release for (optional; defaults to current tag ref)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset_name: paperforge-fetch-linux-x64
+            archive_ext: tar.gz
+            bin_name: paperforge-fetch
+            is_windows: false
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset_name: paperforge-fetch-macos-arm64
+            archive_ext: tar.gz
+            bin_name: paperforge-fetch
+            is_windows: false
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            asset_name: paperforge-fetch-macos-x64
+            archive_ext: tar.gz
+            bin_name: paperforge-fetch
+            is_windows: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset_name: paperforge-fetch-windows-x64
+            archive_ext: zip
+            bin_name: paperforge-fetch.exe
+            is_windows: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --features browser --target ${{ matrix.target }}
+      - name: Build and stage native NSH widget (Windows)
+        if: matrix.is_windows
+        shell: pwsh
+        run: |
+          cargo build --release --manifest-path nsh-widget/Cargo.toml --target ${{ matrix.target }}
+          Copy-Item "nsh-widget/target/${{ matrix.target }}/release/paperforge-widget.exe" "target/${{ matrix.target }}/release/paperforge-widget.exe"
+      - name: Smoke check binary (Windows)
+        if: matrix.is_windows
+        shell: pwsh
+        run: |
+          $env:PAPERFORGE_FETCH_DATA_DIR = Join-Path $env:RUNNER_TEMP 'paperforge-release-data'
+          $env:PAPERFORGE_FETCH_OUTPUT_DIR = Join-Path $env:RUNNER_TEMP 'paperforge-release-out'
+          $bin = "target/${{ matrix.target }}/release/paperforge-fetch.exe"
+          $versionOut = & $bin --version
+          Write-Host "Smoke check --version: $versionOut"
+          if ($LASTEXITCODE -ne 0) { throw "--version exited with $LASTEXITCODE" }
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $expected = $env:GITHUB_REF_NAME.TrimStart('v')
+            if ($versionOut -notmatch [regex]::Escape($expected)) {
+              throw "Version mismatch: expected '$expected' in '$versionOut'"
+            }
+          }
+          $report = & $bin --no-config doctor --json | ConvertFrom-Json
+          if (-not $report.ok) { throw "doctor failed: $($report | ConvertTo-Json -Depth 4)" }
+          if (-not $report.widget_available) { throw "expected staged paperforge-widget.exe to be detected" }
+      - name: Smoke check binary (Unix)
+        if: ${{ !matrix.is_windows }}
+        shell: bash
+        run: |
+          export PAPERFORGE_FETCH_DATA_DIR="${RUNNER_TEMP}/paperforge-release-data"
+          export PAPERFORGE_FETCH_OUTPUT_DIR="${RUNNER_TEMP}/paperforge-release-out"
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          VERSION_OUT="$("${BIN}" --version)"
+          echo "Smoke check --version: ${VERSION_OUT}"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            EXPECTED="${GITHUB_REF_NAME#v}"
+            if [[ "${VERSION_OUT}" != *"${EXPECTED}"* ]]; then
+              echo "Version mismatch: expected '${EXPECTED}' in '${VERSION_OUT}'" >&2
+              exit 1
+            fi
+          fi
+          "${BIN}" --no-config doctor --json | grep -q '"ok":true'
+      - name: Package release archive (Windows)
+        if: matrix.is_windows
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $stage = Join-Path $env:RUNNER_TEMP 'paperforge-stage'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/paperforge-fetch.exe" (Join-Path $stage 'paperforge-fetch.exe')
+          Copy-Item "target/${{ matrix.target }}/release/paperforge-widget.exe" (Join-Path $stage 'paperforge-widget.exe')
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath "dist/${{ matrix.asset_name }}.zip" -Force
+      - name: Package release archive (Unix)
+        if: ${{ !matrix.is_windows }}
+        shell: bash
+        run: |
+          mkdir -p dist
+          tar -C "target/${{ matrix.target }}/release" -czf "dist/${{ matrix.asset_name }}.tar.gz" "${{ matrix.bin_name }}"
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.asset_name }}
+          path: dist/${{ matrix.asset_name }}.${{ matrix.archive_ext }}
+          if-no-files-found: error
+
+  publish:
+    name: publish release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        run: |
+          sha256sum -- *.tar.gz *.zip > checksums.txt
+          cat checksums.txt
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/checksums.txt
