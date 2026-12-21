@@ -4148,9 +4148,15 @@ impl Fetcher {
             .get(reqwest::header::CONTENT_DISPOSITION)
             .and_then(|v| v.to_str().ok())
             .map(ToString::to_string);
+        let response_bytes_total = response.content_length();
+        let paper_key = paper.key();
+        let paper_doi = paper.doi.as_deref();
+        let provider_label = candidate.provider.as_str();
         let mut stream = response.bytes_stream();
         let mut hasher = Sha256::new();
         let mut total = 0u64;
+        let mut last_progress_bytes = 0u64;
+        let mut last_progress_at: Option<Instant> = None;
         let mut prefix: Vec<u8> = Vec::new();
         let mut header_checked = false;
 
@@ -4283,6 +4289,34 @@ impl Fetcher {
                 );
             }
             hasher.update(&chunk);
+            let now = Instant::now();
+            let should_emit = match last_progress_at {
+                None => true,
+                Some(prev) => {
+                    now.duration_since(prev) >= Duration::from_millis(100)
+                        || total.saturating_sub(last_progress_bytes) >= 64 * 1024
+                }
+            };
+            if should_emit {
+                self.events.download_progress(
+                    &paper_key,
+                    paper_doi,
+                    Some(provider_label),
+                    total,
+                    response_bytes_total,
+                );
+                last_progress_bytes = total;
+                last_progress_at = Some(now);
+            }
+        }
+        if total > 0 && last_progress_bytes != total {
+            self.events.download_progress(
+                &paper_key,
+                paper_doi,
+                Some(provider_label),
+                total,
+                response_bytes_total.or(Some(total)),
+            );
         }
 
         if let Err(error) = file.flush().await {

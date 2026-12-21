@@ -24,6 +24,22 @@ pub struct ZoteroItem {
     pub version: Option<i64>,
 }
 
+/// A Zotero collection returned by `GET /users/0/collections`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ZoteroCollection {
+    pub key: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_key: Option<String>,
+}
+
+/// True when `s` matches Zotero's canonical 8-character uppercase alphanumeric key format.
+pub fn looks_like_zotero_key(s: &str) -> bool {
+    s.len() == 8
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
 /// Client for the Zotero 10+ Local API.
 ///
 /// `new` normalizes the base URL to `<origin>/api` (trailing slash tolerated).
@@ -133,6 +149,74 @@ impl ZoteroClient {
             .await
     }
 
+    /// List collections in the local user library (`GET <base>/users/0/collections`).
+    /// Per the Zotero Local API spec, reads require no API key or Server-ID.
+    pub async fn list_collections(&self) -> Result<Vec<ZoteroCollection>> {
+        let resp = self
+            .http
+            .get(format!("{}/users/0/collections", self.base))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(zotero_http_error(resp).await);
+        }
+        let raw: serde_json::Value = resp.json().await.map_err(FetchError::Http)?;
+        Ok(parse_collections_json(&raw))
+    }
+
+    /// Resolve a user-supplied collection key or display name (e.g. `"宫颈癌"` or
+    /// `"ABCD1234"`) to its canonical Zotero collection key.
+    ///
+    /// Matches exact key (case-insensitive) first, then exact name, then
+    /// case-insensitive name. When `key_or_name` matches Zotero's 8-char
+    /// uppercase alphanumeric key shape and cannot be verified via GET (e.g. a
+    /// minimal mock server or newly created key), falls back to the trimmed key.
+    pub async fn resolve_collection_key(&self, key_or_name: &str) -> Result<String> {
+        let trimmed = key_or_name.trim();
+        if trimmed.is_empty() {
+            return Err(FetchError::InvalidInput(
+                "zotero collection must not be empty".into(),
+            ));
+        }
+        let key_like = looks_like_zotero_key(trimmed);
+        let collections = match self.list_collections().await {
+            Ok(cols) => cols,
+            Err(err) => {
+                if key_like {
+                    tracing::warn!(
+                        %err,
+                        collection = trimmed,
+                        "zotero: could not list collections; using key-like identifier directly"
+                    );
+                    return Ok(trimmed.to_string());
+                }
+                return Err(err);
+            }
+        };
+        if let Some(c) = collections
+            .iter()
+            .find(|c| c.key.eq_ignore_ascii_case(trimmed))
+        {
+            return Ok(c.key.clone());
+        }
+        if let Some(c) = collections.iter().find(|c| c.name.trim() == trimmed) {
+            return Ok(c.key.clone());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(c) = collections
+            .iter()
+            .find(|c| c.name.trim().to_ascii_lowercase() == lower)
+        {
+            return Ok(c.key.clone());
+        }
+        if key_like {
+            return Ok(trimmed.to_string());
+        }
+        Err(FetchError::Zotero(format!(
+            "collection not found: {trimmed}"
+        )))
+    }
+
     /// Create a `journalArticle` item enriched strictly from confident structured
     /// `CanonicalFulltext` fields (when available) + optional collection.
     pub async fn create_item_with_canonical(
@@ -142,7 +226,7 @@ impl ZoteroClient {
         collection_key: Option<&str>,
     ) -> Result<String> {
         let mut item = journal_article_payload_from_canonical(paper, canonical);
-        if let Some(c) = collection_key {
+        if let Some(c) = collection_key.map(str::trim).filter(|c| !c.is_empty()) {
             item["collections"] = serde_json::json!([c]);
         }
         let body = serde_json::json!([item]).to_string();
@@ -771,6 +855,51 @@ async fn zotero_http_error(resp: reqwest::Response) -> FetchError {
     }
 }
 
+/// Parse collections JSON returned by `GET /users/0/collections`.
+/// Tolerates both full Zotero API v3 shape (`{key, data: {name, parentCollection}}`)
+/// and simplified flat shape (`{key, name, parentCollection}`).
+pub fn parse_collections_json(raw: &serde_json::Value) -> Vec<ZoteroCollection> {
+    let Some(arr) = raw.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let key = item
+            .get("key")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                item.get("data")
+                    .and_then(|d| d.get("key"))
+                    .and_then(|v| v.as_str())
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let name = item
+            .get("data")
+            .and_then(|d| d.get("name"))
+            .and_then(|v| v.as_str())
+            .or_else(|| item.get("name").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .unwrap_or("");
+        let parent_key = item
+            .get("data")
+            .and_then(|d| d.get("parentCollection"))
+            .or_else(|| item.get("parentCollection"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if let Some(key) = key {
+            out.push(ZoteroCollection {
+                key: key.to_string(),
+                name: name.to_string(),
+                parent_key,
+            });
+        }
+    }
+    out
+}
+
 /// Parse the `{"success": {"0": "<key>"}}` response of an item-creation POST.
 fn parse_created_key(body: &serde_json::Value, what: &str) -> Result<String> {
     if let Some(failed) = body["failed"].as_object() {
@@ -1120,6 +1249,153 @@ mod tests {
         };
         let key = client.create_item(&paper, Some("COLL1")).await.unwrap();
         assert_eq!(key, "KEY12345");
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn parse_collections_handles_v3_nested_and_flat_shapes() {
+        let raw = serde_json::json!([
+            {
+                "key": "CERV1234",
+                "data": { "name": "宫颈癌", "parentCollection": false }
+            },
+            {
+                "key": "SUBC5678",
+                "data": { "name": "MRI Radiomics", "parentCollection": "CERV1234" }
+            },
+            {
+                "key": "FLAT9012",
+                "name": "Inbox",
+                "parentCollection": null
+            },
+            { "data": { "name": "MissingKey" } }
+        ]);
+        let cols = parse_collections_json(&raw);
+        assert_eq!(cols.len(), 3);
+        assert_eq!(cols[0].key, "CERV1234");
+        assert_eq!(cols[0].name, "宫颈癌");
+        assert_eq!(cols[0].parent_key, None);
+        assert_eq!(cols[1].parent_key.as_deref(), Some("CERV1234"));
+        assert_eq!(cols[2].key, "FLAT9012");
+        assert_eq!(cols[2].name, "Inbox");
+    }
+
+    #[test]
+    fn looks_like_zotero_key_checks_canonical_shape() {
+        assert!(looks_like_zotero_key("ABCD1234"));
+        assert!(looks_like_zotero_key("CERV9999"));
+        assert!(!looks_like_zotero_key("宫颈癌"));
+        assert!(!looks_like_zotero_key("Oncology"));
+        assert!(!looks_like_zotero_key("ABC123"));
+        assert!(!looks_like_zotero_key("ABCD12345"));
+    }
+
+    #[tokio::test]
+    async fn resolve_collection_by_name_and_key_with_mock_api() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let body = serde_json::json!([
+                { "key": "CERV1234", "data": { "name": "宫颈癌", "parentCollection": false } },
+                { "key": "INBX5678", "data": { "name": "PaperForge Inbox", "parentCollection": false } }
+            ])
+            .to_string();
+            for _ in 0..4 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let req = read_request(&mut s).await;
+                assert!(
+                    req.starts_with("GET /api/users/0/collections HTTP/1.1"),
+                    "unexpected request: {req}"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+                drop(s);
+            }
+        });
+
+        let client = ZoteroClient::new(&format!("http://{addr}")).unwrap();
+        assert_eq!(
+            client.resolve_collection_key("宫颈癌").await.unwrap(),
+            "CERV1234"
+        );
+        assert_eq!(
+            client
+                .resolve_collection_key("paperforge inbox")
+                .await
+                .unwrap(),
+            "INBX5678"
+        );
+        assert_eq!(
+            client.resolve_collection_key("cerv1234").await.unwrap(),
+            "CERV1234"
+        );
+        let err = client
+            .resolve_collection_key("Nonexistent Collection")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("collection not found"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolve_collection_falls_back_for_key_like_when_list_fails() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_request(&mut s).await;
+            s.write_all(
+                b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            drop(s);
+        });
+
+        let client = ZoteroClient::new(&format!("http://{addr}")).unwrap();
+        assert_eq!(
+            client.resolve_collection_key("ABCD1234").await.unwrap(),
+            "ABCD1234"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_item_ignores_blank_collection_key() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req = read_request(&mut s).await;
+            assert!(
+                !req.contains("\"collections\""),
+                "blank collection should not be serialized: {req}"
+            );
+            let body = r#"{"success":{"0":"KEYBLANK"},"unchanged":{},"failed":{}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+            drop(s);
+        });
+
+        let client = ZoteroClient::new(&format!("http://{addr}")).unwrap();
+        let paper = PaperRef {
+            doi: Some("10.1000/blank".into()),
+            title: Some("Blank".into()),
+            ..Default::default()
+        };
+        let key = client.create_item(&paper, Some("   ")).await.unwrap();
+        assert_eq!(key, "KEYBLANK");
         server.await.unwrap();
     }
 }

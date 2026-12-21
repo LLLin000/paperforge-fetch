@@ -8,6 +8,7 @@ use paperforge_fetch::domain::{
     ProviderContext, SessionStatusReport,
 };
 use paperforge_fetch::error::{FetchError, Result};
+use paperforge_fetch::events::FetchProgressEvent;
 use paperforge_fetch::export::{self, CitationFormat, CitationRecord};
 use paperforge_fetch::format_adapter::{self, ExportBundleOptions};
 use paperforge_fetch::input_parser;
@@ -55,6 +56,10 @@ enum Command {
         /// Emit one final JSON object per line (includes full TaskTelemetry & manual_action).
         #[arg(long)]
         jsonl: bool,
+        /// Emit structured NDJSON progress events (`resolving`, `downloading`, `zotero_attaching`,
+        /// `needs_chrome_login`, `done`, `failed`). Writes to stderr when combined with `--jsonl`.
+        #[arg(long)]
+        progress: bool,
         /// Resolve and show candidates without downloading.
         #[arg(long)]
         dry_run: bool,
@@ -80,9 +85,10 @@ enum Command {
         /// Attach verified PDFs to Zotero 10+ via Local API (prompts once for authorization).
         #[arg(long)]
         zotero_attach: bool,
-        /// Optional Zotero collection key for --zotero-attach.
-        #[arg(long)]
-        collection: Option<String>,
+        /// Target Zotero collection key or display name (e.g. `宫颈癌` or `ABCD1234`).
+        /// Implies `--zotero-attach` when specified.
+        #[arg(long = "zotero-collection", alias = "collection")]
+        zotero_collection: Option<String>,
         /// Enable institutional publisher access (campus direct or school WebVPN).
         #[arg(long)]
         institution: bool,
@@ -506,6 +512,22 @@ fn emit_jsonl_result_now(result: &PaperResult) {
     }
 }
 
+fn emit_progress_event(event: &FetchProgressEvent, to_stderr: bool) {
+    if let Ok(line) = serde_json::to_string(event) {
+        if to_stderr {
+            let stderr = std::io::stderr();
+            let mut lock = stderr.lock();
+            let _ = writeln!(lock, "{line}");
+            let _ = lock.flush();
+        } else {
+            let stdout = std::io::stdout();
+            let mut lock = stdout.lock();
+            let _ = writeln!(lock, "{line}");
+            let _ = lock.flush();
+        }
+    }
+}
+
 fn saved_config_env_path(data_dir: &Path) -> PathBuf {
     data_dir.join("config.env")
 }
@@ -606,6 +628,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             input,
             output_dir,
             jsonl,
+            progress,
             dry_run,
             browser,
             interactive,
@@ -614,7 +637,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             filename_template,
             report_dir,
             zotero_attach,
-            collection,
+            zotero_collection,
             institution,
             use_daemon,
             daemon_addr,
@@ -624,6 +647,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             if cancel.is_cancelled() {
                 return Ok(finish_cancelled(None).await);
             }
+            let do_zotero_attach = zotero_attach || zotero_collection.is_some();
+            let progress_to_stderr = jsonl;
             let mut config = Config::from_env()?;
             if let Some(dir) = output_dir {
                 config.output_dir = dir;
@@ -662,6 +687,17 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     ));
                 }
                 let papers_for_attach = papers.clone();
+                if progress {
+                    for paper in &papers_for_attach {
+                        emit_progress_event(
+                            &FetchProgressEvent::Resolving {
+                                paper: paper.key(),
+                                doi: paper.doi.clone(),
+                            },
+                            progress_to_stderr,
+                        );
+                    }
+                }
                 let mut connection = tokio::select! {
                     _ = cancel.cancelled() => return Ok(finish_cancelled(None).await),
                     res = DaemonConnection::connect(&daemon_addr) => res?,
@@ -691,22 +727,38 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     serde_json::from_value(response.result.ok_or_else(|| {
                         FetchError::Provider("daemon returned no result".into())
                     })?)?;
-                if zotero_attach {
+                if do_zotero_attach {
                     attach_results_to_zotero(
                         &mut results,
                         &papers_for_attach,
                         &zotero_base,
-                        collection.as_deref(),
+                        zotero_collection.as_deref(),
                         zotero_ensure_pdf,
+                        progress.then_some(progress_to_stderr),
                     )
                     .await?;
+                }
+                if progress {
+                    for (paper, result) in papers_for_attach.iter().zip(results.iter()) {
+                        if let Some(login_ev) =
+                            FetchProgressEvent::chrome_login_from_result(paper, result)
+                        {
+                            emit_progress_event(&login_ev, progress_to_stderr);
+                        }
+                        emit_progress_event(
+                            &FetchProgressEvent::from_result(paper, result),
+                            progress_to_stderr,
+                        );
+                    }
                 }
                 if let Some(rdir) = report_dir.as_deref() {
                     let (json_path, _) =
                         export::write_batch_reports(rdir, "download_results", &results)?;
                     eprintln!("report written: {}", json_path.display());
                 }
-                print_results(results, jsonl)?;
+                if !progress || jsonl {
+                    print_results(results, jsonl)?;
+                }
                 return Ok(ExitCode::SUCCESS);
             }
             let fetcher = Fetcher::new(config)?;
@@ -738,7 +790,50 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 manual_timeout_secs,
                 ..Default::default()
             };
-            let stream_jsonl = jsonl && !zotero_attach;
+            let emitted_logins = Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::<String>::new(),
+            ));
+            let progress_stop = CancellationToken::new();
+            let progress_task = progress.then(|| {
+                let mut rx = fetcher.events().subscribe();
+                let stop = progress_stop.clone();
+                let logins = emitted_logins.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => {
+                                while let Ok(env) = rx.try_recv() {
+                                    if let Some(ev) = FetchProgressEvent::from_runtime_event(&env.event) {
+                                        if let FetchProgressEvent::NeedsChromeLogin { paper, .. } = &ev {
+                                            if let Ok(mut set) = logins.lock() {
+                                                set.insert(paper.clone());
+                                            }
+                                        }
+                                        emit_progress_event(&ev, progress_to_stderr);
+                                    }
+                                }
+                                break;
+                            }
+                            msg = rx.recv() => match msg {
+                                Ok(env) => {
+                                    if let Some(ev) = FetchProgressEvent::from_runtime_event(&env.event) {
+                                        if let FetchProgressEvent::NeedsChromeLogin { paper, .. } = &ev {
+                                            if let Ok(mut set) = logins.lock() {
+                                                set.insert(paper.clone());
+                                            }
+                                        }
+                                        emit_progress_event(&ev, progress_to_stderr);
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    }
+                })
+            });
+            let stream_jsonl = jsonl && !do_zotero_attach;
             let mut results = fetcher
                 .fetch_many_with_options_streaming(
                     papers,
@@ -752,26 +847,50 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     },
                 )
                 .await;
+            if let Some(handle) = progress_task {
+                progress_stop.cancel();
+                let _ = handle.await;
+            }
             if cancel.is_cancelled() {
                 return Ok(finish_cancelled(Some(&fetcher)).await);
             }
             fetcher.shutdown().await;
-            if zotero_attach {
+            if do_zotero_attach {
                 attach_results_to_zotero(
                     &mut results,
                     &papers_for_attach,
                     &zotero_base,
-                    collection.as_deref(),
+                    zotero_collection.as_deref(),
                     zotero_ensure_pdf,
+                    progress.then_some(progress_to_stderr),
                 )
                 .await?;
+            }
+            if progress {
+                for (paper, result) in papers_for_attach.iter().zip(results.iter()) {
+                    let already_emitted = emitted_logins
+                        .lock()
+                        .map(|s| s.contains(&paper.key()))
+                        .unwrap_or(false);
+                    if !already_emitted {
+                        if let Some(login_ev) =
+                            FetchProgressEvent::chrome_login_from_result(paper, result)
+                        {
+                            emit_progress_event(&login_ev, progress_to_stderr);
+                        }
+                    }
+                    emit_progress_event(
+                        &FetchProgressEvent::from_result(paper, result),
+                        progress_to_stderr,
+                    );
+                }
             }
             if let Some(rdir) = report_dir.as_deref() {
                 let (json_path, _) =
                     export::write_batch_reports(rdir, "download_results", &results)?;
                 eprintln!("report written: {}", json_path.display());
             }
-            if !stream_jsonl {
+            if !stream_jsonl && (!progress || jsonl) {
                 print_results(results, jsonl)?;
             }
             Ok(ExitCode::SUCCESS)
@@ -2537,8 +2656,13 @@ async fn attach_results_to_zotero(
     base_url: &str,
     collection: Option<&str>,
     ensure_pdf: bool,
+    emit_progress: Option<bool>,
 ) -> Result<()> {
     let client = ZoteroClient::new(base_url)?;
+    let resolved_collection = match collection.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(col) => Some(client.resolve_collection_key(col).await?),
+        None => None,
+    };
     let server_id = client.probe().await?;
     if server_id.is_empty() {
         return Err(FetchError::Zotero(
@@ -2563,6 +2687,16 @@ async fn attach_results_to_zotero(
             };
             artifact.path.clone()
         };
+        if let Some(to_stderr) = emit_progress {
+            emit_progress_event(
+                &FetchProgressEvent::ZoteroAttaching {
+                    paper: paper.key(),
+                    doi: result.doi.clone().or_else(|| paper.doi.clone()),
+                    zotero_collection: resolved_collection.clone(),
+                },
+                to_stderr,
+            );
+        }
         let canonical = result
             .format_info
             .as_ref()
@@ -2572,10 +2706,18 @@ async fn attach_results_to_zotero(
                 paperforge_fetch::daemon::load_canonical_from_path(&attach_path, Some(paper)).ok()
             });
         match client
-            .attach_artifact_with_canonical(paper, &attach_path, canonical.as_ref(), collection)
+            .attach_artifact_with_canonical(
+                paper,
+                &attach_path,
+                canonical.as_ref(),
+                resolved_collection.as_deref(),
+            )
             .await
         {
-            Ok(key) => result.zotero_key = Some(key),
+            Ok(key) => {
+                result.zotero_key = Some(key);
+                result.zotero_collection = resolved_collection.clone();
+            }
             Err(error) => {
                 eprintln!("zotero attach failed for {}: {error}", paper.key());
                 result.message = Some(match &result.message {
@@ -2586,6 +2728,31 @@ async fn attach_results_to_zotero(
         }
     }
     Ok(())
+}
+
+fn compute_chrome_session_readiness(
+    browser_available: bool,
+    vault_summary: Option<&paperforge_fetch::session_vault::SessionVaultSummary>,
+    webvpn_ticket_present: bool,
+) -> (bool, usize) {
+    let (school_count, publisher_count) = vault_summary
+        .map(|summary| {
+            let schools = summary
+                .schools
+                .iter()
+                .filter(|s| s.cookie_count > 0 && matches!(s.state.as_str(), "valid" | "present"))
+                .count();
+            let publishers = summary
+                .publishers
+                .iter()
+                .filter(|p| p.cookie_count > 0 && matches!(p.state.as_str(), "valid" | "present"))
+                .count();
+            (schools, publishers)
+        })
+        .unwrap_or((0, 0));
+    let session_count =
+        school_count + publisher_count + usize::from(webvpn_ticket_present && school_count == 0);
+    (browser_available && session_count > 0, session_count)
 }
 
 async fn doctor(json: bool) -> Result<()> {
@@ -2636,6 +2803,16 @@ async fn doctor(json: bool) -> Result<()> {
     };
     let browser_executable =
         paperforge_fetch::browser::detect_browser_executable(config.browser_executable.as_deref());
+    let browser_available = browser_executable.is_some();
+    let vault_summary =
+        paperforge_fetch::session_vault::SessionVault::open(config.session_vault_path())
+            .ok()
+            .map(|vault| vault.summary());
+    let (chrome_session_ready, chrome_session_count) = compute_chrome_session_readiness(
+        browser_available,
+        vault_summary.as_ref(),
+        institution.ticket_present(),
+    );
     let widget_path = paperforge_fetch::ui_server::native_widget_path();
     let widget_available = paperforge_fetch::ui_server::native_widget_available();
     let mut report = serde_json::json!({
@@ -2688,7 +2865,19 @@ async fn doctor(json: bool) -> Result<()> {
     if let Some(obj) = report.as_object_mut() {
         obj.insert(
             "browser_detected".into(),
-            serde_json::json!(browser_executable.is_some()),
+            serde_json::json!(browser_available),
+        );
+        obj.insert(
+            "browser_available".into(),
+            serde_json::json!(browser_available),
+        );
+        obj.insert(
+            "chrome_session_ready".into(),
+            serde_json::json!(chrome_session_ready),
+        );
+        obj.insert(
+            "chrome_session_count".into(),
+            serde_json::json!(chrome_session_count),
         );
         obj.insert(
             "browser_executable".into(),
@@ -2905,5 +3094,243 @@ mod cli_tests {
         let err = load_job_papers_for_export(&mgr, "does-not-exist").unwrap_err();
         assert!(matches!(err, FetchError::InvalidInput(_)));
         assert!(err.to_string().contains("unknown job_id: does-not-exist"));
+    }
+
+    #[test]
+    fn cli_parses_zotero_collection_alias_and_progress_flag() {
+        let parsed = Cli::try_parse_from([
+            "paperforge-fetch",
+            "fetch",
+            "10.1038/nature12373",
+            "--zotero-collection",
+            "宫颈癌",
+            "--progress",
+        ])
+        .expect("parse fetch --zotero-collection --progress");
+        match parsed.command {
+            Command::Fetch {
+                zotero_collection,
+                progress,
+                zotero_attach,
+                ..
+            } => {
+                assert_eq!(zotero_collection.as_deref(), Some("宫颈癌"));
+                assert!(progress);
+                assert!(!zotero_attach);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let legacy = Cli::try_parse_from([
+            "paperforge-fetch",
+            "get",
+            "10.1038/nature12373",
+            "--collection",
+            "ABCD1234",
+            "--zotero-attach",
+        ])
+        .expect("parse get --collection");
+        match legacy.command {
+            Command::Fetch {
+                zotero_collection,
+                zotero_attach,
+                progress,
+                ..
+            } => {
+                assert_eq!(zotero_collection.as_deref(), Some("ABCD1234"));
+                assert!(zotero_attach);
+                assert!(!progress);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn doctor_chrome_session_readiness_checks_browser_and_sessions() {
+        use paperforge_fetch::session_vault::{
+            PublisherSessionSummary, SchoolSessionSummary, SessionVaultSummary,
+        };
+        let empty = SessionVaultSummary::default();
+        assert_eq!(
+            compute_chrome_session_readiness(false, Some(&empty), false),
+            (false, 0)
+        );
+        assert_eq!(
+            compute_chrome_session_readiness(true, Some(&empty), false),
+            (false, 0)
+        );
+        assert_eq!(
+            compute_chrome_session_readiness(true, Some(&empty), true),
+            (true, 1)
+        );
+        assert_eq!(
+            compute_chrome_session_readiness(false, Some(&empty), true),
+            (false, 1)
+        );
+
+        let with_pub = SessionVaultSummary {
+            publishers: vec![PublisherSessionSummary {
+                publisher: "elsevier".into(),
+                cookie_count: 3,
+                state: "present".into(),
+                ..Default::default()
+            }],
+            schools: vec![SchoolSessionSummary {
+                school_id: "test".into(),
+                cookie_count: 1,
+                state: "expired".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_chrome_session_readiness(true, Some(&with_pub), false),
+            (true, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_results_to_zotero_resolves_named_collection_via_mock_api() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_http(stream: &mut tokio::net::TcpStream) -> String {
+            let mut buf = Vec::new();
+            loop {
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&chunk[..n]);
+                let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                if buf.len() - (end + 4) >= len {
+                    break;
+                }
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
+        let pdf_file = tempfile::Builder::new().suffix(".pdf").tempfile().unwrap();
+        std::fs::write(pdf_file.path(), b"%PDF-1.4 fake test pdf").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let reply = |body: &str, extra_hdr: &str| {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra_hdr}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            // 1. GET /api/users/0/collections
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req = read_http(&mut s).await;
+            assert!(
+                req.starts_with("GET /api/users/0/collections HTTP/1.1"),
+                "{req}"
+            );
+            let cols = r#"[{"key":"CERV1234","data":{"name":"宫颈癌","parentCollection":false}}]"#;
+            s.write_all(reply(cols, "").as_bytes()).await.unwrap();
+            drop(s);
+
+            // 2. GET /api/ (probe)
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req = read_http(&mut s).await;
+            assert!(req.starts_with("GET /api/ HTTP/1.1"), "{req}");
+            s.write_all(reply("", "Zotero-Server-ID: srv123\r\n").as_bytes())
+                .await
+                .unwrap();
+            drop(s);
+
+            // 3. POST /api/local/authorize
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req = read_http(&mut s).await;
+            assert!(
+                req.starts_with("POST /api/local/authorize HTTP/1.1"),
+                "{req}"
+            );
+            s.write_all(reply(r#"{"key":"mockkey"}"#, "").as_bytes())
+                .await
+                .unwrap();
+            drop(s);
+
+            // 4. POST /api/users/0/items (parent journalArticle)
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req = read_http(&mut s).await;
+            assert!(req.starts_with("POST /api/users/0/items HTTP/1.1"), "{req}");
+            assert!(
+                req.contains(r#""collections":["CERV1234"]"#),
+                "expected resolved collection key CERV1234 in payload: {req}"
+            );
+            s.write_all(reply(r#"{"success":{"0":"PARENT01"},"failed":{}}"#, "").as_bytes())
+                .await
+                .unwrap();
+            drop(s);
+
+            // 5. POST /api/users/0/items (child attachment)
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req = read_http(&mut s).await;
+            assert!(req.starts_with("POST /api/users/0/items HTTP/1.1"), "{req}");
+            assert!(req.contains(r#""parentItem":"PARENT01""#), "{req}");
+            s.write_all(reply(r#"{"success":{"0":"ATTACH01"},"failed":{}}"#, "").as_bytes())
+                .await
+                .unwrap();
+            drop(s);
+
+            // 6. POST /api/users/0/items/ATTACH01/file (upload auth -> exists=1 short-circuit)
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req = read_http(&mut s).await;
+            assert!(
+                req.starts_with("POST /api/users/0/items/ATTACH01/file HTTP/1.1"),
+                "{req}"
+            );
+            s.write_all(reply(r#"{"exists":1}"#, "").as_bytes())
+                .await
+                .unwrap();
+            drop(s);
+        });
+
+        let paper = PaperRef {
+            doi: Some("10.1000/cerv".into()),
+            title: Some("Cervical MRI Study".into()),
+            ..Default::default()
+        };
+        let mut results = vec![PaperResult {
+            status: OutcomeStatus::FetchedOa,
+            doi: paper.doi.clone(),
+            artifact: Some(paperforge_fetch::domain::Artifact {
+                path: pdf_file.path().to_path_buf(),
+                sha256: "abc".into(),
+                bytes: 22,
+                format: paperforge_fetch::domain::Format::Pdf,
+                version: None,
+                source: paperforge_fetch::domain::ProviderId::EuropePmc,
+                verification: Default::default(),
+            }),
+            ..PaperResult::new(&paper)
+        }];
+
+        attach_results_to_zotero(
+            &mut results,
+            &[paper],
+            &format!("http://{addr}"),
+            Some("宫颈癌"),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(results[0].zotero_key.as_deref(), Some("PARENT01"));
+        assert_eq!(results[0].zotero_collection.as_deref(), Some("CERV1234"));
+        server.await.unwrap();
     }
 }

@@ -188,6 +188,263 @@ pub enum RuntimeEvent {
         fulltext_md_path: Option<String>,
         paperforge_ready: bool,
     },
+    DownloadProgress {
+        paper: String,
+        doi: Option<String>,
+        provider: Option<String>,
+        bytes_done: u64,
+        bytes_total: Option<u64>,
+        pct: Option<f64>,
+    },
+}
+
+/// Compute download completion percentage rounded to 1 decimal place (`0.0..=100.0`).
+pub fn compute_progress_pct(bytes_done: u64, bytes_total: Option<u64>) -> Option<f64> {
+    let total = bytes_total?;
+    if total == 0 {
+        return None;
+    }
+    let raw = (bytes_done as f64 / total as f64) * 100.0;
+    Some((raw.clamp(0.0, 100.0) * 10.0).round() / 10.0)
+}
+
+/// Structured machine-readable NDJSON progress event emitted by `--progress`.
+/// Designed so PaperForge's Fetch Drawer renders crisp single-line status rows.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum FetchProgressEvent {
+    Resolving {
+        paper: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        doi: Option<String>,
+    },
+    Downloading {
+        paper: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        doi: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        bytes_done: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bytes_total: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pct: Option<f64>,
+    },
+    ZoteroAttaching {
+        paper: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        doi: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zotero_collection: Option<String>,
+    },
+    NeedsChromeLogin {
+        paper: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        doi: Option<String>,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        publisher: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    Done {
+        paper: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        doi: Option<String>,
+        source_channel: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zotero_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zotero_collection: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pdf_path: Option<String>,
+        elapsed_ms: u64,
+    },
+    Failed {
+        paper: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        doi: Option<String>,
+        code: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
+}
+
+impl FetchProgressEvent {
+    /// Convert a live `RuntimeEvent` into a CLI NDJSON progress event when relevant.
+    /// Terminal `Done`/`Failed` events are emitted explicitly after optional Zotero
+    /// attachment so they carry the final `zotero_key` and `zotero_collection`.
+    pub fn from_runtime_event(event: &RuntimeEvent) -> Option<Self> {
+        match event {
+            RuntimeEvent::PaperStatus {
+                paper, doi, state, ..
+            } if state == "resolving" => Some(Self::Resolving {
+                paper: paper.clone(),
+                doi: doi.clone(),
+            }),
+            RuntimeEvent::DownloadProgress {
+                paper,
+                doi,
+                provider,
+                bytes_done,
+                bytes_total,
+                pct,
+            } => Some(Self::Downloading {
+                paper: paper.clone(),
+                doi: doi.clone(),
+                provider: provider.clone(),
+                bytes_done: *bytes_done,
+                bytes_total: *bytes_total,
+                pct: *pct,
+            }),
+            RuntimeEvent::ManualRequired {
+                action_id,
+                paper_key,
+                doi,
+                url,
+                publisher,
+                reason,
+                solvable,
+                ..
+            } if *solvable => Some(Self::NeedsChromeLogin {
+                paper: paper_key.clone(),
+                doi: doi.clone(),
+                url: url.clone(),
+                action_id: Some(action_id.clone()),
+                publisher: publisher.clone(),
+                reason: Some(reason.clone()),
+            }),
+            RuntimeEvent::LoginRequired {
+                channel,
+                target,
+                doi,
+                message,
+            } => {
+                let url = target.as_deref().filter(|s| !s.trim().is_empty())?;
+                let paper = doi
+                    .as_deref()
+                    .map(|d| format!("doi:{}", d.to_ascii_lowercase()))
+                    .unwrap_or_else(|| channel.clone());
+                Some(Self::NeedsChromeLogin {
+                    paper,
+                    doi: doi.clone(),
+                    url: url.to_string(),
+                    action_id: None,
+                    publisher: None,
+                    reason: Some(message.clone()),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Build the terminal `Done` or `Failed` progress event for a completed `PaperResult`.
+    pub fn from_result(
+        paper: &crate::domain::PaperRef,
+        result: &crate::domain::PaperResult,
+    ) -> Self {
+        let paper_key = paper.key();
+        let doi = result.doi.clone().or_else(|| paper.doi.clone());
+        if result.status.is_success() {
+            let source_channel = result
+                .telemetry
+                .route_used
+                .clone()
+                .or_else(|| result.source.map(|s| s.as_str().to_string()))
+                .unwrap_or_else(|| "unknown".to_string());
+            let pdf_path = result
+                .artifact
+                .as_ref()
+                .filter(|a| a.format == crate::domain::Format::Pdf)
+                .map(|a| a.path.display().to_string())
+                .or_else(|| {
+                    result
+                        .format_info
+                        .as_ref()
+                        .and_then(|f| f.synthesized_pdf_path.as_ref())
+                        .map(|p| p.display().to_string())
+                })
+                .or_else(|| {
+                    result
+                        .artifact
+                        .as_ref()
+                        .map(|a| a.path.display().to_string())
+                });
+            let elapsed_ms = result.telemetry.latency_ms.max(result.elapsed_ms);
+            Self::Done {
+                paper: paper_key,
+                doi,
+                source_channel,
+                status: result.status.as_str().to_string(),
+                zotero_key: result.zotero_key.clone(),
+                zotero_collection: result.zotero_collection.clone(),
+                pdf_path,
+                elapsed_ms,
+            }
+        } else {
+            let message = result
+                .message
+                .clone()
+                .or_else(|| result.manual_download.as_ref().map(|g| g.summary.clone()))
+                .unwrap_or_else(|| result.status.as_str().to_string());
+            let url = result
+                .manual_action
+                .as_ref()
+                .map(|a| a.url.clone())
+                .or_else(|| result.manual_download.as_ref().map(|g| g.open_url.clone()));
+            Self::Failed {
+                paper: paper_key,
+                doi,
+                code: result.status.as_str().to_string(),
+                message,
+                url,
+            }
+        }
+    }
+
+    /// Build a `NeedsChromeLogin` event from a finished `PaperResult` when it stopped
+    /// on a solvable login/challenge gate and carries a target URL.
+    pub fn chrome_login_from_result(
+        paper: &crate::domain::PaperRef,
+        result: &crate::domain::PaperResult,
+    ) -> Option<Self> {
+        if !result.status.is_manual_solvable() {
+            return None;
+        }
+        let doi = result.doi.clone().or_else(|| paper.doi.clone());
+        if let Some(action) = &result.manual_action {
+            if action.solvable && !action.url.trim().is_empty() {
+                return Some(Self::NeedsChromeLogin {
+                    paper: paper.key(),
+                    doi,
+                    url: action.url.clone(),
+                    action_id: Some(action.action_id.clone()),
+                    publisher: action.publisher.clone(),
+                    reason: Some(action.reason.clone()),
+                });
+            }
+        }
+        let url = result
+            .manual_download
+            .as_ref()
+            .map(|g| g.open_url.clone())
+            .filter(|u| !u.trim().is_empty())?;
+        Some(Self::NeedsChromeLogin {
+            paper: paper.key(),
+            doi,
+            url,
+            action_id: None,
+            publisher: result
+                .manual_download
+                .as_ref()
+                .and_then(|g| g.publisher.clone()),
+            reason: result.message.clone(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -833,6 +1090,13 @@ impl EventBus {
                     entry.updated_seq = seq;
                 }
                 RuntimeEvent::LoginRequired { .. } => {}
+                RuntimeEvent::DownloadProgress { .. } => {
+                    // Forward to live subscribers only; do not evict lifecycle
+                    // events from the bounded recent_events ring buffer.
+                    drop(snap);
+                    let _ = self.inner.tx.send(envelope.clone());
+                    return envelope;
+                }
             }
             snap.recent_events.push_back(envelope.clone());
             while snap.recent_events.len() > 200 {
@@ -1171,6 +1435,25 @@ impl EventBus {
             paperforge_ready,
         });
     }
+
+    pub fn download_progress(
+        &self,
+        paper: &str,
+        doi: Option<&str>,
+        provider: Option<&str>,
+        bytes_done: u64,
+        bytes_total: Option<u64>,
+    ) {
+        let pct = compute_progress_pct(bytes_done, bytes_total);
+        self.publish(RuntimeEvent::DownloadProgress {
+            paper: paper.to_string(),
+            doi: doi.map(ToString::to_string),
+            provider: provider.map(ToString::to_string),
+            bytes_done,
+            bytes_total,
+            pct,
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1257,5 +1540,104 @@ mod tests {
         assert_eq!(snap.metrics.warm_daemon_tasks, 1);
         assert_eq!(snap.papers["doi:10.1/x"].state, "done");
         assert!(snap.seq >= 11);
+    }
+
+    #[test]
+    fn progress_events_serialize_expected_schema_and_pct() {
+        assert_eq!(compute_progress_pct(50, Some(200)), Some(25.0));
+        assert_eq!(compute_progress_pct(1, Some(3)), Some(33.3));
+        assert_eq!(compute_progress_pct(500, Some(200)), Some(100.0));
+        assert_eq!(compute_progress_pct(50, Some(0)), None);
+        assert_eq!(compute_progress_pct(50, None), None);
+
+        let resolving = serde_json::to_value(FetchProgressEvent::Resolving {
+            paper: "doi:10.1038/x".into(),
+            doi: Some("10.1038/x".into()),
+        })
+        .unwrap();
+        assert_eq!(resolving["stage"], "resolving");
+        assert_eq!(resolving["paper"], "doi:10.1038/x");
+        assert_eq!(resolving["doi"], "10.1038/x");
+
+        let downloading = serde_json::to_value(FetchProgressEvent::Downloading {
+            paper: "doi:10.1038/x".into(),
+            doi: Some("10.1038/x".into()),
+            provider: Some("europepmc".into()),
+            bytes_done: 512,
+            bytes_total: Some(1024),
+            pct: compute_progress_pct(512, Some(1024)),
+        })
+        .unwrap();
+        assert_eq!(downloading["stage"], "downloading");
+        assert_eq!(downloading["bytes_done"], 512);
+        assert_eq!(downloading["bytes_total"], 1024);
+        assert_eq!(downloading["pct"], 50.0);
+
+        let needs_login = serde_json::to_value(FetchProgressEvent::NeedsChromeLogin {
+            paper: "doi:10.1016/s0140-6736(24)00001-1".into(),
+            doi: Some("10.1016/s0140-6736(24)00001-1".into()),
+            url: "https://www.sciencedirect.com/science/article/pii/S0140673624000011".into(),
+            action_id: Some("act-42".into()),
+            publisher: Some("elsevier".into()),
+            reason: Some("institutional_sso".into()),
+        })
+        .unwrap();
+        assert_eq!(needs_login["stage"], "needs_chrome_login");
+        assert_eq!(
+            needs_login["url"],
+            "https://www.sciencedirect.com/science/article/pii/S0140673624000011"
+        );
+        assert_eq!(needs_login["action_id"], "act-42");
+
+        let done = serde_json::to_value(FetchProgressEvent::Done {
+            paper: "doi:10.1038/x".into(),
+            doi: Some("10.1038/x".into()),
+            source_channel: "europepmc".into(),
+            status: "FETCHED_OA".into(),
+            zotero_key: Some("ITEM1234".into()),
+            zotero_collection: Some("CERV1234".into()),
+            pdf_path: Some("out/10.1038_x.pdf".into()),
+            elapsed_ms: 420,
+        })
+        .unwrap();
+        assert_eq!(done["stage"], "done");
+        assert_eq!(done["source_channel"], "europepmc");
+        assert_eq!(done["zotero_key"], "ITEM1234");
+        assert_eq!(done["zotero_collection"], "CERV1234");
+        assert_eq!(done["pdf_path"], "out/10.1038_x.pdf");
+
+        let failed = serde_json::to_value(FetchProgressEvent::Failed {
+            paper: "doi:10.1000/bad".into(),
+            doi: Some("10.1000/bad".into()),
+            code: "NOT_ENTITLED".into(),
+            message: "institution lacks subscription".into(),
+            url: None,
+        })
+        .unwrap();
+        assert_eq!(failed["stage"], "failed");
+        assert_eq!(failed["code"], "NOT_ENTITLED");
+        assert_eq!(failed["message"], "institution lacks subscription");
+        assert!(failed.get("url").is_none());
+    }
+
+    #[test]
+    fn download_progress_streams_without_polluting_recent_events() {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        bus.download_progress("doi:10.1/x", Some("10.1/x"), Some("oa"), 1024, Some(4096));
+        let env = rx.try_recv().expect("live subscriber gets progress");
+        let mapped = FetchProgressEvent::from_runtime_event(&env.event).unwrap();
+        assert_eq!(
+            mapped,
+            FetchProgressEvent::Downloading {
+                paper: "doi:10.1/x".into(),
+                doi: Some("10.1/x".into()),
+                provider: Some("oa".into()),
+                bytes_done: 1024,
+                bytes_total: Some(4096),
+                pct: Some(25.0),
+            }
+        );
+        assert!(bus.snapshot().recent_events.is_empty());
     }
 }
