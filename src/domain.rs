@@ -613,6 +613,8 @@ pub struct PaperResult {
     pub zotero_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zotero_collection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zotero_status: Option<String>,
     #[serde(default)]
     pub elapsed_ms: u64,
     #[serde(default)]

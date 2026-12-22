@@ -261,6 +261,10 @@ pub struct Fetcher {
     browser_manager: Arc<BrowserManager>,
     verify_sem: Arc<Semaphore>,
     cost_spent_usd: Arc<std::sync::Mutex<f64>>,
+    /// Set once a Springer Nature `/xmldata/jats` call returns 401/403 while
+    /// `/openaccess/jats` accepts the key, so subsequent DOIs skip the paid
+    /// endpoint and avoid wasted 403 round-trips.
+    springer_oa_only: Arc<std::sync::atomic::AtomicBool>,
     inflight: Arc<std::sync::Mutex<HashMap<String, Arc<watch::Sender<bool>>>>>,
     recent_results: Arc<std::sync::Mutex<HashMap<String, (PaperResult, Instant)>>>,
     manual_auto_active: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
@@ -352,6 +356,7 @@ impl Fetcher {
             browser_manager,
             verify_sem: Arc::new(Semaphore::new(VERIFY_CONCURRENCY)),
             cost_spent_usd: Arc::new(std::sync::Mutex::new(0.0)),
+            springer_oa_only: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             recent_results: Arc::new(std::sync::Mutex::new(HashMap::new())),
             manual_auto_active: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
@@ -387,6 +392,13 @@ impl Fetcher {
 
     pub fn session_vault(&self) -> &Arc<SessionVault> {
         &self.vault
+    }
+
+    /// True once this `Fetcher` has learned that `SPRINGER_API_KEY` only
+    /// grants access to the free `/openaccess/jats` endpoint.
+    pub fn springer_oa_only(&self) -> bool {
+        self.springer_oa_only
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn sync_vault_cookies(&self) {
@@ -3402,6 +3414,14 @@ impl Fetcher {
             url = self.institution.prepare_url(&url)?;
         }
         if candidate.provider == ProviderId::Springer {
+            if self
+                .springer_oa_only
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                if let Some(oa_url) = crate::providers::tdm::springer_oa_fallback_url(&url) {
+                    url = oa_url;
+                }
+            }
             let key =
                 self.config.springer_api_key.as_deref().ok_or_else(|| {
                     FetchError::Config("SPRINGER_API_KEY is not configured".into())
@@ -3545,7 +3565,52 @@ impl Fetcher {
             }
         };
 
-        let status = response.status();
+        let mut status = response.status();
+        // Springer Nature dual-endpoint fallback: when `/xmldata/jats` (paid
+        // Full Text API) returns 401/403, transparently retry the free
+        // `/openaccess/jats` endpoint. If `/openaccess/jats` accepts the key
+        // (any status other than 401/403), cache `springer_oa_only` so future
+        // DOIs skip `/xmldata/jats` with zero wasted round-trip.
+        if candidate.provider == ProviderId::Springer
+            && matches!(status.as_u16(), 401 | 403)
+            && !self
+                .springer_oa_only
+                .load(std::sync::atomic::Ordering::Relaxed)
+            && !candidate.url.contains("/openaccess/jats")
+            && !response.url().path().contains("/openaccess/jats")
+        {
+            if let Some(oa_url) = crate::providers::tdm::springer_oa_fallback_url(&candidate.url) {
+                let prev_code = status.as_u16();
+                let oa_candidate = Candidate {
+                    url: oa_url.clone(),
+                    ..candidate.clone()
+                };
+                match self.send_download_request(&oa_candidate, &oa_url).await {
+                    Ok(oa_resp) => {
+                        let oa_code = oa_resp.status().as_u16();
+                        if !matches!(oa_code, 401 | 403) {
+                            self.springer_oa_only
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        unexpected_events.push((
+                            "springer_oa_fallback".to_string(),
+                            format!("{prev_code} -> /openaccess/jats ({oa_code})"),
+                        ));
+                        tracing::info!(
+                            doi = paper.doi.as_deref().unwrap_or(""),
+                            prev_status = prev_code,
+                            oa_status = oa_code,
+                            "springer TDM returned {prev_code}; fell back to /openaccess/jats ({oa_code})"
+                        );
+                        response = oa_resp;
+                        status = response.status();
+                    }
+                    Err(err) => {
+                        tracing::debug!(%err, "springer /openaccess/jats fallback request failed");
+                    }
+                }
+            }
+        }
         if status.is_success() {
             if let Some(resp_host) = host_from_url(response.url().as_str()) {
                 self.limiter.record_success(&resp_host);
@@ -6582,5 +6647,236 @@ mod tests {
             .steps
             .iter()
             .any(|s| s.contains("No manual browser action")));
+    }
+
+    fn make_springer_jats_response(doi: &str, title: &str) -> String {
+        let body = "This clinical validation study evaluates multi-center diagnostic accuracy and image reconstruction performance using prospective magnetic resonance imaging cohorts. ".repeat(3);
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<response>
+  <apiMessage>This XML was provided by Springer Nature</apiMessage>
+  <query>doi:{doi}</query>
+  <records>
+    <article>
+      <front>
+        <article-meta>
+          <article-id pub-id-type="doi">{doi}</article-id>
+          <title-group><article-title>{title}</article-title></title-group>
+        </article-meta>
+      </front>
+      <body><sec><title>Results</title><p>{body}</p></sec></body>
+    </article>
+  </records>
+</response>"#
+        )
+    }
+
+    async fn spawn_springer_mock(
+        mode: &'static str,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let paths_bg = paths.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let paths_req = paths_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    paths_req.lock().unwrap().push(path.clone());
+                    let doi = path
+                        .split("q=doi:")
+                        .nth(1)
+                        .and_then(|s| s.split('&').next())
+                        .unwrap_or("10.1007/s10001-024-00001-1");
+                    let (status_line, content_type, body) = match mode {
+                        "fulltext_ok" => (
+                            "200 OK",
+                            "application/xml",
+                            make_springer_jats_response(doi, "Fulltext Springer Article"),
+                        ),
+                        "oa_only" => {
+                            if path.starts_with("/xmldata/jats") {
+                                (
+                                    "403 Forbidden",
+                                    "application/json",
+                                    r#"{"message":"not entitled to fulltext"}"#.to_string(),
+                                )
+                            } else {
+                                (
+                                    "200 OK",
+                                    "application/xml",
+                                    make_springer_jats_response(doi, "OA Springer Article"),
+                                )
+                            }
+                        }
+                        "invalid_both" => (
+                            "401 Unauthorized",
+                            "application/json",
+                            r#"{"message":"invalid api key"}"#.to_string(),
+                        ),
+                        _ => ("404 Not Found", "text/plain", "not found".to_string()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), paths)
+    }
+
+    #[tokio::test]
+    async fn springer_fulltext_key_succeeds_on_xmldata_without_fallback() {
+        let (base, paths) = spawn_springer_mock("fulltext_ok").await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.data_dir = dir.path().join("data");
+        cfg.output_dir = dir.path().join("out");
+        cfg.browser_enabled = false;
+        cfg.institution_enabled = false;
+        cfg.springer_api_key = Some("FULLTEXT_KEY".into());
+        cfg.springer_base = base.clone();
+        let fetcher = Fetcher::new(cfg).unwrap();
+
+        let paper = PaperRef {
+            doi: Some("10.1007/s10001-024-00001-1".into()),
+            title: Some("Fulltext Springer Article".into()),
+            ..Default::default()
+        };
+        let cand = Candidate {
+            provider: ProviderId::Springer,
+            url: format!("{base}/xmldata/jats?q=doi:10.1007/s10001-024-00001-1"),
+            version: Some(Version::Published),
+            format: Format::JatsXml,
+            priority: 60,
+            route_cost: RouteCost::RequiresAuth,
+        };
+        let outcome = fetcher.download_inner(&cand, &paper).await;
+        assert!(
+            matches!(outcome, DownloadOutcome::Success { .. }),
+            "expected success, got {outcome:?}"
+        );
+        assert!(!fetcher.springer_oa_only());
+        let recorded = paths.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].starts_with("/xmldata/jats?"));
+        assert!(recorded[0].contains("api_key=FULLTEXT_KEY"));
+    }
+
+    #[tokio::test]
+    async fn springer_oa_only_key_falls_back_and_caches_for_next_doi() {
+        let (base, paths) = spawn_springer_mock("oa_only").await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.data_dir = dir.path().join("data");
+        cfg.output_dir = dir.path().join("out");
+        cfg.browser_enabled = false;
+        cfg.institution_enabled = false;
+        cfg.springer_api_key = Some("OA_ONLY_KEY".into());
+        cfg.springer_base = base.clone();
+        let fetcher = Fetcher::new(cfg).unwrap();
+
+        // 1st DOI: /xmldata/jats returns 403 -> transparent fallback to /openaccess/jats -> 200 OK
+        let paper1 = PaperRef {
+            doi: Some("10.1038/s41586-024-00001-x".into()),
+            title: Some("OA Springer Article".into()),
+            ..Default::default()
+        };
+        let cand1 = Candidate {
+            provider: ProviderId::Springer,
+            url: format!("{base}/xmldata/jats?q=doi:10.1038/s41586-024-00001-x"),
+            version: Some(Version::Published),
+            format: Format::JatsXml,
+            priority: 60,
+            route_cost: RouteCost::RequiresAuth,
+        };
+        let out1 = fetcher.download_inner(&cand1, &paper1).await;
+        assert!(
+            matches!(out1, DownloadOutcome::Success { .. }),
+            "expected OA fallback success, got {out1:?}"
+        );
+        assert!(fetcher.springer_oa_only(), "should cache springer_oa_only");
+        {
+            let recorded = paths.lock().unwrap().clone();
+            assert_eq!(recorded.len(), 2, "expected 403 then OA retry: {recorded:?}");
+            assert!(recorded[0].starts_with("/xmldata/jats?"));
+            assert!(recorded[1].starts_with("/openaccess/jats?"));
+        }
+
+        // 2nd DOI: skips /xmldata/jats completely, goes straight to /openaccess/jats!
+        paths.lock().unwrap().clear();
+        let paper2 = PaperRef {
+            doi: Some("10.1186/s12885-024-00002-2".into()),
+            title: Some("OA Springer Article".into()),
+            ..Default::default()
+        };
+        let cand2 = Candidate {
+            provider: ProviderId::Springer,
+            url: format!("{base}/xmldata/jats?q=doi:10.1186/s12885-024-00002-2"),
+            version: Some(Version::Published),
+            format: Format::JatsXml,
+            priority: 60,
+            route_cost: RouteCost::RequiresAuth,
+        };
+        let out2 = fetcher.download_inner(&cand2, &paper2).await;
+        assert!(
+            matches!(out2, DownloadOutcome::Success { .. }),
+            "expected cached OA success, got {out2:?}"
+        );
+        let recorded2 = paths.lock().unwrap().clone();
+        assert_eq!(
+            recorded2.len(),
+            1,
+            "second DOI must skip /xmldata/jats: {recorded2:?}"
+        );
+        assert!(recorded2[0].starts_with("/openaccess/jats?"));
+    }
+
+    #[tokio::test]
+    async fn springer_invalid_key_on_both_endpoints_does_not_cache_oa_only() {
+        let (base, paths) = spawn_springer_mock("invalid_both").await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.data_dir = dir.path().join("data");
+        cfg.output_dir = dir.path().join("out");
+        cfg.browser_enabled = false;
+        cfg.institution_enabled = false;
+        cfg.springer_api_key = Some("BAD_KEY".into());
+        cfg.springer_base = base.clone();
+        let fetcher = Fetcher::new(cfg).unwrap();
+
+        let paper = PaperRef {
+            doi: Some("10.1057/s41286-024-00003-3".into()),
+            ..Default::default()
+        };
+        let cand = Candidate {
+            provider: ProviderId::Springer,
+            url: format!("{base}/xmldata/jats?q=doi:10.1057/s41286-024-00003-3"),
+            version: Some(Version::Published),
+            format: Format::JatsXml,
+            priority: 60,
+            route_cost: RouteCost::RequiresAuth,
+        };
+        let out = fetcher.download_inner(&cand, &paper).await;
+        assert!(matches!(out, DownloadOutcome::Failure { .. }));
+        assert!(!fetcher.springer_oa_only());
+        assert_eq!(paths.lock().unwrap().len(), 2);
     }
 }

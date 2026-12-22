@@ -260,6 +260,8 @@ pub enum FetchProgressEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         zotero_collection: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        zotero_status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         pdf_path: Option<String>,
         elapsed_ms: u64,
     },
@@ -382,6 +384,7 @@ impl FetchProgressEvent {
                 status: result.status.as_str().to_string(),
                 zotero_key: result.zotero_key.clone(),
                 zotero_collection: result.zotero_collection.clone(),
+                zotero_status: result.zotero_status.clone(),
                 pdf_path,
                 elapsed_ms,
             }
@@ -1596,6 +1599,7 @@ mod tests {
             status: "FETCHED_OA".into(),
             zotero_key: Some("ITEM1234".into()),
             zotero_collection: Some("CERV1234".into()),
+            zotero_status: Some("attached_api".into()),
             pdf_path: Some("out/10.1038_x.pdf".into()),
             elapsed_ms: 420,
         })
@@ -1604,6 +1608,7 @@ mod tests {
         assert_eq!(done["source_channel"], "europepmc");
         assert_eq!(done["zotero_key"], "ITEM1234");
         assert_eq!(done["zotero_collection"], "CERV1234");
+        assert_eq!(done["zotero_status"], "attached_api");
         assert_eq!(done["pdf_path"], "out/10.1038_x.pdf");
 
         let failed = serde_json::to_value(FetchProgressEvent::Failed {

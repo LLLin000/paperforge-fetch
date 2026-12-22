@@ -1,21 +1,53 @@
-//! Zotero 10+ Local API writer (`http://localhost:23119/api`).
+//! Zotero Local writer supporting Zotero 6, 7, 8, and 10+ with 3-tier fallback:
+//!
+//! - **Tier 1**: Zotero 10+ Local REST API (`http://127.0.0.1:23119/api/users/0/items`)
+//!   with `Zotero-Server-ID` and `Zotero-API-Key` (granted via `POST /api/local/authorize`).
+//! - **Tier 2**: Built-in Zotero Connector Local HTTP protocol
+//!   (`http://127.0.0.1:23119/connector/*`) — works on Zotero 6, 7, 8, AND 10
+//!   with zero plugins and zero API key required.
+//! - **Tier 3**: Graceful local staging fallback when Zotero desktop is not
+//!   running — preserves the verified artifact in `output_dir` and reports
+//!   `zotero_status: "staged_locally"`.
 //!
 //! Docs:
 //! - https://www.zotero.org/support/dev/web_api/v3/local_api
 //! - https://www.zotero.org/support/dev/web_api/v3/write_requests
 //! - https://www.zotero.org/support/dev/web_api/v3/file_upload
-//!
-//! Reads need no auth. Writes need `Zotero-Server-ID` (every write, incl.
-//! `POST /api/local/authorize`; missing → 428) and a local API key granted at
-//! runtime via authorize (`Zotero-API-Key`; consumed on first successful use
-//! unless `remember=true`). The upload-bytes step (step 2 of file upload) is
-//! authorized by the upload key alone: no API key, no Server-ID.
 
 use crate::domain::PaperRef;
 use crate::error::{FetchError, Result};
 use crate::format_adapter::CanonicalFulltext;
 use std::path::Path;
 use std::sync::Mutex;
+
+const CONNECTOR_API_VERSION: &str = "2";
+
+/// Result of attempting to write a verified paper into Zotero.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ZoteroWriteOutcome {
+    /// One of `"attached_api"`, `"attached_connector"`, or `"staged_locally"`.
+    pub zotero_status: String,
+    /// Created Zotero item key (Tier 1) or connector item ID (Tier 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zotero_key: Option<String>,
+    /// Resolved collection key (Tier 1) or matched collection target name/ID (Tier 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zotero_collection: Option<String>,
+    /// Optional human-readable diagnostic message (e.g. fallback or offline staging note).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// A collection target returned by `POST /connector/getSelectedCollection`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct ConnectorCollectionTarget {
+    pub id: serde_json::Value,
+    pub name: String,
+    #[serde(default)]
+    pub level: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
 
 /// A created/updated Zotero item.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -40,10 +72,12 @@ pub fn looks_like_zotero_key(s: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
-/// Client for the Zotero 10+ Local API.
+/// Client for the Zotero Local API (v10+) and Zotero Connector HTTP server (v6/7/8/10+).
 ///
-/// `new` normalizes the base URL to `<origin>/api` (trailing slash tolerated).
+/// `new` normalizes the REST base URL to `<origin>/api` and derives the
+/// Connector base URL as `<origin>/connector`.
 pub struct ZoteroClient {
+    origin: String,
     base: String,
     server_id: Mutex<Option<String>>,
     api_key: Mutex<Option<String>>,
@@ -53,28 +87,48 @@ pub struct ZoteroClient {
 impl ZoteroClient {
     pub fn new(base_url: &str) -> Result<Self> {
         let parsed = url::Url::parse(base_url)?;
+        let origin = format!("{}://{}", parsed.scheme(), parsed.authority());
         // Last non-empty path segment, or "api" when the URL has no path.
         let seg = parsed
             .path()
             .split('/')
             .rfind(|c| !c.is_empty())
             .unwrap_or("api");
-        let base = format!("{}://{}/{}", parsed.scheme(), parsed.authority(), seg);
+        let base = format!("{origin}/{seg}");
+        let mut builder = reqwest::Client::builder();
+        if matches!(
+            parsed.host_str(),
+            Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+        ) {
+            builder = builder.no_proxy();
+        }
+        let http = builder.build()?;
         Ok(Self {
+            origin,
             base,
             server_id: Mutex::new(None),
             api_key: Mutex::new(None),
-            http: reqwest::Client::new(),
+            http,
         })
     }
 
-    /// Normalized base URL, e.g. `http://localhost:23119/api`.
+    /// Normalized REST base URL, e.g. `http://localhost:23119/api`.
     pub fn base_url(&self) -> &str {
         &self.base
     }
 
+    /// Built-in Zotero Connector base URL, e.g. `http://localhost:23119/connector`.
+    pub fn connector_base_url(&self) -> String {
+        format!("{}/connector", self.origin)
+    }
+
     pub fn server_id(&self) -> Option<String> {
         self.server_id.lock().unwrap().clone()
+    }
+
+    /// Current local API key, if one has been granted or configured.
+    pub fn api_key(&self) -> Option<String> {
+        self.api_key.lock().unwrap().clone()
     }
 
     /// Overwrite the local API key (e.g. a persisted key from a `remember=true` grant).
@@ -306,6 +360,329 @@ impl ZoteroClient {
         self.upload_attachment(&parent, artifact_path, title.as_deref())
             .await?;
         Ok(parent)
+    }
+
+    // ── Tier 2: Zotero 6/7/8/10 built-in Connector Local HTTP protocol ───
+
+    /// `POST <origin>/connector/ping` with `{}`. Returns `Ok(true)` when Zotero
+    /// desktop is running and exposes the Connector HTTP endpoint.
+    pub async fn connector_ping(&self) -> Result<bool> {
+        let resp = self
+            .http
+            .post(format!("{}/connector/ping", self.origin))
+            .header("Content-Type", "application/json")
+            .header("X-Zotero-Connector-API-Version", CONNECTOR_API_VERSION)
+            .timeout(std::time::Duration::from_secs(2))
+            .body("{}")
+            .send()
+            .await?;
+        Ok(resp.status().is_success())
+    }
+
+    /// `POST <origin>/connector/getSelectedCollection` with `{}`. Lists the
+    /// user's collections/targets exposed by the running Zotero desktop app.
+    pub async fn connector_get_selected_collection(&self) -> Result<Vec<ConnectorCollectionTarget>> {
+        let resp = self
+            .http
+            .post(format!("{}/connector/getSelectedCollection", self.origin))
+            .header("Content-Type", "application/json")
+            .header("X-Zotero-Connector-API-Version", CONNECTOR_API_VERSION)
+            .timeout(std::time::Duration::from_secs(5))
+            .body("{}")
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(zotero_http_error(resp).await);
+        }
+        let raw: serde_json::Value = resp.json().await.map_err(FetchError::Http)?;
+        Ok(parse_connector_targets_json(&raw))
+    }
+
+    /// `POST <origin>/connector/saveItems` creating a bibliographic item in the
+    /// active connector session.
+    pub async fn connector_save_items(
+        &self,
+        session_id: &str,
+        uri: &str,
+        item: &serde_json::Value,
+    ) -> Result<()> {
+        let body = serde_json::json!({
+            "sessionID": session_id,
+            "uri": uri,
+            "items": [item],
+        })
+        .to_string();
+        let resp = self
+            .http
+            .post(format!("{}/connector/saveItems", self.origin))
+            .header("Content-Type", "application/json")
+            .header("X-Zotero-Connector-API-Version", CONNECTOR_API_VERSION)
+            .body(body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(zotero_http_error(resp).await);
+        }
+        Ok(())
+    }
+
+    /// `POST <origin>/connector/updateSession` routing items in `session_id` to
+    /// the given collection target ID returned by `getSelectedCollection`.
+    pub async fn connector_update_session(
+        &self,
+        session_id: &str,
+        target: &serde_json::Value,
+    ) -> Result<()> {
+        let body = serde_json::json!({
+            "sessionID": session_id,
+            "target": target,
+            "tags": [],
+        })
+        .to_string();
+        let resp = self
+            .http
+            .post(format!("{}/connector/updateSession", self.origin))
+            .header("Content-Type", "application/json")
+            .header("X-Zotero-Connector-API-Version", CONNECTOR_API_VERSION)
+            .body(body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(zotero_http_error(resp).await);
+        }
+        Ok(())
+    }
+
+    /// `POST <origin>/connector/saveAttachment` streaming raw artifact bytes
+    /// with `X-Zotero-Connector-API-Version: 2` and ASCII-safe `X-Metadata`.
+    pub async fn connector_save_attachment(
+        &self,
+        session_id: &str,
+        parent_item_id: &str,
+        file_path: &Path,
+        title: Option<&str>,
+        url: Option<&str>,
+    ) -> Result<()> {
+        let filename = file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("paper.pdf");
+        let content_type = infer_attachment_content_type(filename);
+        let meta = serde_json::json!({
+            "sessionID": session_id,
+            "parentItemID": parent_item_id,
+            "title": title.unwrap_or(filename),
+            "url": url.unwrap_or(""),
+        });
+        let meta_header = json_ascii_escape(&meta.to_string());
+        let bytes = tokio::fs::read(file_path).await?;
+        let resp = self
+            .http
+            .post(format!("{}/connector/saveAttachment", self.origin))
+            .header("Content-Type", content_type)
+            .header("X-Zotero-Connector-API-Version", CONNECTOR_API_VERSION)
+            .header("X-Metadata", meta_header)
+            .body(bytes)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(zotero_http_error(resp).await);
+        }
+        Ok(())
+    }
+
+    /// Attach a verified paper & artifact via the built-in Zotero Connector
+    /// HTTP protocol (`ping` → `saveItems` → optional `updateSession` →
+    /// `saveAttachment`). If Zotero is unreachable, returns Tier 3
+    /// `staged_locally` without deleting or modifying `artifact_path`.
+    pub async fn attach_via_connector(
+        &self,
+        paper: &PaperRef,
+        artifact_path: &Path,
+        canonical: Option<&CanonicalFulltext>,
+        collection: Option<&str>,
+    ) -> Result<ZoteroWriteOutcome> {
+        let requested_col = collection
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(ToString::to_string);
+        match self.connector_ping().await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Ok(staged_locally_outcome(
+                    artifact_path,
+                    requested_col,
+                    "Zotero Connector ping returned non-2xx",
+                ));
+            }
+            Err(err) => {
+                return Ok(staged_locally_outcome(
+                    artifact_path,
+                    requested_col,
+                    &format!("Zotero desktop is not running ({err})"),
+                ));
+            }
+        }
+
+        let session_id = format!("pf-{}", uuid::Uuid::new_v4().simple());
+        let item_id = format!("item-{}", uuid::Uuid::new_v4().simple());
+        let item = connector_item_payload(paper, canonical, &item_id);
+        let uri = item
+            .get("url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("https://paperforge.local")
+            .to_string();
+
+        self.connector_save_items(&session_id, &uri, &item).await?;
+
+        let mut matched_collection: Option<String> = None;
+        let mut collection_note: Option<String> = None;
+        if let Some(col_query) = requested_col.as_deref() {
+            match self.connector_get_selected_collection().await {
+                Ok(targets) => {
+                    if let Some(target) = match_connector_target(&targets, col_query) {
+                        self.connector_update_session(&session_id, &target.id)
+                            .await?;
+                        matched_collection = Some(if target.name.trim().is_empty() {
+                            col_query.to_string()
+                        } else {
+                            target.name.clone()
+                        });
+                    } else {
+                        tracing::warn!(
+                            collection = col_query,
+                            "zotero connector: requested collection not found in targets; saving to active collection"
+                        );
+                        collection_note = Some(format!(
+                            "attached via Zotero Connector (collection '{col_query}' not matched; saved to active collection)"
+                        ));
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        collection = col_query,
+                        "zotero connector: getSelectedCollection failed; saving to active collection"
+                    );
+                }
+            }
+        }
+
+        let label = attachment_format_label(artifact_path);
+        let title_base = paper
+            .title
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| {
+                canonical
+                    .map(|c| c.title.as_str())
+                    .filter(|t| !t.trim().is_empty() && *t != "Untitled Research Article")
+            });
+        let title = title_base.map(|t| format!("{t} ({label})"));
+        self.connector_save_attachment(
+            &session_id,
+            &item_id,
+            artifact_path,
+            title.as_deref(),
+            Some(&uri),
+        )
+        .await?;
+
+        Ok(ZoteroWriteOutcome {
+            zotero_status: "attached_connector".to_string(),
+            zotero_key: Some(item_id),
+            zotero_collection: matched_collection,
+            message: collection_note.or_else(|| Some("attached via Zotero Connector".to_string())),
+        })
+    }
+
+    /// 3-Tier universal Zotero writeback:
+    /// 1. Zotero 10+ Local REST API (`/api/users/0/items`) when supported;
+    /// 2. Built-in Zotero Connector HTTP (`/connector/*`) on 404/405/403 or
+    ///    missing `Zotero-Server-ID` (Zotero 6/7/8);
+    /// 3. Local staging (`zotero_status: "staged_locally"`) when Zotero is closed.
+    pub async fn attach_with_fallback(
+        &self,
+        paper: &PaperRef,
+        artifact_path: &Path,
+        canonical: Option<&CanonicalFulltext>,
+        collection: Option<&str>,
+    ) -> Result<ZoteroWriteOutcome> {
+        let requested_col = collection
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(ToString::to_string);
+
+        // Tier 1 probe + optional authorize + collection resolve + attach.
+        let server_id = match self.probe().await {
+            Ok(id) => id,
+            Err(err) if is_api_fallback_error(&err) || is_connect_or_timeout_error(&err) => {
+                tracing::debug!(%err, "zotero REST probe unavailable; falling back to Connector/local staging");
+                return self
+                    .attach_via_connector(paper, artifact_path, canonical, collection)
+                    .await;
+            }
+            Err(err) => return Err(err),
+        };
+        if server_id.is_empty() {
+            return self
+                .attach_via_connector(paper, artifact_path, canonical, collection)
+                .await;
+        }
+        if self.api_key().is_none() {
+            if let Err(err) = self.authorize("PaperForge-fetch").await {
+                if is_api_fallback_error(&err) || is_connect_or_timeout_error(&err) {
+                    tracing::debug!(%err, "zotero REST authorize unavailable; falling back to Connector");
+                    return self
+                        .attach_via_connector(paper, artifact_path, canonical, collection)
+                        .await;
+                }
+                return Err(err);
+            }
+        }
+        let resolved_col = match requested_col.as_deref() {
+            Some(col) => match self.resolve_collection_key(col).await {
+                Ok(key) => Some(key),
+                Err(err) if is_api_fallback_error(&err) || is_connect_or_timeout_error(&err) => {
+                    return self
+                        .attach_via_connector(paper, artifact_path, canonical, collection)
+                        .await;
+                }
+                Err(err) => return Err(err),
+            },
+            None => None,
+        };
+        match self
+            .attach_artifact_with_canonical(
+                paper,
+                artifact_path,
+                canonical,
+                resolved_col.as_deref(),
+            )
+            .await
+        {
+            Ok(key) => Ok(ZoteroWriteOutcome {
+                zotero_status: "attached_api".to_string(),
+                zotero_key: Some(key),
+                zotero_collection: resolved_col,
+                message: None,
+            }),
+            Err(err) if is_api_fallback_error(&err) => {
+                tracing::info!(
+                    %err,
+                    "zotero REST write rejected/unsupported; falling back to Zotero Connector"
+                );
+                self.attach_via_connector(paper, artifact_path, canonical, collection)
+                    .await
+            }
+            Err(err) if is_connect_or_timeout_error(&err) => Ok(staged_locally_outcome(
+                artifact_path,
+                requested_col,
+                &format!("Zotero desktop disconnected ({err})"),
+            )),
+            Err(err) => Err(err),
+        }
     }
 
     /// Add `item_key` to `collection_key`: `GET` the item for its version, then
@@ -855,6 +1232,165 @@ async fn zotero_http_error(resp: reqwest::Response) -> FetchError {
     }
 }
 
+/// True when a Zotero REST API error indicates the endpoint is unsupported
+/// (Zotero 6/7/8) or write-denied, and Tier 2 Connector fallback should run.
+pub fn is_api_fallback_error(err: &FetchError) -> bool {
+    match err {
+        FetchError::Zotero(msg) => {
+            msg.starts_with("403:")
+                || msg.starts_with("428 ")
+                || msg.contains("Zotero-Server-ID missing")
+                || msg.contains("zotero 404 ")
+                || msg.contains("zotero 405 ")
+                || msg.contains("zotero 403 ")
+        }
+        _ => false,
+    }
+}
+
+/// True when a Zotero HTTP error indicates Zotero desktop is unreachable/closed.
+pub fn is_connect_or_timeout_error(err: &FetchError) -> bool {
+    matches!(err, FetchError::Http(e) if e.is_connect() || e.is_timeout())
+}
+
+/// Construct a Tier 3 local-staging outcome without touching the verified file.
+pub fn staged_locally_outcome(
+    artifact_path: &Path,
+    requested_collection: Option<String>,
+    reason: &str,
+) -> ZoteroWriteOutcome {
+    ZoteroWriteOutcome {
+        zotero_status: "staged_locally".to_string(),
+        zotero_key: None,
+        zotero_collection: requested_collection,
+        message: Some(format!(
+            "{reason}; verified artifact kept locally at {}",
+            artifact_path.display()
+        )),
+    }
+}
+
+/// Build a Zotero Connector `saveItems` item payload with a caller-supplied
+/// local item `id` (matched by `X-Metadata.parentItemID` in `saveAttachment`).
+pub fn connector_item_payload(
+    paper: &PaperRef,
+    canonical: Option<&CanonicalFulltext>,
+    local_item_id: &str,
+) -> serde_json::Value {
+    let mut item = journal_article_payload_from_canonical(paper, canonical);
+    if let Some(obj) = item.as_object_mut() {
+        obj.insert(
+            "id".to_string(),
+            serde_json::Value::String(local_item_id.to_string()),
+        );
+    }
+    item
+}
+
+/// Escape non-ASCII characters in a JSON string using `\uXXXX` (and UTF-16
+/// surrogate pairs above U+FFFF) so it is safe inside HTTP header values such
+/// as `X-Metadata`.
+pub fn json_ascii_escape(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for ch in json.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+        } else {
+            let mut buf = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
+}
+
+/// Parse collection targets returned by `POST /connector/getSelectedCollection`.
+pub fn parse_connector_targets_json(raw: &serde_json::Value) -> Vec<ConnectorCollectionTarget> {
+    let mut out = Vec::new();
+    if let Some(arr) = raw.get("targets").and_then(|v| v.as_array()) {
+        for item in arr {
+            let Some(id) = item.get("id").cloned() else {
+                continue;
+            };
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let level = item.get("level").and_then(|v| v.as_i64()).unwrap_or(0);
+            let key = item
+                .get("key")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            out.push(ConnectorCollectionTarget {
+                id,
+                name,
+                level,
+                key,
+            });
+        }
+    }
+    // Some Zotero versions return the active collection at top-level even if omitted from targets.
+    if let (Some(id), Some(name)) = (
+        raw.get("id"),
+        raw.get("name").and_then(|v| v.as_str()).map(str::trim),
+    ) {
+        if !name.is_empty() && !out.iter().any(|t| &t.id == id) {
+            out.push(ConnectorCollectionTarget {
+                id: id.clone(),
+                name: name.to_string(),
+                level: 1,
+                key: raw
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+            });
+        }
+    }
+    out
+}
+
+/// Match a user-supplied collection name, key, or target ID against targets
+/// returned by `POST /connector/getSelectedCollection`.
+pub fn match_connector_target<'a>(
+    targets: &'a [ConnectorCollectionTarget],
+    query: &str,
+) -> Option<&'a ConnectorCollectionTarget> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // 1. Exact ID or key match (case-insensitive)
+    if let Some(t) = targets.iter().find(|t| {
+        let id_str = match &t.id {
+            serde_json::Value::String(s) => s.as_str(),
+            serde_json::Value::Number(n) => return n.to_string() == trimmed,
+            _ => "",
+        };
+        id_str.eq_ignore_ascii_case(trimmed)
+            || t.key
+                .as_deref()
+                .is_some_and(|k| k.eq_ignore_ascii_case(trimmed))
+    }) {
+        return Some(t);
+    }
+    // 2. Exact name match
+    if let Some(t) = targets.iter().find(|t| t.name.trim() == trimmed) {
+        return Some(t);
+    }
+    // 3. Case-insensitive name match
+    let lower = trimmed.to_ascii_lowercase();
+    targets
+        .iter()
+        .find(|t| t.name.trim().to_ascii_lowercase() == lower)
+}
+
 /// Parse collections JSON returned by `GET /users/0/collections`.
 /// Tolerates both full Zotero API v3 shape (`{key, data: {name, parentCollection}}`)
 /// and simplified flat shape (`{key, name, parentCollection}`).
@@ -1397,5 +1933,348 @@ mod tests {
         let key = client.create_item(&paper, Some("   ")).await.unwrap();
         assert_eq!(key, "KEYBLANK");
         server.await.unwrap();
+    }
+
+    async fn read_request_raw(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            let mut b = [0u8; 4096];
+            let n = stream.read(&mut b).await.unwrap();
+            assert!(n > 0, "connection closed while reading request");
+            buf.extend_from_slice(&b[..n]);
+            let Some(headers_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&buf[..headers_end]).into_owned();
+            let len = head
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                })
+                .unwrap_or(0);
+            if buf.len() - (headers_end + 4) >= len {
+                let body = buf[headers_end + 4..headers_end + 4 + len].to_vec();
+                return (head, body);
+            }
+        }
+    }
+
+    #[test]
+    fn json_ascii_escape_handles_cjk_and_astral_chars() {
+        let raw = r#"{"title":"宫颈癌 MRI 😀"}"#;
+        let escaped = json_ascii_escape(raw);
+        assert!(escaped.is_ascii(), "must be pure ASCII: {escaped}");
+        let decoded: serde_json::Value = serde_json::from_str(&escaped).unwrap();
+        assert_eq!(decoded["title"], "宫颈癌 MRI 😀");
+    }
+
+    #[test]
+    fn connector_targets_parse_and_match() {
+        let raw = serde_json::json!({
+            "libraryID": 1,
+            "libraryName": "My Library",
+            "id": 99,
+            "name": "Active",
+            "targets": [
+                { "id": "L1", "name": "My Library", "level": 0 },
+                { "id": "C42", "name": "宫颈癌", "level": 1, "key": "CERV1234" },
+                { "id": 7, "name": "Knee MRI", "level": 1 }
+            ]
+        });
+        let targets = parse_connector_targets_json(&raw);
+        assert_eq!(targets.len(), 4);
+        assert_eq!(match_connector_target(&targets, "宫颈癌").unwrap().id, "C42");
+        assert_eq!(
+            match_connector_target(&targets, "cerv1234").unwrap().id,
+            "C42"
+        );
+        assert_eq!(
+            match_connector_target(&targets, "knee mri").unwrap().id,
+            7
+        );
+        assert_eq!(match_connector_target(&targets, "99").unwrap().name, "Active");
+        assert!(match_connector_target(&targets, "Nonexistent").is_none());
+    }
+
+    #[tokio::test]
+    async fn attach_with_fallback_tier1_uses_zotero_10_api() {
+        let pdf_file = tempfile::Builder::new().suffix(".pdf").tempfile().unwrap();
+        let pdf_bytes = b"%PDF-1.4 tier1 test bytes".to_vec();
+        std::fs::write(pdf_file.path(), &pdf_bytes).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let reply = |body: &str, extra: &str| {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            // 1. GET /api/
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (head, _) = read_request_raw(&mut s).await;
+            assert!(head.starts_with("GET /api/ HTTP/1.1"), "{head}");
+            s.write_all(reply("", "Zotero-Server-ID: srv10\r\n").as_bytes())
+                .await
+                .unwrap();
+            drop(s);
+            // 2. POST /api/local/authorize
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (head, _) = read_request_raw(&mut s).await;
+            assert!(head.starts_with("POST /api/local/authorize HTTP/1.1"), "{head}");
+            s.write_all(reply(r#"{"key":"k10"}"#, "").as_bytes())
+                .await
+                .unwrap();
+            drop(s);
+            // 3. POST /api/users/0/items (parent)
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (head, body) = read_request_raw(&mut s).await;
+            assert!(head.starts_with("POST /api/users/0/items HTTP/1.1"), "{head}");
+            let body_s = String::from_utf8_lossy(&body);
+            assert!(body_s.contains("journalArticle"), "{body_s}");
+            s.write_all(reply(r#"{"success":{"0":"ITEM10AA"},"failed":{}}"#, "").as_bytes())
+                .await
+                .unwrap();
+            drop(s);
+            // 4. POST /api/users/0/items (attachment)
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (head, _) = read_request_raw(&mut s).await;
+            assert!(head.starts_with("POST /api/users/0/items HTTP/1.1"), "{head}");
+            s.write_all(reply(r#"{"success":{"0":"ATT10BB"},"failed":{}}"#, "").as_bytes())
+                .await
+                .unwrap();
+            drop(s);
+            // 5. POST /api/users/0/items/ATT10BB/file
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (head, _) = read_request_raw(&mut s).await;
+            assert!(
+                head.starts_with("POST /api/users/0/items/ATT10BB/file HTTP/1.1"),
+                "{head}"
+            );
+            s.write_all(reply(r#"{"exists":1}"#, "").as_bytes())
+                .await
+                .unwrap();
+            drop(s);
+        });
+
+        let client = ZoteroClient::new(&format!("http://{addr}")).unwrap();
+        let paper = PaperRef {
+            doi: Some("10.1000/tier1".into()),
+            title: Some("Tier 1 Paper".into()),
+            ..Default::default()
+        };
+        let outcome = client
+            .attach_with_fallback(&paper, pdf_file.path(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(outcome.zotero_status, "attached_api");
+        assert_eq!(outcome.zotero_key.as_deref(), Some("ITEM10AA"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_with_fallback_tier2_uses_connector_on_404_405_403() {
+        for status_line in [
+            "404 Not Found",
+            "405 Method Not Allowed",
+            "403 Forbidden",
+        ] {
+            let pdf_file = tempfile::Builder::new().suffix(".pdf").tempfile().unwrap();
+            let pdf_bytes = b"%PDF-1.4 \x00\x01\xff raw connector bytes".to_vec();
+            let expected_bytes = pdf_bytes.clone();
+            std::fs::write(pdf_file.path(), &pdf_bytes).unwrap();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                // 1. GET /api/ -> 200 with Server-ID
+                let (mut s, _) = listener.accept().await.unwrap();
+                let (head, _) = read_request_raw(&mut s).await;
+                assert!(head.starts_with("GET /api/ HTTP/1.1"), "{head}");
+                s.write_all(b"HTTP/1.1 200 OK\r\nZotero-Server-ID: oldsrv\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                drop(s);
+                // 2. POST /api/local/authorize -> 200
+                let (mut s, _) = listener.accept().await.unwrap();
+                let (head, _) = read_request_raw(&mut s).await;
+                assert!(head.starts_with("POST /api/local/authorize HTTP/1.1"), "{head}");
+                let auth = r#"{"key":"tmp"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{auth}",
+                    auth.len()
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+                drop(s);
+                // 3. GET /api/users/0/collections -> 200 (found collection key)
+                let (mut s, _) = listener.accept().await.unwrap();
+                let (head, _) = read_request_raw(&mut s).await;
+                assert!(
+                    head.starts_with("GET /api/users/0/collections HTTP/1.1"),
+                    "{head}"
+                );
+                let cols = r#"[{"key":"CERV1234","data":{"name":"宫颈癌","parentCollection":false}}]"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{cols}",
+                    cols.len()
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+                drop(s);
+                // 4. POST /api/users/0/items -> 404/405/403 (triggers Tier 2 Connector!)
+                let (mut s, _) = listener.accept().await.unwrap();
+                let (head, _) = read_request_raw(&mut s).await;
+                assert!(head.starts_with("POST /api/users/0/items HTTP/1.1"), "{head}");
+                let err_resp = format!(
+                    "HTTP/1.1 {status_line}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                );
+                s.write_all(err_resp.as_bytes()).await.unwrap();
+                drop(s);
+
+                // 4. POST /connector/ping
+                let (mut s, _) = listener.accept().await.unwrap();
+                let (head, body) = read_request_raw(&mut s).await;
+                assert!(head.starts_with("POST /connector/ping HTTP/1.1"), "{head}");
+                assert_eq!(body, b"{}");
+                s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                drop(s);
+
+                // 5. POST /connector/saveItems
+                let (mut s, _) = listener.accept().await.unwrap();
+                let (head, body) = read_request_raw(&mut s).await;
+                assert!(
+                    head.starts_with("POST /connector/saveItems HTTP/1.1"),
+                    "{head}"
+                );
+                let save_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let session_id = save_json["sessionID"].as_str().unwrap().to_string();
+                let item_id = save_json["items"][0]["id"].as_str().unwrap().to_string();
+                assert_eq!(save_json["items"][0]["DOI"], "10.1000/tier2");
+                assert_eq!(save_json["items"][0]["title"], "宫颈癌 MRI");
+                s.write_all(b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                drop(s);
+
+                // 6. POST /connector/getSelectedCollection
+                let (mut s, _) = listener.accept().await.unwrap();
+                let (head, _) = read_request_raw(&mut s).await;
+                assert!(
+                    head.starts_with("POST /connector/getSelectedCollection HTTP/1.1"),
+                    "{head}"
+                );
+                let targets = serde_json::json!({
+                    "libraryID": 1,
+                    "libraryName": "My Library",
+                    "targets": [
+                        { "id": "L1", "name": "My Library", "level": 0 },
+                        { "id": "C42", "name": "宫颈癌", "level": 1, "key": "CERV1234" }
+                    ]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{targets}",
+                    targets.len()
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+                drop(s);
+
+                // 7. POST /connector/updateSession
+                let (mut s, _) = listener.accept().await.unwrap();
+                let (head, body) = read_request_raw(&mut s).await;
+                assert!(
+                    head.starts_with("POST /connector/updateSession HTTP/1.1"),
+                    "{head}"
+                );
+                let upd: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(upd["sessionID"], session_id);
+                assert_eq!(upd["target"], "C42");
+                s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                drop(s);
+
+                // 8. POST /connector/saveAttachment
+                let (mut s, _) = listener.accept().await.unwrap();
+                let (head, body) = read_request_raw(&mut s).await;
+                assert!(
+                    head.starts_with("POST /connector/saveAttachment HTTP/1.1"),
+                    "{head}"
+                );
+                let head_lower = head.to_ascii_lowercase();
+                assert!(
+                    head_lower.contains("x-zotero-connector-api-version: 2"),
+                    "{head}"
+                );
+                assert!(head_lower.contains("content-type: application/pdf"), "{head}");
+                let meta_line = head
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("x-metadata:"))
+                    .unwrap();
+                let meta_val = meta_line.split_once(':').unwrap().1.trim();
+                let meta: serde_json::Value = serde_json::from_str(meta_val).unwrap();
+                assert_eq!(meta["sessionID"], session_id);
+                assert_eq!(meta["parentItemID"], item_id);
+                assert_eq!(meta["title"], "宫颈癌 MRI (PDF)");
+                assert_eq!(body, expected_bytes);
+                s.write_all(b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                drop(s);
+            });
+
+            let client = ZoteroClient::new(&format!("http://{addr}")).unwrap();
+            let paper = PaperRef {
+                doi: Some("10.1000/tier2".into()),
+                title: Some("宫颈癌 MRI".into()),
+                ..Default::default()
+            };
+            let outcome = client
+                .attach_with_fallback(&paper, pdf_file.path(), None, Some("宫颈癌"))
+                .await
+                .unwrap();
+            assert_eq!(outcome.zotero_status, "attached_connector", "for {status_line}");
+            assert!(outcome.zotero_key.is_some());
+            assert_eq!(outcome.zotero_collection.as_deref(), Some("宫颈癌"));
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn attach_with_fallback_tier3_stages_locally_when_zotero_offline() {
+        let pdf_file = tempfile::Builder::new().suffix(".pdf").tempfile().unwrap();
+        let pdf_bytes = b"%PDF-1.4 keep me safe locally".to_vec();
+        std::fs::write(pdf_file.path(), &pdf_bytes).unwrap();
+
+        // Bind and immediately drop so the port is closed (connection refused).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let client = ZoteroClient::new(&format!("http://{addr}")).unwrap();
+        let paper = PaperRef {
+            doi: Some("10.1000/offline".into()),
+            title: Some("Offline Paper".into()),
+            ..Default::default()
+        };
+        let outcome = client
+            .attach_with_fallback(&paper, pdf_file.path(), None, Some("Inbox"))
+            .await
+            .unwrap();
+        assert_eq!(outcome.zotero_status, "staged_locally");
+        assert!(outcome.zotero_key.is_none());
+        assert_eq!(outcome.zotero_collection.as_deref(), Some("Inbox"));
+        assert!(outcome
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("kept locally")));
+        assert_eq!(std::fs::read(pdf_file.path()).unwrap(), pdf_bytes);
     }
 }

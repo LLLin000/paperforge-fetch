@@ -1820,17 +1820,29 @@ async fn tool_zotero_push(args: &Value, ctx: &McpContext) -> Result<Value> {
     }
 
     let zotero = ZoteroClient::new(&ctx.config.zotero_base_url)?;
-    zotero.probe().await?;
-    zotero.authorize("PaperForge-fetch").await?;
-
     let mut attached = Vec::new();
+    let mut staged = Vec::new();
     let mut errors = Vec::new();
     for (paper, path) in &items {
-        match zotero.attach_pdf(paper, path, collection).await {
-            Ok(key) => attached.push(json!({
+        match zotero
+            .attach_with_fallback(paper, path, None, collection)
+            .await
+        {
+            Ok(outcome) if outcome.zotero_status == "staged_locally" => staged.push(json!({
                 "key": paper.key(),
                 "doi": paper.doi,
-                "zotero_key": key,
+                "zotero_status": outcome.zotero_status,
+                "zotero_collection": outcome.zotero_collection,
+                "message": outcome.message,
+                "path": path,
+            })),
+            Ok(outcome) => attached.push(json!({
+                "key": paper.key(),
+                "doi": paper.doi,
+                "zotero_key": outcome.zotero_key,
+                "zotero_status": outcome.zotero_status,
+                "zotero_collection": outcome.zotero_collection,
+                "message": outcome.message,
                 "path": path,
             })),
             Err(err) => errors.push(json!({
@@ -1843,8 +1855,10 @@ async fn tool_zotero_push(args: &Value, ctx: &McpContext) -> Result<Value> {
 
     Ok(json!({
         "attached_count": attached.len(),
+        "staged_count": staged.len(),
         "error_count": errors.len(),
         "attached": attached,
+        "staged": staged,
         "errors": errors,
     }))
 }

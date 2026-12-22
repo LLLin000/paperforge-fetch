@@ -14,10 +14,11 @@
 //!   `Accept: application/pdf`. The DOI path segment is percent-encoded
 //!   (`/` -> `%2F`).
 //! - Springer Nature — official Full Text (TDM) API per dev.springernature.com
-//!   (`/xmldata/jats`): the `api_key` query parameter (`KEY/METRIC` form,
-//!   from `Config::springer_api_key`) is appended by the router/main; the
-//!   endpoint returns JATS XML (the only documented full-text TDM route —
-//!   no PDF endpoint is published, hence `Format::JatsXml` below).
+//!   (`/xmldata/jats`) with automatic fallback to the free Open Access API
+//!   (`/openaccess/jats`): the `api_key` query parameter (`KEY/METRIC` form,
+//!   from `Config::springer_api_key`) is appended by the router/main; both
+//!   endpoints return JATS XML (no PDF endpoint is published, hence
+//!   `Format::JatsXml` below).
 
 use crate::domain::{Candidate, Format, ProviderContext, ProviderId, RouteCost, Version};
 use crate::error::Result;
@@ -27,9 +28,21 @@ use crate::error::Result;
 /// waste a licensed token call.
 const WILEY_PREFIXES: &[&str] = &["10.1002/", "10.1111/"];
 
+/// Springer Nature registered DOI prefixes (Springer, Nature, BMC, Palgrave,
+/// Springer Fachmedien).
+pub const SPRINGER_PREFIXES: &[&str] = &[
+    "10.1007/", "10.1038/", "10.1186/", "10.1057/", "10.1365/",
+];
+
 fn is_wiley_doi(doi: &str) -> bool {
     let lower = doi.to_ascii_lowercase();
     WILEY_PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+/// True when `doi` belongs to a known Springer Nature prefix.
+pub fn is_springer_doi(doi: &str) -> bool {
+    let lower = doi.trim().to_ascii_lowercase();
+    SPRINGER_PREFIXES.iter().any(|p| lower.starts_with(p))
 }
 
 /// Elsevier candidate. No DOI prefix gate: the Article Retrieval API is safe
@@ -77,6 +90,30 @@ fn springer_candidate(doi: &str, base: &str) -> Candidate {
         priority: 60,
         route_cost: RouteCost::RequiresAuth,
     }
+}
+
+/// Springer Nature free Open Access API candidate (`/openaccess/jats`).
+/// Used transparently when a key lacks paid Full Text API entitlement.
+pub fn springer_oa_candidate(doi: &str, base: &str) -> Candidate {
+    Candidate {
+        provider: ProviderId::Springer,
+        url: format!(
+            "{}/openaccess/jats?q=doi:{}",
+            base.trim_end_matches('/'),
+            doi
+        ),
+        version: Some(Version::Published),
+        format: Format::JatsXml,
+        priority: 61,
+        route_cost: RouteCost::RequiresAuth,
+    }
+}
+
+/// Rewrite a Springer Nature `/xmldata/jats` URL to its `/openaccess/jats`
+/// counterpart. Returns `None` if the URL is not an `/xmldata/jats` route.
+pub fn springer_oa_fallback_url(url: &str) -> Option<String> {
+    url.contains("/xmldata/jats")
+        .then(|| url.replacen("/xmldata/jats", "/openaccess/jats", 1))
 }
 
 /// Pure candidate construction, split out so tests need no async runtime.
@@ -254,6 +291,46 @@ mod tests {
         assert_eq!(
             c[2].url,
             "https://proxy.example/springer/xmldata/jats?q=doi:10.1002/net.22207"
+        );
+    }
+
+    #[test]
+    fn springer_prefix_recognition_covers_all_nature_prefixes() {
+        for doi in [
+            "10.1007/s10068-006-0556-7",
+            "10.1038/s41586-024-00001-x",
+            "10.1186/s12885-024-00001-1",
+            "10.1057/s41286-024-00001-0",
+            "10.1365/s11576-024-00001-2",
+        ] {
+            assert!(is_springer_doi(doi), "expected Springer DOI: {doi}");
+        }
+        assert!(is_springer_doi("10.1038/S41586-024-00001-X"));
+        assert!(!is_springer_doi("10.1016/j.cell.2020.01.022"));
+        assert!(!is_springer_doi("10.1002/net.22207"));
+    }
+
+    #[test]
+    fn springer_oa_candidate_and_fallback_rewrite() {
+        let c = springer_oa_candidate("10.1038/s41586-024-00001-x", "https://api.springernature.com/");
+        assert_eq!(c.provider, ProviderId::Springer);
+        assert_eq!(
+            c.url,
+            "https://api.springernature.com/openaccess/jats?q=doi:10.1038/s41586-024-00001-x"
+        );
+        assert_eq!(c.format, Format::JatsXml);
+        assert_eq!(
+            springer_oa_fallback_url(
+                "https://api.springernature.com/xmldata/jats?q=doi:10.1007/s10068-006-0556-7"
+            )
+            .as_deref(),
+            Some("https://api.springernature.com/openaccess/jats?q=doi:10.1007/s10068-006-0556-7")
+        );
+        assert_eq!(
+            springer_oa_fallback_url(
+                "https://api.springernature.com/openaccess/jats?q=doi:10.1007/x"
+            ),
+            None
         );
     }
 }

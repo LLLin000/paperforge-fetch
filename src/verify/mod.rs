@@ -183,7 +183,8 @@ pub fn verify_jats_xml_bytes(bytes: &[u8], expected: &PaperRef) -> Verification 
     if !matches!(
         xml.root.as_str(),
         "article" | "TEI" | "tei" | "pmc-articleset"
-    ) {
+    ) && !(xml.root == "response" && xml.saw_article)
+    {
         return fail("missing <article> or <TEI> root".into(), 0);
     }
     if xml
@@ -252,6 +253,7 @@ fn source_url_contains_doi(source_url: Option<&str>, doi: &str) -> bool {
 
 struct ParsedArticleXml {
     root: String,
+    saw_article: bool,
     body_text: String,
     title: String,
     doi: Option<String>,
@@ -263,6 +265,7 @@ fn parse_article_xml(bytes: &[u8]) -> Result<ParsedArticleXml, String> {
     let (mut i, mut stack) = (0, Vec::<String>::new());
     let (mut root, mut body_depth, mut doi_depth, mut root_closed, mut body_text, mut title) =
         (None, None, None, false, String::new(), String::new());
+    let mut saw_article = false;
     let mut doi: Option<String> = None;
     while i < source.len() {
         if !source[i..].starts_with('<') {
@@ -401,6 +404,9 @@ fn parse_article_xml(bytes: &[u8]) -> Result<ParsedArticleXml, String> {
             if root.is_none() {
                 root = Some(local.clone());
             }
+            if local == "article" {
+                saw_article = true;
+            }
             if local == "body" && body_depth.is_none() {
                 body_depth = Some(stack.len() + 1);
             }
@@ -428,11 +434,14 @@ fn parse_article_xml(bytes: &[u8]) -> Result<ParsedArticleXml, String> {
         return Err("truncated XML or missing <body>".into());
     }
     let root = root.unwrap();
-    if !matches!(root.as_str(), "article" | "TEI" | "tei" | "pmc-articleset") {
+    if !matches!(root.as_str(), "article" | "TEI" | "tei" | "pmc-articleset")
+        && !(root == "response" && saw_article)
+    {
         return Err("missing <article> or <TEI> root".into());
     }
     Ok(ParsedArticleXml {
         root,
+        saw_article,
         body_text,
         title,
         doi: doi.map(|s| s.trim().to_string()),
@@ -1214,5 +1223,41 @@ mod tests {
             "Bone & Joint paywall teaser with nav 'Research methods course' must be rejected: {}",
             v.reason
         );
+    }
+
+    #[test]
+    fn springer_response_wrapped_jats_xml_passes_and_error_wrapper_fails() {
+        let body_text = "This study investigates deep learning reconstruction for knee magnetic resonance imaging with clinical validation across multiple cohorts and scanners. ".repeat(3);
+        let wrapped = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<response>
+  <apiMessage>This XML was provided by Springer Nature</apiMessage>
+  <query>doi:10.1038/s41586-024-00001-x</query>
+  <records>
+    <article>
+      <front>
+        <article-meta>
+          <article-id pub-id-type="doi">10.1038/s41586-024-00001-x</article-id>
+          <title-group><article-title>Deep Learning Knee MRI</article-title></title-group>
+        </article-meta>
+      </front>
+      <body><sec><title>Introduction</title><p>{body_text}</p></sec></body>
+    </article>
+  </records>
+</response>"#
+        );
+        let paper = PaperRef {
+            doi: Some("10.1038/s41586-024-00001-x".into()),
+            title: Some("Deep Learning Knee MRI".into()),
+            ..Default::default()
+        };
+        let v = verify_jats_xml_bytes(wrapped.as_bytes(), &paper);
+        assert!(v.ok, "Springer wrapped JATS should verify: {}", v.reason);
+
+        let err_wrapper = format!(
+            r#"<response><error>Not authorized</error><body>{body_text}</body></response>"#
+        );
+        let v_err = verify_jats_xml_bytes(err_wrapper.as_bytes(), &paper);
+        assert!(!v_err.ok, "<response> without <article> must be rejected");
     }
 }

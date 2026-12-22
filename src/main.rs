@@ -2658,18 +2658,87 @@ async fn attach_results_to_zotero(
     ensure_pdf: bool,
     emit_progress: Option<bool>,
 ) -> Result<()> {
-    let client = ZoteroClient::new(base_url)?;
-    let resolved_collection = match collection.map(str::trim).filter(|c| !c.is_empty()) {
-        Some(col) => Some(client.resolve_collection_key(col).await?),
-        None => None,
-    };
-    let server_id = client.probe().await?;
-    if server_id.is_empty() {
-        return Err(FetchError::Zotero(
-            "Zotero-Server-ID missing; Zotero 10+ Local API is required".into(),
-        ));
+    enum BatchMode {
+        Api { collection_key: Option<String> },
+        Connector,
+        Offline { reason: String },
     }
-    client.authorize("PaperForge-fetch").await?;
+
+    let client = ZoteroClient::new(base_url)?;
+    let requested_collection = collection
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(ToString::to_string);
+
+    // 3-tier batch handshake:
+    // 1. Keep exact Tier 1 order (`collections` -> `probe` -> `authorize`) so
+    //    Zotero 10+ shows the authorize dialog at most once per batch.
+    // 2. Fall back to Tier 2 built-in Zotero Connector (`/connector/*`) on
+    //    404/405/403 or missing `Zotero-Server-ID` (Zotero 6/7/8).
+    // 3. Fall back to Tier 3 local staging when Zotero desktop is not running.
+    let mut mode = match requested_collection.as_deref() {
+        Some(col) => match client.resolve_collection_key(col).await {
+            Ok(key) => BatchMode::Api {
+                collection_key: Some(key),
+            },
+            Err(err)
+                if paperforge_fetch::zotero::is_api_fallback_error(&err)
+                    || paperforge_fetch::zotero::is_connect_or_timeout_error(&err) =>
+            {
+                match client.connector_ping().await {
+                    Ok(true) => BatchMode::Connector,
+                    Ok(false) => BatchMode::Offline {
+                        reason: "Zotero Connector ping returned non-2xx".into(),
+                    },
+                    Err(ping_err) => BatchMode::Offline {
+                        reason: format!("Zotero desktop is not running ({ping_err})"),
+                    },
+                }
+            }
+            Err(err) => return Err(err),
+        },
+        None => BatchMode::Api {
+            collection_key: None,
+        },
+    };
+
+    if matches!(mode, BatchMode::Api { .. }) {
+        let fallback_reason = match client.probe().await {
+            Ok(server_id) if !server_id.is_empty() => match client.authorize("PaperForge-fetch").await {
+                Ok(_) => None,
+                Err(err)
+                    if paperforge_fetch::zotero::is_api_fallback_error(&err)
+                        || paperforge_fetch::zotero::is_connect_or_timeout_error(&err) =>
+                {
+                    Some(err.to_string())
+                }
+                Err(err) => return Err(err),
+            },
+            Ok(_) => Some("Zotero-Server-ID missing; trying Zotero Connector".into()),
+            Err(err)
+                if paperforge_fetch::zotero::is_api_fallback_error(&err)
+                    || paperforge_fetch::zotero::is_connect_or_timeout_error(&err) =>
+            {
+                Some(err.to_string())
+            }
+            Err(err) => return Err(err),
+        };
+        if let Some(reason) = fallback_reason {
+            mode = match client.connector_ping().await {
+                Ok(true) => {
+                    tracing::info!(%reason, "switching Zotero writeback to Connector protocol (Zotero 6/7/8/10)");
+                    BatchMode::Connector
+                }
+                Ok(false) => BatchMode::Offline {
+                    reason: "Zotero Connector ping returned non-2xx".into(),
+                },
+                Err(ping_err) => BatchMode::Offline {
+                    reason: format!("Zotero desktop is not running ({ping_err})"),
+                },
+            };
+        }
+    }
+
     for (result, paper) in results.iter_mut().zip(papers.iter()) {
         let attach_path = if ensure_pdf {
             match format_adapter::resolve_zotero_pdf_path(result) {
@@ -2687,12 +2756,16 @@ async fn attach_results_to_zotero(
             };
             artifact.path.clone()
         };
+        let active_col = match &mode {
+            BatchMode::Api { collection_key } => collection_key.clone(),
+            BatchMode::Connector | BatchMode::Offline { .. } => requested_collection.clone(),
+        };
         if let Some(to_stderr) = emit_progress {
             emit_progress_event(
                 &FetchProgressEvent::ZoteroAttaching {
                     paper: paper.key(),
                     doi: result.doi.clone().or_else(|| paper.doi.clone()),
-                    zotero_collection: resolved_collection.clone(),
+                    zotero_collection: active_col,
                 },
                 to_stderr,
             );
@@ -2705,18 +2778,80 @@ async fn attach_results_to_zotero(
             .or_else(|| {
                 paperforge_fetch::daemon::load_canonical_from_path(&attach_path, Some(paper)).ok()
             });
-        match client
-            .attach_artifact_with_canonical(
-                paper,
+
+        let outcome = match &mode {
+            BatchMode::Api { collection_key } => {
+                match client
+                    .attach_artifact_with_canonical(
+                        paper,
+                        &attach_path,
+                        canonical.as_ref(),
+                        collection_key.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(key) => Ok(paperforge_fetch::zotero::ZoteroWriteOutcome {
+                        zotero_status: "attached_api".to_string(),
+                        zotero_key: Some(key),
+                        zotero_collection: collection_key.clone(),
+                        message: None,
+                    }),
+                    Err(err) if paperforge_fetch::zotero::is_api_fallback_error(&err) => {
+                        tracing::info!(
+                            %err,
+                            "zotero REST write unsupported; falling back to Connector protocol"
+                        );
+                        mode = BatchMode::Connector;
+                        client
+                            .attach_via_connector(
+                                paper,
+                                &attach_path,
+                                canonical.as_ref(),
+                                requested_collection.as_deref(),
+                            )
+                            .await
+                    }
+                    Err(err) if paperforge_fetch::zotero::is_connect_or_timeout_error(&err) => {
+                        Ok(paperforge_fetch::zotero::staged_locally_outcome(
+                            &attach_path,
+                            requested_collection.clone(),
+                            &format!("Zotero desktop disconnected ({err})"),
+                        ))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            BatchMode::Connector => {
+                client
+                    .attach_via_connector(
+                        paper,
+                        &attach_path,
+                        canonical.as_ref(),
+                        requested_collection.as_deref(),
+                    )
+                    .await
+            }
+            BatchMode::Offline { reason } => Ok(paperforge_fetch::zotero::staged_locally_outcome(
                 &attach_path,
-                canonical.as_ref(),
-                resolved_collection.as_deref(),
-            )
-            .await
-        {
-            Ok(key) => {
-                result.zotero_key = Some(key);
-                result.zotero_collection = resolved_collection.clone();
+                requested_collection.clone(),
+                reason,
+            )),
+        };
+
+        match outcome {
+            Ok(out) => {
+                result.zotero_status = Some(out.zotero_status.clone());
+                result.zotero_key = out.zotero_key;
+                result.zotero_collection = out.zotero_collection;
+                if let Some(msg) = out.message {
+                    if out.zotero_status == "staged_locally" {
+                        eprintln!("zotero offline for {}: {msg}", paper.key());
+                        result.message = Some(match &result.message {
+                            Some(existing) => format!("{existing}; zotero: {msg}"),
+                            None => format!("zotero: {msg}"),
+                        });
+                    }
+                }
             }
             Err(error) => {
                 eprintln!("zotero attach failed for {}: {error}", paper.key());
@@ -3331,6 +3466,197 @@ mod cli_tests {
         .unwrap();
         assert_eq!(results[0].zotero_key.as_deref(), Some("PARENT01"));
         assert_eq!(results[0].zotero_collection.as_deref(), Some("CERV1234"));
+        assert_eq!(results[0].zotero_status.as_deref(), Some("attached_api"));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_results_to_zotero_falls_back_to_connector_on_404() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_http_raw(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+            let mut buf = Vec::new();
+            loop {
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&chunk[..n]);
+                let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                if buf.len() - (end + 4) >= len {
+                    return (head, buf[end + 4..end + 4 + len].to_vec());
+                }
+            }
+        }
+
+        let pdf_file = tempfile::Builder::new().suffix(".pdf").tempfile().unwrap();
+        let bytes = b"%PDF-1.4 zotero 7 connector".to_vec();
+        let expected = bytes.clone();
+        std::fs::write(pdf_file.path(), &bytes).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // 1. GET /api/users/0/collections -> 404 (Zotero 7/8)
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (head, _) = read_http_raw(&mut s).await;
+            assert!(head.starts_with("GET /api/users/0/collections HTTP/1.1"), "{head}");
+            s.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            drop(s);
+            // 2. POST /connector/ping (batch probe)
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (head, _) = read_http_raw(&mut s).await;
+            assert!(head.starts_with("POST /connector/ping HTTP/1.1"), "{head}");
+            s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            drop(s);
+            // 3. POST /connector/ping (per-item check)
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (head, _) = read_http_raw(&mut s).await;
+            assert!(head.starts_with("POST /connector/ping HTTP/1.1"), "{head}");
+            s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            drop(s);
+            // 4. POST /connector/saveItems
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (head, _) = read_http_raw(&mut s).await;
+            assert!(head.starts_with("POST /connector/saveItems HTTP/1.1"), "{head}");
+            s.write_all(b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            drop(s);
+            // 5. POST /connector/getSelectedCollection
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (head, _) = read_http_raw(&mut s).await;
+            assert!(
+                head.starts_with("POST /connector/getSelectedCollection HTTP/1.1"),
+                "{head}"
+            );
+            let body = r#"{"targets":[{"id":"C9","name":"宫颈癌","level":1}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+            drop(s);
+            // 6. POST /connector/updateSession
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (head, body) = read_http_raw(&mut s).await;
+            assert!(
+                head.starts_with("POST /connector/updateSession HTTP/1.1"),
+                "{head}"
+            );
+            assert!(String::from_utf8_lossy(&body).contains(r#""target":"C9""#));
+            s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            drop(s);
+            // 7. POST /connector/saveAttachment
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (head, body) = read_http_raw(&mut s).await;
+            assert!(
+                head.starts_with("POST /connector/saveAttachment HTTP/1.1"),
+                "{head}"
+            );
+            assert_eq!(body, expected);
+            s.write_all(b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            drop(s);
+        });
+
+        let paper = PaperRef {
+            doi: Some("10.1000/z7".into()),
+            title: Some("Zotero 7 Study".into()),
+            ..Default::default()
+        };
+        let mut results = vec![PaperResult {
+            status: OutcomeStatus::FetchedOa,
+            doi: paper.doi.clone(),
+            artifact: Some(paperforge_fetch::domain::Artifact {
+                path: pdf_file.path().to_path_buf(),
+                sha256: "def".into(),
+                bytes: bytes.len() as u64,
+                format: paperforge_fetch::domain::Format::Pdf,
+                version: None,
+                source: paperforge_fetch::domain::ProviderId::EuropePmc,
+                verification: Default::default(),
+            }),
+            ..PaperResult::new(&paper)
+        }];
+
+        attach_results_to_zotero(
+            &mut results,
+            &[paper],
+            &format!("http://{addr}"),
+            Some("宫颈癌"),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(results[0].zotero_status.as_deref(), Some("attached_connector"));
+        assert!(results[0].zotero_key.is_some());
+        assert_eq!(results[0].zotero_collection.as_deref(), Some("宫颈癌"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_results_to_zotero_stages_locally_when_closed() {
+        let pdf_file = tempfile::Builder::new().suffix(".pdf").tempfile().unwrap();
+        let bytes = b"%PDF-1.4 offline preserved".to_vec();
+        std::fs::write(pdf_file.path(), &bytes).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let paper = PaperRef {
+            doi: Some("10.1000/closed".into()),
+            title: Some("Closed Zotero Paper".into()),
+            ..Default::default()
+        };
+        let mut results = vec![PaperResult {
+            status: OutcomeStatus::FetchedOa,
+            doi: paper.doi.clone(),
+            artifact: Some(paperforge_fetch::domain::Artifact {
+                path: pdf_file.path().to_path_buf(),
+                sha256: "ghi".into(),
+                bytes: bytes.len() as u64,
+                format: paperforge_fetch::domain::Format::Pdf,
+                version: None,
+                source: paperforge_fetch::domain::ProviderId::EuropePmc,
+                verification: Default::default(),
+            }),
+            ..PaperResult::new(&paper)
+        }];
+
+        attach_results_to_zotero(
+            &mut results,
+            &[paper],
+            &format!("http://{addr}"),
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(results[0].zotero_status.as_deref(), Some("staged_locally"));
+        assert!(results[0].zotero_key.is_none());
+        assert_eq!(std::fs::read(pdf_file.path()).unwrap(), bytes);
     }
 }
