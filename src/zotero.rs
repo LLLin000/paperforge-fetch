@@ -381,7 +381,9 @@ impl ZoteroClient {
 
     /// `POST <origin>/connector/getSelectedCollection` with `{}`. Lists the
     /// user's collections/targets exposed by the running Zotero desktop app.
-    pub async fn connector_get_selected_collection(&self) -> Result<Vec<ConnectorCollectionTarget>> {
+    pub async fn connector_get_selected_collection(
+        &self,
+    ) -> Result<Vec<ConnectorCollectionTarget>> {
         let resp = self
             .http
             .post(format!("{}/connector/getSelectedCollection", self.origin))
@@ -1986,16 +1988,19 @@ mod tests {
         });
         let targets = parse_connector_targets_json(&raw);
         assert_eq!(targets.len(), 4);
-        assert_eq!(match_connector_target(&targets, "宫颈癌").unwrap().id, "C42");
+        assert_eq!(
+            match_connector_target(&targets, "宫颈癌").unwrap().id,
+            "C42"
+        );
         assert_eq!(
             match_connector_target(&targets, "cerv1234").unwrap().id,
             "C42"
         );
+        assert_eq!(match_connector_target(&targets, "knee mri").unwrap().id, 7);
         assert_eq!(
-            match_connector_target(&targets, "knee mri").unwrap().id,
-            7
+            match_connector_target(&targets, "99").unwrap().name,
+            "Active"
         );
-        assert_eq!(match_connector_target(&targets, "99").unwrap().name, "Active");
         assert!(match_connector_target(&targets, "Nonexistent").is_none());
     }
 
@@ -2026,7 +2031,10 @@ mod tests {
             // 2. POST /api/local/authorize
             let (mut s, _) = listener.accept().await.unwrap();
             let (head, _) = read_request_raw(&mut s).await;
-            assert!(head.starts_with("POST /api/local/authorize HTTP/1.1"), "{head}");
+            assert!(
+                head.starts_with("POST /api/local/authorize HTTP/1.1"),
+                "{head}"
+            );
             s.write_all(reply(r#"{"key":"k10"}"#, "").as_bytes())
                 .await
                 .unwrap();
@@ -2034,7 +2042,10 @@ mod tests {
             // 3. POST /api/users/0/items (parent)
             let (mut s, _) = listener.accept().await.unwrap();
             let (head, body) = read_request_raw(&mut s).await;
-            assert!(head.starts_with("POST /api/users/0/items HTTP/1.1"), "{head}");
+            assert!(
+                head.starts_with("POST /api/users/0/items HTTP/1.1"),
+                "{head}"
+            );
             let body_s = String::from_utf8_lossy(&body);
             assert!(body_s.contains("journalArticle"), "{body_s}");
             s.write_all(reply(r#"{"success":{"0":"ITEM10AA"},"failed":{}}"#, "").as_bytes())
@@ -2044,7 +2055,10 @@ mod tests {
             // 4. POST /api/users/0/items (attachment)
             let (mut s, _) = listener.accept().await.unwrap();
             let (head, _) = read_request_raw(&mut s).await;
-            assert!(head.starts_with("POST /api/users/0/items HTTP/1.1"), "{head}");
+            assert!(
+                head.starts_with("POST /api/users/0/items HTTP/1.1"),
+                "{head}"
+            );
             s.write_all(reply(r#"{"success":{"0":"ATT10BB"},"failed":{}}"#, "").as_bytes())
                 .await
                 .unwrap();
@@ -2079,11 +2093,7 @@ mod tests {
 
     #[tokio::test]
     async fn attach_with_fallback_tier2_uses_connector_on_404_405_403() {
-        for status_line in [
-            "404 Not Found",
-            "405 Method Not Allowed",
-            "403 Forbidden",
-        ] {
+        for status_line in ["404 Not Found", "405 Method Not Allowed", "403 Forbidden"] {
             let pdf_file = tempfile::Builder::new().suffix(".pdf").tempfile().unwrap();
             let pdf_bytes = b"%PDF-1.4 \x00\x01\xff raw connector bytes".to_vec();
             let expected_bytes = pdf_bytes.clone();
@@ -2104,7 +2114,10 @@ mod tests {
                 // 2. POST /api/local/authorize -> 200
                 let (mut s, _) = listener.accept().await.unwrap();
                 let (head, _) = read_request_raw(&mut s).await;
-                assert!(head.starts_with("POST /api/local/authorize HTTP/1.1"), "{head}");
+                assert!(
+                    head.starts_with("POST /api/local/authorize HTTP/1.1"),
+                    "{head}"
+                );
                 let auth = r#"{"key":"tmp"}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{auth}",
@@ -2119,7 +2132,8 @@ mod tests {
                     head.starts_with("GET /api/users/0/collections HTTP/1.1"),
                     "{head}"
                 );
-                let cols = r#"[{"key":"CERV1234","data":{"name":"宫颈癌","parentCollection":false}}]"#;
+                let cols =
+                    r#"[{"key":"CERV1234","data":{"name":"宫颈癌","parentCollection":false}}]"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{cols}",
                     cols.len()
@@ -2129,7 +2143,10 @@ mod tests {
                 // 4. POST /api/users/0/items -> 404/405/403 (triggers Tier 2 Connector!)
                 let (mut s, _) = listener.accept().await.unwrap();
                 let (head, _) = read_request_raw(&mut s).await;
-                assert!(head.starts_with("POST /api/users/0/items HTTP/1.1"), "{head}");
+                assert!(
+                    head.starts_with("POST /api/users/0/items HTTP/1.1"),
+                    "{head}"
+                );
                 let err_resp = format!(
                     "HTTP/1.1 {status_line}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
                 );
@@ -2158,9 +2175,11 @@ mod tests {
                 let item_id = save_json["items"][0]["id"].as_str().unwrap().to_string();
                 assert_eq!(save_json["items"][0]["DOI"], "10.1000/tier2");
                 assert_eq!(save_json["items"][0]["title"], "宫颈癌 MRI");
-                s.write_all(b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-                    .await
-                    .unwrap();
+                s.write_all(
+                    b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await
+                .unwrap();
                 drop(s);
 
                 // 6. POST /connector/getSelectedCollection
@@ -2213,7 +2232,10 @@ mod tests {
                     head_lower.contains("x-zotero-connector-api-version: 2"),
                     "{head}"
                 );
-                assert!(head_lower.contains("content-type: application/pdf"), "{head}");
+                assert!(
+                    head_lower.contains("content-type: application/pdf"),
+                    "{head}"
+                );
                 let meta_line = head
                     .lines()
                     .find(|l| l.to_ascii_lowercase().starts_with("x-metadata:"))
@@ -2224,9 +2246,11 @@ mod tests {
                 assert_eq!(meta["parentItemID"], item_id);
                 assert_eq!(meta["title"], "宫颈癌 MRI (PDF)");
                 assert_eq!(body, expected_bytes);
-                s.write_all(b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-                    .await
-                    .unwrap();
+                s.write_all(
+                    b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await
+                .unwrap();
                 drop(s);
             });
 
@@ -2240,7 +2264,10 @@ mod tests {
                 .attach_with_fallback(&paper, pdf_file.path(), None, Some("宫颈癌"))
                 .await
                 .unwrap();
-            assert_eq!(outcome.zotero_status, "attached_connector", "for {status_line}");
+            assert_eq!(
+                outcome.zotero_status, "attached_connector",
+                "for {status_line}"
+            );
             assert!(outcome.zotero_key.is_some());
             assert_eq!(outcome.zotero_collection.as_deref(), Some("宫颈癌"));
             server.await.unwrap();

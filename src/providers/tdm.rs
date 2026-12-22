@@ -30,9 +30,8 @@ const WILEY_PREFIXES: &[&str] = &["10.1002/", "10.1111/"];
 
 /// Springer Nature registered DOI prefixes (Springer, Nature, BMC, Palgrave,
 /// Springer Fachmedien).
-pub const SPRINGER_PREFIXES: &[&str] = &[
-    "10.1007/", "10.1038/", "10.1186/", "10.1057/", "10.1365/",
-];
+pub const SPRINGER_PREFIXES: &[&str] =
+    &["10.1007/", "10.1038/", "10.1186/", "10.1057/", "10.1365/"];
 
 fn is_wiley_doi(doi: &str) -> bool {
     let lower = doi.to_ascii_lowercase();
@@ -312,7 +311,10 @@ mod tests {
 
     #[test]
     fn springer_oa_candidate_and_fallback_rewrite() {
-        let c = springer_oa_candidate("10.1038/s41586-024-00001-x", "https://api.springernature.com/");
+        let c = springer_oa_candidate(
+            "10.1038/s41586-024-00001-x",
+            "https://api.springernature.com/",
+        );
         assert_eq!(c.provider, ProviderId::Springer);
         assert_eq!(
             c.url,

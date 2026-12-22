@@ -2704,16 +2704,18 @@ async fn attach_results_to_zotero(
 
     if matches!(mode, BatchMode::Api { .. }) {
         let fallback_reason = match client.probe().await {
-            Ok(server_id) if !server_id.is_empty() => match client.authorize("PaperForge-fetch").await {
-                Ok(_) => None,
-                Err(err)
-                    if paperforge_fetch::zotero::is_api_fallback_error(&err)
-                        || paperforge_fetch::zotero::is_connect_or_timeout_error(&err) =>
-                {
-                    Some(err.to_string())
+            Ok(server_id) if !server_id.is_empty() => {
+                match client.authorize("PaperForge-fetch").await {
+                    Ok(_) => None,
+                    Err(err)
+                        if paperforge_fetch::zotero::is_api_fallback_error(&err)
+                            || paperforge_fetch::zotero::is_connect_or_timeout_error(&err) =>
+                    {
+                        Some(err.to_string())
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
-            },
+            }
             Ok(_) => Some("Zotero-Server-ID missing; trying Zotero Connector".into()),
             Err(err)
                 if paperforge_fetch::zotero::is_api_fallback_error(&err)
@@ -3510,10 +3512,15 @@ mod cli_tests {
             // 1. GET /api/users/0/collections -> 404 (Zotero 7/8)
             let (mut s, _) = listener.accept().await.unwrap();
             let (head, _) = read_http_raw(&mut s).await;
-            assert!(head.starts_with("GET /api/users/0/collections HTTP/1.1"), "{head}");
-            s.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-                .await
-                .unwrap();
+            assert!(
+                head.starts_with("GET /api/users/0/collections HTTP/1.1"),
+                "{head}"
+            );
+            s.write_all(
+                b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
             drop(s);
             // 2. POST /connector/ping (batch probe)
             let (mut s, _) = listener.accept().await.unwrap();
@@ -3534,7 +3541,10 @@ mod cli_tests {
             // 4. POST /connector/saveItems
             let (mut s, _) = listener.accept().await.unwrap();
             let (head, _) = read_http_raw(&mut s).await;
-            assert!(head.starts_with("POST /connector/saveItems HTTP/1.1"), "{head}");
+            assert!(
+                head.starts_with("POST /connector/saveItems HTTP/1.1"),
+                "{head}"
+            );
             s.write_all(b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
                 .await
                 .unwrap();
@@ -3609,7 +3619,10 @@ mod cli_tests {
         )
         .await
         .unwrap();
-        assert_eq!(results[0].zotero_status.as_deref(), Some("attached_connector"));
+        assert_eq!(
+            results[0].zotero_status.as_deref(),
+            Some("attached_connector")
+        );
         assert!(results[0].zotero_key.is_some());
         assert_eq!(results[0].zotero_collection.as_deref(), Some("宫颈癌"));
         server.await.unwrap();

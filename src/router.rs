@@ -6815,7 +6815,11 @@ mod tests {
         assert!(fetcher.springer_oa_only(), "should cache springer_oa_only");
         {
             let recorded = paths.lock().unwrap().clone();
-            assert_eq!(recorded.len(), 2, "expected 403 then OA retry: {recorded:?}");
+            assert_eq!(
+                recorded.len(),
+                2,
+                "expected 403 then OA retry: {recorded:?}"
+            );
             assert!(recorded[0].starts_with("/xmldata/jats?"));
             assert!(recorded[1].starts_with("/openaccess/jats?"));
         }
