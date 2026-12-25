@@ -277,7 +277,7 @@ async fn fetches_verifies_and_reuses_local_file() {
 
 #[tokio::test]
 async fn tdm_elsevier_uses_header_auth_and_maps_401() {
-    let pdf = build_test_pdf("Mock TDM Paper", "10.1000/tdm");
+    let pdf = build_test_pdf("Mock TDM Paper", "10.1016/j.tdm");
     let server = MockServer::start(pdf).await;
     let temp = tempfile::tempdir().expect("tempdir");
     let mut cfg = config_for(&server, &temp);
@@ -286,7 +286,7 @@ async fn tdm_elsevier_uses_header_auth_and_maps_401() {
     cfg.elsevier_api_key = Some("tdm-secret".to_string());
     cfg.elsevier_base = format!("http://{}/elsevier", server.addr);
     let fetcher = Fetcher::new(cfg).expect("fetcher");
-    let paper = PaperRef::parse_input("10.1000/tdm").expect("paper");
+    let paper = PaperRef::parse_input("10.1016/j.tdm").expect("paper");
     let result = fetcher.fetch_paper(paper, "job-tdm").await;
     assert_eq!(
         result.status,
@@ -303,7 +303,7 @@ async fn tdm_elsevier_uses_header_auth_and_maps_401() {
     bad_cfg.elsevier_api_key = Some("wrong-secret".to_string());
     bad_cfg.elsevier_base = format!("http://{}/elsevier", server.addr);
     let bad_fetcher = Fetcher::new(bad_cfg).expect("fetcher");
-    let bad_paper = PaperRef::parse_input("10.1000/tdm").expect("paper");
+    let bad_paper = PaperRef::parse_input("10.1016/j.tdm").expect("paper");
     let bad_result = bad_fetcher.fetch_paper(bad_paper, "job-tdm-bad").await;
     assert_eq!(
         bad_result.status,

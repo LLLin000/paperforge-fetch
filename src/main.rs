@@ -1062,6 +1062,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     let _ = fetcher.control_job(&resume_id, JobControlCommand::Cancel);
                     return Ok(finish_cancelled(Some(&fetcher)).await);
                 }
+                let _ = fetcher.job_manager().finalize_job(&resume_id);
                 results
             } else {
                 let path = file.ok_or_else(|| {
@@ -1109,14 +1110,20 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                         let _ = fetcher.control_job(&actual_job_id, JobControlCommand::Cancel);
                         return Ok(finish_cancelled(Some(&fetcher)).await);
                     }
-                    if let Some(summary) = fetcher.job_manager().get_summary(&actual_job_id) {
+                    let summary_opt = fetcher
+                        .job_manager()
+                        .finalize_job(&actual_job_id)
+                        .ok()
+                        .or_else(|| fetcher.job_manager().get_summary(&actual_job_id));
+                    if let Some(summary) = summary_opt {
                         eprintln!(
-                            "batch job={} total={} ready={} failed={} manual_required={}",
+                            "batch job={} total={} ready={} failed={} manual_required={} skipped={}",
                             summary.job_id,
                             summary.total,
                             summary.ready_count,
                             summary.failed_count,
-                            summary.manual_required_count
+                            summary.manual_required_count,
+                            summary.skipped_count
                         );
                     }
                     results
@@ -1124,12 +1131,13 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     let (summary, results) =
                         fetcher.fetch_batch_job(job_id, name, papers, opts).await?;
                     eprintln!(
-                        "batch job={} total={} ready={} failed={} manual_required={}",
+                        "batch job={} total={} ready={} failed={} manual_required={} skipped={}",
                         summary.job_id,
                         summary.total,
                         summary.ready_count,
                         summary.failed_count,
-                        summary.manual_required_count
+                        summary.manual_required_count,
+                        summary.skipped_count
                     );
                     results
                 }
@@ -1317,13 +1325,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     } else {
                         for s in summaries {
                             println!(
-                                "{}\t{:?}\ttotal={}\tready={}\tfailed={}\tmanual={}\t{}",
+                                "{}\t{}\ttotal={}\tready={}\tfailed={}\tmanual={}\tskipped={}\t{}",
                                 s.job_id,
-                                s.state,
+                                s.state.as_str(),
                                 s.total,
                                 s.ready_count,
                                 s.failed_count,
                                 s.manual_required_count,
+                                s.skipped_count,
                                 s.name
                             );
                         }
@@ -1918,17 +1927,13 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     })?)?
                 } else {
                     let config = Config::from_env()?;
-                    let fetcher = Fetcher::new(config)?;
-                    let r = fetcher.session_status().await;
-                    fetcher.shutdown().await;
-                    r
+                    let inst = InstitutionClient::new(&config)?;
+                    inst.session_status_report(0, 0)
                 }
             } else {
                 let config = Config::from_env()?;
-                let fetcher = Fetcher::new(config)?;
-                let r = fetcher.session_status().await;
-                fetcher.shutdown().await;
-                r
+                let inst = InstitutionClient::new(&config)?;
+                inst.session_status_report(0, 0)
             };
             if json {
                 println!("{}", serde_json::to_string(&report)?);
@@ -2870,7 +2875,7 @@ async fn attach_results_to_zotero(
 fn compute_chrome_session_readiness(
     browser_available: bool,
     vault_summary: Option<&paperforge_fetch::session_vault::SessionVaultSummary>,
-    webvpn_ticket_present: bool,
+    webvpn_ticket_valid_or_unprobed: bool,
 ) -> (bool, usize) {
     let (school_count, publisher_count) = vault_summary
         .map(|summary| {
@@ -2887,9 +2892,48 @@ fn compute_chrome_session_readiness(
             (schools, publishers)
         })
         .unwrap_or((0, 0));
-    let session_count =
-        school_count + publisher_count + usize::from(webvpn_ticket_present && school_count == 0);
+    let session_count = school_count
+        + publisher_count
+        + usize::from(webvpn_ticket_valid_or_unprobed && school_count == 0);
     (browser_available && session_count > 0, session_count)
+}
+
+/// Check whether `output_dir` is usable without creating any directory in CWD.
+fn check_output_dir_readonly(path: &Path) -> (bool, Option<String>) {
+    if path.exists() {
+        if path.is_dir() {
+            return (true, None);
+        }
+        return (
+            false,
+            Some(format!(
+                "output path exists and is not a directory: {}",
+                path.display()
+            )),
+        );
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    for ancestor in abs.ancestors().skip(1) {
+        if ancestor.exists() {
+            if ancestor.is_dir() {
+                return (true, None);
+            }
+            return (
+                false,
+                Some(format!(
+                    "ancestor of output_dir is not a directory: {}",
+                    ancestor.display()
+                )),
+            );
+        }
+    }
+    (true, None)
 }
 
 async fn doctor(json: bool) -> Result<()> {
@@ -2908,9 +2952,8 @@ async fn doctor(json: bool) -> Result<()> {
             Some("data directory could not be created".to_string()),
         )
     };
-    let output_dir_result = std::fs::create_dir_all(&config.output_dir);
-    let output_dir_ok = output_dir_result.is_ok();
-    let output_dir_error = output_dir_result.err().map(|error| error.to_string());
+    // Read-only check: `doctor` must NEVER create `./out/` or `./out/.tmp/` in CWD.
+    let (output_dir_ok, output_dir_error) = check_output_dir_readonly(&config.output_dir);
     let client = paperforge_fetch::http::build_client_with_config(&config)?;
     let institution = InstitutionClient::new(&config)?;
     let webvpn_probe = if config.institution_enabled
@@ -2920,6 +2963,16 @@ async fn doctor(json: bool) -> Result<()> {
         Some(institution.probe().await)
     } else {
         None
+    };
+    let session_report = institution.session_status_report(0, 0);
+    let webvpn_expired = session_report.webvpn_expired
+        || webvpn_probe
+            .as_ref()
+            .is_some_and(|p| p.ticket_present && p.reachable && !p.session_valid);
+    let campus_direct_ok = if webvpn_expired && !institution.campus_direct_verified() {
+        Some(false)
+    } else {
+        session_report.campus_direct_ok
     };
     let zotero_url = format!("{}/", config.zotero_base_url.trim_end_matches('/'));
     let zotero_probe = match client
@@ -2948,7 +3001,7 @@ async fn doctor(json: bool) -> Result<()> {
     let (chrome_session_ready, chrome_session_count) = compute_chrome_session_readiness(
         browser_available,
         vault_summary.as_ref(),
-        institution.ticket_present(),
+        institution.ticket_present() && !webvpn_expired,
     );
     let widget_path = paperforge_fetch::ui_server::native_widget_path();
     let widget_available = paperforge_fetch::ui_server::native_widget_available();
@@ -3000,6 +3053,11 @@ async fn doctor(json: bool) -> Result<()> {
         "zotero": zotero_probe,
     });
     if let Some(obj) = report.as_object_mut() {
+        obj.insert(
+            "campus_direct_ok".into(),
+            serde_json::json!(campus_direct_ok),
+        );
+        obj.insert("webvpn_expired".into(), serde_json::json!(webvpn_expired));
         obj.insert(
             "browser_detected".into(),
             serde_json::json!(browser_available),

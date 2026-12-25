@@ -23,18 +23,33 @@
 use crate::domain::{Candidate, Format, ProviderContext, ProviderId, RouteCost, Version};
 use crate::error::Result;
 
+/// Conservative Elsevier DOI prefix map (Elsevier / Cell Press / Lancet /
+/// Academic Press / W.B. Saunders / Mosby / Urban & Fischer / Neoplasia).
+/// Only these prefixes are routed to the Elsevier TDM API so non-Elsevier
+/// DOIs (Wiley, Springer, MDPI, LWW, RSC, etc.) never burn Elsevier quota.
+pub const ELSEVIER_PREFIXES: &[&str] = &[
+    "10.1016/", "10.1053/", "10.1067/", "10.1078/", "10.1006/", "10.1013/", "10.1593/",
+];
+
 /// Conservative Wiley DOI prefix map (registered Wiley prefixes). Only these
 /// are routed to the Wiley TDM API; other publishers' DOIs would just 404 and
 /// waste a licensed token call.
 const WILEY_PREFIXES: &[&str] = &["10.1002/", "10.1111/"];
 
 /// Springer Nature registered DOI prefixes (Springer, Nature, BMC, Palgrave,
-/// Springer Fachmedien).
-pub const SPRINGER_PREFIXES: &[&str] =
-    &["10.1007/", "10.1038/", "10.1186/", "10.1057/", "10.1365/"];
+/// EPJ, Springer Fachmedien, RILEM).
+pub const SPRINGER_PREFIXES: &[&str] = &[
+    "10.1007/", "10.1038/", "10.1186/", "10.1057/", "10.1140/", "10.1365/", "10.1617/",
+];
+
+/// True when `doi` belongs to a known Elsevier prefix.
+pub fn is_elsevier_doi(doi: &str) -> bool {
+    let lower = doi.trim().to_ascii_lowercase();
+    ELSEVIER_PREFIXES.iter().any(|p| lower.starts_with(p))
+}
 
 fn is_wiley_doi(doi: &str) -> bool {
-    let lower = doi.to_ascii_lowercase();
+    let lower = doi.trim().to_ascii_lowercase();
     WILEY_PREFIXES.iter().any(|p| lower.starts_with(p))
 }
 
@@ -44,10 +59,7 @@ pub fn is_springer_doi(doi: &str) -> bool {
     SPRINGER_PREFIXES.iter().any(|p| lower.starts_with(p))
 }
 
-/// Elsevier candidate. No DOI prefix gate: the Article Retrieval API is safe
-/// to query with any DOI (404 when not entitled to that article), and its
-/// prefix list (10.1016, 10.1017, 10.1006, ...) is too long to maintain
-/// conservatively here. Gating is by credential instead.
+/// Elsevier candidate (strictly gated on `is_elsevier_doi`).
 fn elsevier_candidate(doi: &str, base: &str) -> Candidate {
     // DOI path segment is URL-safe as-is (alphanumeric, `/`, `.`, `-`);
     // the API expects the raw DOI, not percent-encoded.
@@ -124,13 +136,13 @@ fn build_candidates(
         return Vec::new();
     };
     let mut out = Vec::new();
-    if cfg.elsevier_api_key.is_some() {
+    if cfg.elsevier_api_key.is_some() && is_elsevier_doi(doi) {
         out.push(elsevier_candidate(doi, &cfg.elsevier_base));
     }
     if cfg.wiley_tdm_token.is_some() && is_wiley_doi(doi) {
         out.push(wiley_candidate(doi, &cfg.wiley_base));
     }
-    if cfg.springer_api_key.is_some() {
+    if cfg.springer_api_key.is_some() && is_springer_doi(doi) {
         out.push(springer_candidate(doi, &cfg.springer_base));
     }
     out
@@ -189,13 +201,39 @@ mod tests {
     }
 
     #[test]
-    fn elsevier_routes_any_doi_when_key_configured() {
-        // No prefix gate: a non-Elsevier DOI still yields an Elsevier
-        // candidate (the API 404s rather than errors).
+    fn elsevier_prefix_gate_rejects_other_publishers() {
         let mut cfg = default_cfg();
         cfg.elsevier_api_key = Some("k".to_string());
-        let c = build_candidates(&paper("10.1002/net.22207"), &cfg);
-        assert!(c.iter().any(|c| c.provider == ProviderId::Elsevier));
+        for other in [
+            "10.1002/net.22207",
+            "10.1111/jir.13062",
+            "10.3390/ijms24031836",
+            "10.1007/s10068-006-0556-7",
+            "10.1038/s41586-024-00001-x",
+            "10.1097/jsa.0b013e3181a3d625",
+            "10.1017/s0000000000000001",
+            "10.1080/09638280701786864",
+            "10.9999/nonexistent",
+        ] {
+            assert!(
+                build_candidates(&paper(other), &cfg).is_empty(),
+                "Elsevier TDM must NOT fire on non-Elsevier DOI {other}"
+            );
+        }
+        for els in [
+            "10.1016/j.cell.2020.01.022",
+            "10.1053/j.joca.2020.01.001",
+            "10.1067/mjd.2020.1",
+            "10.1078/0944-7113-00001",
+            "10.1593/neo.12345",
+        ] {
+            assert!(
+                build_candidates(&paper(els), &cfg)
+                    .iter()
+                    .any(|c| c.provider == ProviderId::Elsevier),
+                "Elsevier TDM should fire on Elsevier DOI {els}"
+            );
+        }
     }
 
     #[test]
@@ -248,21 +286,30 @@ mod tests {
     }
 
     #[test]
-    fn all_credentials_three_candidates_ordered() {
+    fn all_credentials_strictly_gated_by_publisher_prefix() {
         let mut cfg = default_cfg();
         cfg.elsevier_api_key = Some("a".to_string());
         cfg.wiley_tdm_token = Some("b".to_string());
         cfg.springer_api_key = Some("c".to_string());
-        let c = build_candidates(&paper("10.1002/net.22207"), &cfg);
-        assert_eq!(c.len(), 3);
+
+        let wiley = build_candidates(&paper("10.1002/net.22207"), &cfg);
         assert_eq!(
-            c.iter().map(|c| c.provider).collect::<Vec<_>>(),
-            [
-                ProviderId::Elsevier,
-                ProviderId::Wiley,
-                ProviderId::Springer
-            ]
+            wiley.iter().map(|c| c.provider).collect::<Vec<_>>(),
+            [ProviderId::Wiley]
         );
+        let elsevier = build_candidates(&paper("10.1016/j.cell.2020.01.022"), &cfg);
+        assert_eq!(
+            elsevier.iter().map(|c| c.provider).collect::<Vec<_>>(),
+            [ProviderId::Elsevier]
+        );
+        let springer = build_candidates(&paper("10.1038/s41586-024-00001-x"), &cfg);
+        assert_eq!(
+            springer.iter().map(|c| c.provider).collect::<Vec<_>>(),
+            [ProviderId::Springer]
+        );
+        assert!(build_candidates(&paper("10.3390/ijms22010394"), &cfg).is_empty());
+        assert!(build_candidates(&paper("10.1097/corr.0001"), &cfg).is_empty());
+        assert!(build_candidates(&paper("10.9999/nonexistent"), &cfg).is_empty());
     }
 
     #[test]
@@ -281,15 +328,17 @@ mod tests {
         cfg.elsevier_api_key = Some("a".to_string());
         cfg.wiley_tdm_token = Some("b".to_string());
         cfg.springer_api_key = Some("c".to_string());
-        let c = build_candidates(&paper("10.1002/net.22207"), &cfg);
-        assert_eq!(c[0].url, "https://proxy.example/elsevier/10.1002/net.22207");
         assert_eq!(
-            c[1].url,
+            build_candidates(&paper("10.1016/j.cell.2020.01.022"), &cfg)[0].url,
+            "https://proxy.example/elsevier/10.1016/j.cell.2020.01.022"
+        );
+        assert_eq!(
+            build_candidates(&paper("10.1002/net.22207"), &cfg)[0].url,
             "https://proxy.example/wiley/articles/10.1002%2Fnet.22207"
         );
         assert_eq!(
-            c[2].url,
-            "https://proxy.example/springer/xmldata/jats?q=doi:10.1002/net.22207"
+            build_candidates(&paper("10.1007/s10068-006-0556-7"), &cfg)[0].url,
+            "https://proxy.example/springer/xmldata/jats?q=doi:10.1007/s10068-006-0556-7"
         );
     }
 

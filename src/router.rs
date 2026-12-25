@@ -132,6 +132,7 @@ struct TaskTracker {
     unexpected_events: Vec<String>,
     coalesced: bool,
     confirmed_not_entitled: Option<String>,
+    doi_not_found: bool,
     manual_opportunity: Option<ManualOpportunity>,
 }
 
@@ -149,6 +150,7 @@ impl TaskTracker {
             unexpected_events: Vec::new(),
             coalesced: false,
             confirmed_not_entitled: None,
+            doi_not_found: false,
             manual_opportunity: None,
         }
     }
@@ -242,6 +244,9 @@ impl Drop for TempGuard {
     fn drop(&mut self) {
         if let Some(path) = &self.path {
             let _ = std::fs::remove_file(path);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
         }
     }
 }
@@ -325,14 +330,18 @@ impl Fetcher {
             vault.clone(),
         )?);
         let webvpn_host = institution.webvpn_host().to_string();
+        const MAX_RESTORED_COOLDOWN_SECS: u64 = 15 * 60;
         for (host, until_epoch, reason) in ledger.active_cooldowns(now_epoch_secs())? {
-            // Never restore a global cooldown on the WebVPN gateway host.
-            if host.eq_ignore_ascii_case(&webvpn_host) {
+            // Never restore a global cooldown on the WebVPN gateway host, or
+            // for hosts that already have a valid authenticated session cookie.
+            if host.eq_ignore_ascii_case(&webvpn_host) || vault.has_valid_publisher_session(&host) {
                 continue;
             }
-            let remaining = until_epoch.saturating_sub(now_epoch_secs()).max(1) as u64;
+            let remaining = (until_epoch.saturating_sub(now_epoch_secs()).max(1) as u64)
+                .min(MAX_RESTORED_COOLDOWN_SECS);
             limiter.block_host(&host, Duration::from_secs(remaining), &reason);
-            let until_ms = (until_epoch.max(0) as u64).saturating_mul(1000);
+            let until_ms = (now_epoch_secs().saturating_add(remaining as i64).max(0) as u64)
+                .saturating_mul(1000);
             events.host_blocked(&host, until_ms, &reason);
             let pub_id = publishers::classify_publisher_host(&host).map(PublisherId::as_str);
             events.host_cooldown(&host, pub_id, Some("direct"), until_ms, &reason, true);
@@ -340,8 +349,6 @@ impl Fetcher {
         if let Ok(summary_val) = serde_json::to_value(vault.summary()) {
             events.session_vault_status(summary_val);
         }
-        std::fs::create_dir_all(&config.output_dir)?;
-        std::fs::create_dir_all(config.temp_dir())?;
         Ok(Self {
             config: Arc::new(config),
             client,
@@ -505,9 +512,17 @@ impl Fetcher {
     /// Resolve candidates without downloading or writing the ledger.
     pub async fn check(&self, paper: &PaperRef) -> CheckResult {
         let ctx = self.provider_context();
-        let (mut candidates, attempts, errors) =
+        let (mut candidates, mut attempts, errors) =
             resolve_all(paper, &ctx, self.config.route_timeout).await;
         dedupe_and_sort(&mut candidates);
+        for candidate in &mut candidates {
+            candidate.url = redact_url(&candidate.url);
+        }
+        for attempt in &mut attempts {
+            if !attempt.url.is_empty() {
+                attempt.url = redact_url(&attempt.url);
+            }
+        }
         let next_action = if candidates.is_empty() {
             Some("retry_later".to_string())
         } else {
@@ -540,10 +555,14 @@ impl Fetcher {
 
     pub async fn shutdown(&self) {
         self.browser_manager.shutdown().await;
+        // Remove empty `.tmp/` staging directory if no active files remain.
+        let _ = std::fs::remove_dir(self.config.temp_dir());
     }
 
     pub async fn reload_auth(&self) -> Result<bool> {
         self.clear_result_cache();
+        self.limiter.clear_all_cooldowns();
+        let _ = self.ledger.clear_all_cooldowns();
         let _ = self.ledger.clear_all_negative();
         self.browser_manager.reset_auth().await;
         self.sync_vault_cookies();
@@ -671,6 +690,8 @@ impl Fetcher {
             match login_res {
                 Ok(_path) => {
                     self.clear_result_cache();
+                    self.limiter.clear_all_cooldowns();
+                    let _ = self.ledger.clear_all_cooldowns();
                     let _ = self.ledger.clear_all_negative();
                     let probe = self.institution.probe().await;
                     self.events.manual_resolved(
@@ -929,6 +950,8 @@ impl Fetcher {
     ) -> PaperResult {
         if self.institution.sync_auth_if_changed() {
             self.clear_result_cache();
+            self.limiter.clear_all_cooldowns();
+            let _ = self.ledger.clear_all_cooldowns();
             let _ = self.ledger.clear_all_negative();
         }
         let key = paper.key();
@@ -1453,7 +1476,9 @@ impl Fetcher {
             .await;
         let summary = self
             .jobs
-            .get_summary(&actual_job_id)
+            .finalize_job(&actual_job_id)
+            .ok()
+            .or_else(|| self.jobs.get_summary(&actual_job_id))
             .unwrap_or_else(|| record.summary(crate::events::now_ms()));
         self.events.job_updated(to_domain_job_summary(&summary));
         Ok((summary, results))
@@ -1597,6 +1622,8 @@ impl Fetcher {
     ) -> PaperResult {
         if self.institution.sync_auth_if_changed() {
             self.clear_result_cache();
+            self.limiter.clear_all_cooldowns();
+            let _ = self.ledger.clear_all_cooldowns();
             let _ = self.ledger.clear_all_negative();
         }
         let key = paper.key();
@@ -1908,16 +1935,45 @@ impl Fetcher {
             }
         }
 
-        // Guard: if genuine institutional non-entitlement is already confirmed,
-        // NEVER invoke browser lane or one-shot manual unlock!
+        // Check whether a DOI with zero OA/TDM/institutional hits actually exists
+        // in the DOI Handle Registry so nonexistent DOIs (e.g. 10.9999/nonexistent)
+        // terminate cleanly as `NOT_FOUND` instead of `NETWORK_ERROR` / futile retries.
+        let has_real_access_signal = tracker.confirmed_not_entitled.is_some()
+            || terminal.iter().any(|s| {
+                matches!(
+                    s,
+                    OutcomeStatus::NotEntitled
+                        | OutcomeStatus::BlockedByHost
+                        | OutcomeStatus::Challenge
+                        | OutcomeStatus::VerifyRejected
+                )
+            });
+        if !tracker.doi_not_found && !has_real_access_signal {
+            if let Some(doi) = paper.doi.as_deref() {
+                if matches!(
+                    crate::institution::resolve_doi_target(doi, &self.client, &self.config).await,
+                    crate::institution::DoiTargetResolution::NotFound
+                ) {
+                    tracker.doi_not_found = true;
+                    tracker.manual_opportunity = None;
+                    terminal.push(OutcomeStatus::NotFound);
+                    failure_messages
+                        .push(format!("DOI {doi} not found in doi.org handle registry"));
+                    next_action = Some("verify_doi".to_string());
+                }
+            }
+        }
+
+        // Guard: if genuine institutional non-entitlement or nonexistent DOI is
+        // already confirmed, NEVER invoke browser lane or one-shot manual unlock!
         let confirmed_not_entitled = tracker.confirmed_not_entitled.is_some()
             || paper
                 .doi
                 .as_deref()
                 .is_some_and(|d| self.browser_manager.is_not_entitled(d));
 
-        // Lane 3: Authenticated persistent browser session lane (opt-in, never on NOT_ENTITLED).
-        if browser_enabled && !confirmed_not_entitled {
+        // Lane 3: Authenticated persistent browser session lane (opt-in, never on NOT_ENTITLED / NOT_FOUND).
+        if browser_enabled && !confirmed_not_entitled && !tracker.doi_not_found {
             if deadline
                 .saturating_duration_since(tokio::time::Instant::now())
                 .is_zero()
@@ -2164,14 +2220,14 @@ impl Fetcher {
             }
         }
 
-        // Lane 4: One-Shot Manual Unlock (ONLY for solvable conditions; NEVER for confirmed NOT_ENTITLED).
+        // Lane 4: One-Shot Manual Unlock (ONLY for solvable conditions; NEVER for confirmed NOT_ENTITLED or NOT_FOUND).
         let still_not_entitled = tracker.confirmed_not_entitled.is_some()
             || paper
                 .doi
                 .as_deref()
                 .is_some_and(|d| self.browser_manager.is_not_entitled(d));
 
-        if !still_not_entitled {
+        if !still_not_entitled && !tracker.doi_not_found {
             if let Some(opp) = tracker
                 .manual_opportunity
                 .clone()
@@ -2303,7 +2359,7 @@ impl Fetcher {
         let status =
             choose_terminal_status(&terminal, &result.attempts, &paper, still_not_entitled);
         result.status = status;
-        if status.is_not_entitled() {
+        if status.is_not_entitled() || status == OutcomeStatus::NotFound {
             result.manual_action = None;
         }
         result.next_action =
@@ -2749,6 +2805,29 @@ impl Fetcher {
                 }
                 combined_candidates.extend(candidates);
             }
+            Err(FetchError::NotFound(msg)) => {
+                tracker.doi_not_found = true;
+                tracker.manual_opportunity = None;
+                terminal.push(OutcomeStatus::NotFound);
+                failure_messages.push(msg);
+                *next_action = Some("verify_doi".to_string());
+            }
+            Err(FetchError::AuthExpired(msg)) => {
+                failure_messages.push(format!("auth_expired: {msg}"));
+                terminal.push(OutcomeStatus::NeedsLogin);
+                if next_action.is_none() {
+                    *next_action = Some("login".to_string());
+                }
+                tracker.note_manual(ManualOpportunity {
+                    url: self.institution.login_url(),
+                    publisher: tracker.publisher,
+                    channel: "webvpn".to_string(),
+                    kind: ManualUnlockKind::WebVpnLogin,
+                    reason: format!("auth_expired: {msg}"),
+                    scope: format!("webvpn:{}", self.institution.school_id()),
+                    scope_domains: vec![self.institution.webvpn_host().to_string()],
+                });
+            }
             Err(error) => {
                 failure_messages.push(format!("institution: {error}"));
                 if self.institution.needs_login() {
@@ -2814,6 +2893,8 @@ impl Fetcher {
         if artifact.source == ProviderId::InstitutionWebVpn {
             self.institution
                 .mark_session_valid("WebVPN route succeeded");
+        } else if artifact.source == ProviderId::Institution {
+            self.institution.mark_campus_direct_verified();
         }
         result.status = match artifact.source {
             ProviderId::Elsevier | ProviderId::Wiley | ProviderId::Springer => {
@@ -2988,12 +3069,25 @@ impl Fetcher {
         let mut in_flight: FuturesUnordered<
             Pin<Box<dyn Future<Output = (Candidate, Attempt, DownloadOutcome)> + Send + '_>>,
         > = FuturesUnordered::new();
+        let mut webvpn_in_flight = 0usize;
 
         loop {
+            // Circuit-break expired WebVPN immediately so remaining WebVPN candidates
+            // are pruned instead of retrying multiple times per DOI.
+            if self.institution.session_valid() == Some(false) {
+                pending.retain(|c| c.provider != ProviderId::InstitutionWebVpn);
+            }
             while in_flight.len() < MAX_RACE_CANDIDATES {
-                let Some(candidate) = pop_pending(&mut pending) else {
+                // While WebVPN session validity is still unknown, allow at most 1
+                // in-flight WebVPN probe so an expired ticket fails once, never 4x.
+                let defer_webvpn =
+                    self.institution.session_valid().is_none() && webvpn_in_flight > 0;
+                let Some(candidate) = pop_pending_filtered(&mut pending, defer_webvpn) else {
                     break;
                 };
+                if candidate.provider == ProviderId::InstitutionWebVpn {
+                    webvpn_in_flight += 1;
+                }
                 in_flight.push(self.spawn_download(candidate, paper.clone(), &cancel));
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -3076,6 +3170,12 @@ impl Fetcher {
             let Some((candidate, attempt, outcome)) = download else {
                 continue;
             };
+            if candidate.provider == ProviderId::InstitutionWebVpn {
+                webvpn_in_flight = webvpn_in_flight.saturating_sub(1);
+                if self.institution.session_valid() == Some(false) {
+                    pending.retain(|c| c.provider != ProviderId::InstitutionWebVpn);
+                }
+            }
 
             result.attempts.push(attempt.clone());
             self.record_attempt(job_id, paper, &attempt);
@@ -3215,6 +3315,45 @@ impl Fetcher {
     ) -> (Attempt, DownloadOutcome) {
         let started = Instant::now();
         let redacted = redact_url(&candidate.url);
+        if candidate.provider == ProviderId::InstitutionWebVpn && !self.institution.webvpn_ready() {
+            let reason =
+                "auth_expired: institutional WebVPN session is missing or expired (circuit-broken)"
+                    .to_string();
+            let attempt = Attempt {
+                provider: candidate.provider,
+                url: redacted,
+                status: AttemptStatus::Skipped,
+                http_status: None,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                bytes: 0,
+                reason: reason.clone(),
+            };
+            return (
+                attempt,
+                DownloadOutcome::Failure {
+                    status: AttemptStatus::Skipped,
+                    outcome: OutcomeStatus::NeedsLogin,
+                    http_status: None,
+                    reason,
+                    next_action: Some("login".to_string()),
+                    unexpected_events: vec![(
+                        "auth_expired".to_string(),
+                        "WebVPN circuit-broken for run".to_string(),
+                    )],
+                    confirmed_not_entitled: false,
+                    webvpn_egress_blocked_host: None,
+                    manual_opportunity: Some(ManualOpportunity {
+                        url: self.institution.login_url(),
+                        publisher: classify_publisher(paper.doi.as_deref(), Some(&candidate.url)),
+                        channel: "webvpn".to_string(),
+                        kind: ManualUnlockKind::WebVpnLogin,
+                        reason: "auth_expired: WebVPN session expired".to_string(),
+                        scope: format!("webvpn:{}", self.institution.school_id()),
+                        scope_domains: vec![self.institution.webvpn_host().to_string()],
+                    }),
+                },
+            );
+        }
         let host = host_from_url(&candidate.url).unwrap_or_else(|| "unknown".to_string());
         let pub_id = classify_publisher(paper.doi.as_deref(), Some(&candidate.url));
         let policy = policy_for(pub_id);
@@ -3554,6 +3693,28 @@ impl Fetcher {
                     manual_opportunity: opp,
                 };
             }
+            Err(FetchError::AuthExpired(msg)) => {
+                unexpected_events.push(("auth_expired".to_string(), msg.clone()));
+                return DownloadOutcome::Failure {
+                    status: AttemptStatus::Skipped,
+                    outcome: OutcomeStatus::NeedsLogin,
+                    http_status: None,
+                    reason: format!("auth_expired: {msg}"),
+                    next_action: Some("login".to_string()),
+                    unexpected_events,
+                    confirmed_not_entitled: false,
+                    webvpn_egress_blocked_host: None,
+                    manual_opportunity: Some(ManualOpportunity {
+                        url: self.institution.login_url(),
+                        publisher: pub_id,
+                        channel: "webvpn".to_string(),
+                        kind: ManualUnlockKind::WebVpnLogin,
+                        reason: format!("auth_expired: {msg}"),
+                        scope: format!("webvpn:{}", self.institution.school_id()),
+                        scope_domains: vec![self.institution.webvpn_host().to_string()],
+                    }),
+                };
+            }
             Err(error) => {
                 return DownloadOutcome::simple_failure(
                     AttemptStatus::NetworkError,
@@ -3567,12 +3728,14 @@ impl Fetcher {
 
         let mut status = response.status();
         // Springer Nature dual-endpoint fallback: when `/xmldata/jats` (paid
-        // Full Text API) returns 401/403, transparently retry the free
-        // `/openaccess/jats` endpoint. If `/openaccess/jats` accepts the key
-        // (any status other than 401/403), cache `springer_oa_only` so future
+        // Full Text API) returns 401/403 or 5xx, transparently retry the free
+        // `/openaccess/jats` endpoint. When triggered by 401/403 and
+        // `/openaccess/jats` accepts the key, cache `springer_oa_only` so future
         // DOIs skip `/xmldata/jats` with zero wasted round-trip.
+        let is_springer_auth_reject = matches!(status.as_u16(), 401 | 403);
+        let is_springer_server_err = status.is_server_error();
         if candidate.provider == ProviderId::Springer
-            && matches!(status.as_u16(), 401 | 403)
+            && (is_springer_auth_reject || is_springer_server_err)
             && !self
                 .springer_oa_only
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -3588,7 +3751,7 @@ impl Fetcher {
                 match self.send_download_request(&oa_candidate, &oa_url).await {
                     Ok(oa_resp) => {
                         let oa_code = oa_resp.status().as_u16();
-                        if !matches!(oa_code, 401 | 403) {
+                        if is_springer_auth_reject && !matches!(oa_code, 401 | 403) {
                             self.springer_oa_only
                                 .store(true, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -3765,10 +3928,11 @@ impl Fetcher {
                         status: AttemptStatus::HttpError,
                         outcome: OutcomeStatus::NeedsLogin,
                         http_status: Some(status.as_u16()),
-                        reason: "WebVPN session expired; one-shot WebVPN login required"
-                            .to_string(),
+                        reason:
+                            "auth_expired: WebVPN session expired; one-shot WebVPN login required"
+                                .to_string(),
                         next_action: Some("login".to_string()),
-                        unexpected_events: vec![("webvpn_session_expired".to_string(), final_host)],
+                        unexpected_events: vec![("auth_expired".to_string(), final_host)],
                         confirmed_not_entitled: false,
                         webvpn_egress_blocked_host: None,
                         manual_opportunity: Some(ManualOpportunity {
@@ -3776,7 +3940,7 @@ impl Fetcher {
                             publisher: final_pub,
                             channel: "webvpn".to_string(),
                             kind: ManualUnlockKind::WebVpnLogin,
-                            reason: "WebVPN session expired".to_string(),
+                            reason: "auth_expired: WebVPN session expired".to_string(),
                             scope: format!("webvpn:{}", self.institution.school_id()),
                             scope_domains: vec![self.institution.webvpn_host().to_string()],
                         }),
@@ -4516,6 +4680,7 @@ impl Fetcher {
             );
         }
         guard.defuse();
+        let _ = std::fs::remove_dir(&temp_dir);
 
         let sha256 = hex::encode(hasher.finalize());
         let mtime_ns = tokio::fs::metadata(&final_path)
@@ -5048,6 +5213,7 @@ impl Fetcher {
             );
         }
         guard.defuse();
+        let _ = std::fs::remove_dir(&temp_dir);
 
         let mut hasher = Sha256::new();
         hasher.update(&bytes);
@@ -5412,7 +5578,11 @@ fn populate_failure_diagnostics(result: &mut PaperResult) {
         .map(|a| SourceFailure {
             provider: a.provider.as_str().to_string(),
             stage: Some("download".to_string()),
-            error_type: format!("{:?}", a.status).to_ascii_lowercase(),
+            error_type: if a.reason.starts_with("auth_expired:") {
+                "auth_expired".to_string()
+            } else {
+                format!("{:?}", a.status).to_ascii_lowercase()
+            },
             http_status: a.http_status,
             reason: a.reason.clone(),
             next_action: result.next_action.clone(),
@@ -5421,6 +5591,10 @@ fn populate_failure_diagnostics(result: &mut PaperResult) {
     result.agent_hint = Some(match result.status {
         OutcomeStatus::NotEntitled => {
             "Confirmed NOT_ENTITLED: do NOT retry or trigger manual login; suggest ILL or author request."
+                .to_string()
+        }
+        OutcomeStatus::NotFound => {
+            "Confirmed NOT_FOUND: DOI does not exist in the doi.org handle registry; do not retry."
                 .to_string()
         }
         OutcomeStatus::NeedsLogin | OutcomeStatus::ManualRequired | OutcomeStatus::Challenge => {
@@ -5554,6 +5728,7 @@ fn build_manual_download_guide(result: &PaperResult) -> ManualDownloadGuide {
     // `"login_required"`).
     let reason_kind = match result.status {
         OutcomeStatus::NotEntitled => "not_subscribed",
+        OutcomeStatus::NotFound => "not_found",
         OutcomeStatus::NeedsLogin => "login_required",
         OutcomeStatus::ManualRequired => {
             if msg_lower.contains("proof-of-work")
@@ -5609,6 +5784,10 @@ fn build_manual_download_guide(result: &PaperResult) -> ManualDownloadGuide {
         }
         "not_subscribed" => {
             "No institutional subscription was detected for this article; signing in again will not unlock it."
+                .to_string()
+        }
+        "not_found" => {
+            "The supplied DOI does not exist in the DOI handle registry; verify the identifier before retrying."
                 .to_string()
         }
         "login_required" => {
@@ -5889,25 +6068,34 @@ fn sort_pending(pending: &mut [Candidate]) {
     pending.sort_by_key(|c| (c.priority, c.version.unwrap_or(Version::Unknown).rank()));
 }
 
-fn pop_pending(pending: &mut Vec<Candidate>) -> Option<Candidate> {
+fn pop_pending_filtered(pending: &mut Vec<Candidate>, skip_webvpn: bool) -> Option<Candidate> {
     if pending.is_empty() {
         return None;
     }
-    let mut best = 0usize;
-    for idx in 1..pending.len() {
+    let mut best: Option<usize> = None;
+    for idx in 0..pending.len() {
+        if skip_webvpn && pending[idx].provider == ProviderId::InstitutionWebVpn {
+            continue;
+        }
         let a = (
             pending[idx].priority,
             pending[idx].version.unwrap_or(Version::Unknown).rank(),
         );
-        let b = (
-            pending[best].priority,
-            pending[best].version.unwrap_or(Version::Unknown).rank(),
-        );
-        if a < b {
-            best = idx;
+        let better = match best {
+            None => true,
+            Some(best_idx) => {
+                let b = (
+                    pending[best_idx].priority,
+                    pending[best_idx].version.unwrap_or(Version::Unknown).rank(),
+                );
+                a < b
+            }
+        };
+        if better {
+            best = Some(idx);
         }
     }
-    Some(pending.swap_remove(best))
+    best.map(|idx| pending.swap_remove(idx))
 }
 
 async fn run_provider<F>(provider: ProviderId, future: F, timeout: Duration) -> ProviderOutcome
@@ -6144,6 +6332,9 @@ fn choose_terminal_status(
     if confirmed_not_entitled {
         return OutcomeStatus::NotEntitled;
     }
+    if terminal.contains(&OutcomeStatus::NotFound) {
+        return OutcomeStatus::NotFound;
+    }
     if !terminal.is_empty() {
         for wanted in [
             OutcomeStatus::BlockedByHost,
@@ -6197,6 +6388,7 @@ fn default_next_action(status: OutcomeStatus, paper: &PaperRef) -> Option<&'stat
         | OutcomeStatus::Timeout
         | OutcomeStatus::NetworkError => Some("retry_later"),
         OutcomeStatus::Unsupported => Some("provide_doi"),
+        OutcomeStatus::NotFound => Some("verify_doi"),
         OutcomeStatus::NeedsLogin
         | OutcomeStatus::ManualRequired
         | OutcomeStatus::ManualTimeout

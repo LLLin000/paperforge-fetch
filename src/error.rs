@@ -48,6 +48,10 @@ pub enum FetchError {
     Browser(String),
     #[error("auth error: {0}")]
     Auth(String),
+    #[error("auth_expired: {0}")]
+    AuthExpired(String),
+    #[error("not found: {0}")]
+    NotFound(String),
     #[error("network error: {0}")]
     Network(String),
     #[error("timeout: {0}")]
@@ -61,6 +65,14 @@ impl FetchError {
 
     pub fn is_manual_solvable(&self) -> bool {
         matches!(self, Self::ManualRequired { .. })
+    }
+
+    pub fn is_auth_expired(&self) -> bool {
+        matches!(self, Self::AuthExpired(_))
+    }
+
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::NotFound(_))
     }
 
     pub fn is_transient_network(&self) -> bool {

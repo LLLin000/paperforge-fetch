@@ -480,6 +480,8 @@ pub struct JobSummary {
     pub ready_count: usize,
     pub failed_count: usize,
     pub manual_required_count: usize,
+    #[serde(default)]
+    pub skipped_count: usize,
     pub papers_per_sec: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eta_ms: Option<u64>,
@@ -881,6 +883,7 @@ impl JobRecord {
         let mut ready_count = 0usize;
         let mut failed_count = 0usize;
         let mut manual_required_count = 0usize;
+        let mut skipped_count = 0usize;
 
         for rec in self.papers.values() {
             *counts.entry(rec.state.as_str().to_string()).or_insert(0) += 1;
@@ -890,7 +893,12 @@ impl JobRecord {
             match rec.state {
                 PaperLifecycleState::Ready => ready_count += 1,
                 PaperLifecycleState::Failed => failed_count += 1,
-                PaperLifecycleState::ManualRequired => manual_required_count += 1,
+                PaperLifecycleState::ManualRequired | PaperLifecycleState::Unlocking => {
+                    manual_required_count += 1;
+                }
+                PaperLifecycleState::NotEntitled | PaperLifecycleState::Cancelled => {
+                    skipped_count += 1;
+                }
                 _ => {}
             }
         }
@@ -922,6 +930,7 @@ impl JobRecord {
             ready_count,
             failed_count,
             manual_required_count,
+            skipped_count,
             papers_per_sec,
             eta_ms,
             created_at_ms: self.created_at_ms,
@@ -1439,6 +1448,9 @@ impl JobManager {
                     cascaded.push(rec.paper.clone());
                 }
             }
+            if !cascaded.is_empty() && managed.record.state == JobState::Completed {
+                managed.record.state = JobState::Running;
+            }
             managed.record.unlock_groups = managed.unlock_coordinator.all_groups_map();
             managed.record.updated_at_ms = now;
             let summary = managed.record.summary(now);
@@ -1472,6 +1484,38 @@ impl JobManager {
         jobs.get(job_id)
             .map(|m| m.unlock_coordinator.active_groups())
             .unwrap_or_default()
+    }
+
+    /// Transition a finished batch job from `Running` -> `Completed` on clean
+    /// exit (even when some items ended in `ManualRequired`, `NotEntitled`, or
+    /// `Failed`), flushing both the SQLite checkpoint and JSON snapshot so
+    /// `jobs list` never leaves finished batches stuck in `Running`.
+    pub fn finalize_job(&self, job_id: &str) -> Result<JobSummary> {
+        let now = now_ms();
+        let (summary, record_opt, meta_snap_opt) = {
+            let mut jobs = self.jobs.write().unwrap_or_else(|e| e.into_inner());
+            let managed = jobs
+                .get_mut(job_id)
+                .ok_or_else(|| FetchError::InvalidInput(format!("unknown job_id: {job_id}")))?;
+            if managed.record.state == JobState::Running {
+                managed.record.state = JobState::Completed;
+                managed.record.updated_at_ms = now;
+                let summary = managed.record.summary(now);
+                let meta_snap = JobMetaSnapshot::from_record(&managed.record);
+                (summary, Some(managed.record.clone()), Some(meta_snap))
+            } else {
+                (managed.record.summary(now), None, None)
+            }
+        };
+        if let Some(meta_snap) = meta_snap_opt {
+            let meta = meta_snap.to_checkpoint_meta(None, None);
+            self.persist_paper_checkpoints(&meta, &[])?;
+        }
+        if let Some(record) = record_opt {
+            self.write_json_checkpoint(&record)?;
+        }
+        self.emit_job_updated(summary.clone());
+        Ok(summary)
     }
 
     /// Execute `Pause`, `Resume`, `Cancel`, or `RetryFailed` on a job and persist checkpoint.

@@ -412,6 +412,7 @@ impl SessionVault {
     /// creating a file until the first mutation is saved.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
+        sweep_stale_secret_tmps(&path, std::time::Duration::from_secs(60));
         let (data, stamp) = load_vault_file(&path)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(VaultInner { path, data, stamp })),
@@ -623,6 +624,37 @@ impl SessionVault {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Return the persisted `session_valid` state for a school when the
+    /// loaded cookies still match the vault's stored cookies (so fresh tickets
+    /// override a prior expired flag, while unchanged expired tickets stay
+    /// marked expired across CLI invocations).
+    pub fn school_session_valid_if_matching(
+        &self,
+        school_id_or_host: &str,
+        loaded_cookies: &[SavedCookie],
+    ) -> Option<bool> {
+        self.sync_if_changed();
+        let needle = canonical_key(school_id_or_host);
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let found = inner.data.schools.get(&needle).or_else(|| {
+            inner
+                .data
+                .schools
+                .values()
+                .find(|s| s.host.eq_ignore_ascii_case(school_id_or_host.trim()))
+        })?;
+        let valid = found.session_valid?;
+        if loaded_cookies.is_empty() || found.cookies.is_empty() {
+            return None;
+        }
+        let matches = found.cookies.iter().any(|stored| {
+            loaded_cookies
+                .iter()
+                .any(|c| c.name == stored.name && c.value == stored.value)
+        });
+        matches.then_some(valid)
     }
 
     /// Return whether we already hold a non-empty, non-expired, non-invalidated
@@ -1061,12 +1093,75 @@ fn run_icacls_restrict(path: &Path, principal: &str) -> std::io::Result<std::pro
         .status()
 }
 
+struct TempSecretFileGuard(Option<PathBuf>);
+
+impl TempSecretFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn defuse(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempSecretFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Remove orphaned `.{filename}.*.tmp` files left behind by interrupted/failed
+/// atomic writes without touching active files newer than `max_age`.
+pub fn sweep_stale_secret_tmps(path: &Path, max_age: std::time::Duration) {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return;
+    };
+    if !parent.is_dir() {
+        return;
+    }
+    let Some(base_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let prefix = format!(".{base_name}.");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(&prefix) || !name_str.ends_with(".tmp") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_none_or(|age| age >= max_age);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn write_secret_file_atomic_raw(path: &Path, content: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
+    sweep_stale_secret_tmps(path, std::time::Duration::from_secs(60));
     let tmp_name = format!(
         ".{}.{}.tmp",
         path.file_name()
@@ -1075,6 +1170,7 @@ fn write_secret_file_atomic_raw(path: &Path, content: &[u8]) -> Result<()> {
         Uuid::new_v4()
     );
     let tmp_path = parent.join(tmp_name);
+    let mut guard = TempSecretFileGuard::new(tmp_path.clone());
     {
         use std::io::Write;
         let mut options = std::fs::OpenOptions::new();
@@ -1116,11 +1212,26 @@ fn write_secret_file_atomic_raw(path: &Path, content: &[u8]) -> Result<()> {
             }
         }
     }
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err.into());
+    let mut last_err = None;
+    for attempt in 0..3u8 {
+        match std::fs::rename(&tmp_path, path) {
+            Ok(()) => {
+                guard.defuse();
+                return Ok(());
+            }
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        15 * u64::from(attempt + 1),
+                    ));
+                }
+            }
+        }
     }
-    Ok(())
+    Err(last_err
+        .unwrap_or_else(|| std::io::Error::other("atomic rename failed"))
+        .into())
 }
 
 fn save_vault_atomic(path: &Path, data: &VaultFile) -> Result<()> {

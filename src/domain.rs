@@ -270,6 +270,8 @@ pub enum OutcomeStatus {
     Challenge,
     /// Confirmed lack of institutional subscription/entitlement — terminal, never trigger manual login.
     NotEntitled,
+    /// DOI / identifier confirmed nonexistent in metadata/handle registry — terminal, no retries.
+    NotFound,
     NoOaVersion,
     BlockedByHost,
     RateLimited,
@@ -346,6 +348,7 @@ impl OutcomeStatus {
             Self::ManualTimeout => "MANUAL_TIMEOUT",
             Self::Challenge => "CHALLENGE",
             Self::NotEntitled => "NOT_ENTITLED",
+            Self::NotFound => "NOT_FOUND",
             Self::NoOaVersion => "NO_OA_VERSION",
             Self::BlockedByHost => "BLOCKED_BY_HOST",
             Self::RateLimited => "RATE_LIMITED",
@@ -518,6 +521,8 @@ pub struct SessionStatusReport {
     pub webvpn_ticket_present: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webvpn_valid: Option<bool>,
+    #[serde(default)]
+    pub webvpn_expired: bool,
     #[serde(default)]
     pub webvpn_state: String,
     #[serde(default)]

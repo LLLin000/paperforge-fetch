@@ -502,6 +502,8 @@ pub struct InstitutionClient {
     /// Single-flight lock so concurrent tasks needing on-demand WebVPN login open
     /// at most ONE interactive login browser.
     login_lock: Arc<tokio::sync::Mutex<()>>,
+    /// True only once a direct campus-network fetch has succeeded in this process.
+    campus_direct_verified: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl InstitutionClient {
@@ -597,6 +599,7 @@ impl InstitutionClient {
             file_stamp: Arc::new(std::sync::Mutex::new(stamp)),
             publisher_webvpn_blocks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             login_lock: Arc::new(tokio::sync::Mutex::new(())),
+            campus_direct_verified: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -715,6 +718,16 @@ impl InstitutionClient {
 
     pub fn session_valid(&self) -> Option<bool> {
         self.auth_snapshot().session_valid
+    }
+
+    pub fn mark_campus_direct_verified(&self) {
+        self.campus_direct_verified
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn campus_direct_verified(&self) -> bool {
+        self.campus_direct_verified
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn login_key(&self) -> &str {
@@ -876,7 +889,7 @@ impl InstitutionClient {
             return Ok(real_url.to_string());
         }
         if !self.webvpn_ready() {
-            return Err(FetchError::Config(
+            return Err(FetchError::AuthExpired(
                 "institutional WebVPN session is missing or expired; complete one-shot WebVPN login".into(),
             ));
         }
@@ -1037,6 +1050,7 @@ impl InstitutionClient {
         let summary = self.vault.summary();
         let ticket_present = self.ticket_present();
         let valid = self.session_valid();
+        let webvpn_expired = ticket_present && valid == Some(false);
         let webvpn_state = if self.requested_mode == InstitutionMode::Direct {
             "direct_only"
         } else if !self.is_gateway_configured() && !ticket_present {
@@ -1051,17 +1065,49 @@ impl InstitutionClient {
             "present"
         };
 
+        let campus_verified = self.campus_direct_verified();
+        // Never claim verified campus_direct_ok=true when campus access has not
+        // been verified — especially when mode=auto and WebVPN is expired.
+        let campus_direct_ok = if !self.enabled() {
+            None
+        } else if self.requested_mode == InstitutionMode::WebVpn {
+            Some(false)
+        } else if campus_verified {
+            Some(true)
+        } else if webvpn_expired {
+            Some(false)
+        } else {
+            None
+        };
+        let campus_state = if !self.enabled() {
+            "disabled"
+        } else if self.requested_mode == InstitutionMode::WebVpn {
+            "webvpn_only"
+        } else if campus_verified {
+            "verified"
+        } else {
+            "unverified"
+        };
+        let campus_msg = if webvpn_expired && !campus_verified {
+            format!(
+                "mode={}; WebVPN session expired and campus direct access is unverified",
+                self.requested_mode.as_str()
+            )
+        } else {
+            format!("mode={}", self.requested_mode.as_str())
+        };
+
         let mut entries: Vec<SessionHealthEntry> = Vec::new();
         entries.push(SessionHealthEntry {
             scope: "campus:direct".to_string(),
             label: "Campus Direct Network".to_string(),
             kind: "campus".to_string(),
-            state: if self.enabled() { "ready" } else { "disabled" }.to_string(),
-            valid: if self.enabled() { Some(true) } else { None },
+            state: campus_state.to_string(),
+            valid: campus_direct_ok,
             cookie_count: 0,
             base_url: None,
             updated_at_ms: Some(crate::events::now_ms()),
-            message: Some(format!("mode={}", self.requested_mode.as_str())),
+            message: Some(campus_msg),
         });
         entries.push(SessionHealthEntry {
             scope: format!("webvpn:{}", self.school_id),
@@ -1072,7 +1118,7 @@ impl InstitutionClient {
             cookie_count: self.auth_snapshot().cookies.len(),
             base_url: (!self.webvpn_base.is_empty()).then(|| self.webvpn_base.clone()),
             updated_at_ms: Some(crate::events::now_ms()),
-            message: None,
+            message: webvpn_expired.then(|| "WebVPN ticket expired; re-login required".to_string()),
         });
         for school in &summary.schools {
             let scope = format!("webvpn:{}", school.school_id);
@@ -1105,52 +1151,85 @@ impl InstitutionClient {
             });
         }
 
+        let report_msg = webvpn_expired.then(|| {
+            "WebVPN session is expired; re-authenticate via `paperforge-fetch webvpn-login` or verify campus network access"
+                .to_string()
+        });
+
         SessionStatusReport {
-            campus_direct_ok: if self.enabled() { Some(true) } else { None },
+            campus_direct_ok,
             webvpn_kind: self.kind.as_str().to_string(),
             webvpn_base: self.webvpn_base.clone(),
             webvpn_ticket_present: ticket_present,
             webvpn_valid: valid,
+            webvpn_expired,
             webvpn_state: webvpn_state.to_string(),
             entries,
             browser_active_sessions,
             browser_total_launches,
             vault_path: Some(summary.vault_path),
-            message: None,
+            message: report_msg,
         }
     }
 
     pub fn mark_session_valid(&self, message: &str) {
-        {
+        let cookies = {
             let mut auth = self.auth.lock().unwrap_or_else(|e| e.into_inner());
             if auth.session_valid == Some(true) {
                 return;
             }
             auth.session_valid = Some(true);
+            auth.cookies.clone()
+        };
+        if !cookies.is_empty() && !self.webvpn_host.is_empty() {
+            let _ = self.vault.upsert_school_cookies(
+                &self.school_id,
+                &self.school_name,
+                self.kind.as_str(),
+                &self.webvpn_base,
+                &self.webvpn_host,
+                cookies,
+                Some(true),
+                Some(message),
+            );
+        } else {
+            let _ = self
+                .vault
+                .mark_school_status(&self.school_id, Some(true), Some(message));
         }
-        let _ = self
-            .vault
-            .mark_school_status(&self.school_id, Some(true), Some(message));
         let present = self.ticket_present();
         self.publish_webvpn("valid", present, Some(true), Some(message));
     }
 
     pub fn mark_session_expired(&self, doi: Option<&str>, message: &str) -> bool {
-        let newly_expired = {
+        let (newly_expired, cookies) = {
             let mut auth = self.auth.lock().unwrap_or_else(|e| e.into_inner());
             if auth.session_valid == Some(false) {
-                false
+                (false, Vec::new())
             } else {
                 auth.session_valid = Some(false);
-                true
+                (true, auth.cookies.clone())
             }
         };
         if !newly_expired {
             return false;
         }
-        let _ = self
-            .vault
-            .mark_school_status(&self.school_id, Some(false), Some(message));
+        if !cookies.is_empty() && !self.webvpn_host.is_empty() {
+            let _ = self.vault.upsert_school_cookies(
+                &self.school_id,
+                &self.school_name,
+                self.kind.as_str(),
+                &self.webvpn_base,
+                &self.webvpn_host,
+                cookies,
+                Some(false),
+                Some(message),
+            );
+        } else {
+            let _ = self
+                .vault
+                .mark_school_status(&self.school_id, Some(false), Some(message));
+        }
         let present = self.ticket_present();
         self.publish_webvpn("expired", present, Some(false), Some(message));
         if let Some(events) = &self.events {
@@ -1353,12 +1432,20 @@ impl InstitutionClient {
             return Ok(Vec::new());
         };
         if self.requested_mode == InstitutionMode::WebVpn && !self.webvpn_ready() {
-            return Err(FetchError::Config(
+            return Err(FetchError::AuthExpired(
                 "WebVPN login required: complete one-shot WebVPN login or run `paperforge-fetch webvpn-login`".into(),
             ));
         }
 
-        let target = resolve_doi_target(doi, http).await;
+        let target = match resolve_doi_target(doi, http, &self.config).await {
+            DoiTargetResolution::Found(url) => url,
+            DoiTargetResolution::NotFound => {
+                return Err(FetchError::NotFound(format!(
+                    "DOI {doi} not found in doi.org handle registry"
+                )));
+            }
+            DoiTargetResolution::Unknown(fallback) => fallback,
+        };
         let lower_doi = doi.to_ascii_lowercase();
         let host = url::Url::parse(&target)
             .ok()
@@ -1690,12 +1777,20 @@ fn load_auth_state(
         }
     }
 
+    let inherited_valid = vault
+        .school_session_valid_if_matching(school_id, &cookies)
+        .or_else(|| {
+            (!host.is_empty())
+                .then(|| vault.school_session_valid_if_matching(host, &cookies))
+                .flatten()
+        });
+
     AuthState {
         ticket,
         ticket_cookie,
         route,
         cookies,
-        session_valid: None,
+        session_valid: inherited_valid,
         generation: 0,
     }
 }
@@ -1783,17 +1878,45 @@ fn translate_publisher_target(raw: &str) -> String {
     raw.to_string()
 }
 
-async fn resolve_doi_target(doi: &str, http: &reqwest::Client) -> String {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DoiTargetResolution {
+    Found(String),
+    NotFound,
+    Unknown(String),
+}
+
+/// Resolve a DOI via the configured DOI Handle REST API (`doi_handle_base`).
+/// Skips external `doi.org` lookups when the test harness points `openalex_api_base`
+/// at loopback without overriding `doi_handle_base`.
+pub async fn resolve_doi_target(
+    doi: &str,
+    http: &reqwest::Client,
+    config: &Config,
+) -> DoiTargetResolution {
     let fallback = format!("https://doi.org/{doi}");
-    let handle_url = format!("https://doi.org/api/handles/{doi}");
+    let openalex_is_loopback = crate::http::host_from_url(&config.openalex_api_base)
+        .is_some_and(|h| crate::http::is_loopback_host(&h));
+    let handle_base = config.doi_handle_base.trim_end_matches('/');
+    let handle_is_default = handle_base == "https://doi.org/api/handles";
+    if handle_base.is_empty() || (openalex_is_loopback && handle_is_default) {
+        return DoiTargetResolution::Unknown(fallback);
+    }
+    let handle_url = format!("{handle_base}/{doi}");
     if let Ok(resp) = http
         .get(handle_url)
         .timeout(Duration::from_secs(4))
         .send()
         .await
     {
+        let code = resp.status().as_u16();
+        if code == 404 {
+            return DoiTargetResolution::NotFound;
+        }
         if resp.status().is_success() {
             if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if json.get("responseCode").and_then(serde_json::Value::as_i64) == Some(100) {
+                    return DoiTargetResolution::NotFound;
+                }
                 if let Some(values) = json.get("values").and_then(serde_json::Value::as_array) {
                     for value in values {
                         if value.get("type").and_then(serde_json::Value::as_str) == Some("URL") {
@@ -1803,16 +1926,21 @@ async fn resolve_doi_target(doi: &str, http: &reqwest::Client) -> String {
                                 .and_then(serde_json::Value::as_str)
                             {
                                 if url.starts_with("http://") || url.starts_with("https://") {
-                                    return translate_publisher_target(url);
+                                    return DoiTargetResolution::Found(translate_publisher_target(
+                                        url,
+                                    ));
                                 }
                             }
                         }
                     }
                 }
+                if json.get("responseCode").and_then(serde_json::Value::as_i64) == Some(1) {
+                    return DoiTargetResolution::Found(fallback);
+                }
             }
         }
     }
-    fallback
+    DoiTargetResolution::Unknown(fallback)
 }
 
 fn env_nonempty(name: &str) -> Option<String> {

@@ -416,14 +416,20 @@ pub fn extract_canonical_from_jats(
         for child in body.element_children() {
             match child.name_ci() {
                 Some("sec") => {
-                    sections.push(extract_jats_sec(
+                    if is_jats_ref_list_sec(child) {
+                        continue;
+                    }
+                    let extracted = extract_jats_sec(
                         child,
                         1,
                         &mut sec_seq,
                         &mut para_seq,
                         &mut tables,
                         &mut figures,
-                    ));
+                    );
+                    if !extracted.paragraphs.is_empty() || !extracted.subsections.is_empty() {
+                        sections.push(extracted);
+                    }
                 }
                 Some("p") => {
                     let txt = collapse_ws(&child.inner_text());
@@ -1797,6 +1803,26 @@ pub fn synthesize_pdf_from_canonical(canonical: &CanonicalFulltext) -> Result<Ve
         navy.2,
         PAGE_W - MARGIN_X
     );
+    let mut right_meta = Vec::new();
+    if let Some(yr) = canonical.year {
+        right_meta.push(yr.to_string());
+    }
+    if let Some(doi) = &canonical.doi {
+        right_meta.push(format!("DOI: {doi}"));
+    }
+    let rm = if !right_meta.is_empty() {
+        Some(sanitize_pdf_winansi(&right_meta.join("  |  ")))
+    } else {
+        None
+    };
+    let rm_w = rm
+        .as_deref()
+        .map(|s| estimate_pdf_text_width(s, 7.6, false, false))
+        .unwrap_or(0.0);
+    let badge_text = "ORIGINAL ARTICLE";
+    let sep_text = " \u{00B7} ";
+    let sep_w = estimate_pdf_text_width(sep_text, 8.5, true, false);
+    let badge_w = estimate_pdf_text_width(badge_text, 6.8, true, false);
     let journal_label = sanitize_pdf_winansi(
         canonical
             .journal
@@ -1804,7 +1830,8 @@ pub fn synthesize_pdf_from_canonical(canonical: &CanonicalFulltext) -> Result<Ve
             .unwrap_or("CLINICAL & TRANSLATIONAL RESEARCH"),
     )
     .to_uppercase();
-    let journal_short: String = journal_label.chars().take(48).collect();
+    let max_journal_w = (FULL_W - rm_w - badge_w - sep_w - 28.0).max(160.0);
+    let journal_short = fit_pdf_text_boundary(&journal_label, max_journal_w, 8.5, true);
     let j_w = estimate_pdf_text_width(&journal_short, 8.5, true, false);
     let _ = writeln!(
         cur,
@@ -1814,28 +1841,30 @@ pub fn synthesize_pdf_from_canonical(canonical: &CanonicalFulltext) -> Result<Ve
         navy.2,
         escape_pdf_literal(&journal_short)
     );
-    let badge_x = MARGIN_X + j_w + 10.0;
-    if badge_x + 95.0 < PAGE_W - MARGIN_X - 110.0 {
+    let sep_x = MARGIN_X + j_w + 4.0;
+    let badge_x = sep_x + sep_w + 4.0;
+    let right_limit = if rm.is_some() {
+        PAGE_W - MARGIN_X - rm_w - 10.0
+    } else {
+        PAGE_W - MARGIN_X
+    };
+    if badge_x + badge_w <= right_limit {
         let _ = writeln!(
             cur,
-            "BT {:.3} {:.3} {:.3} rg /F2 6.8 Tf 1 0 0 1 {badge_x:.1} {:.1} Tm (ORIGINAL ARTICLE) Tj ET",
+            "BT {:.3} {:.3} {:.3} rg /F2 8.5 Tf 1 0 0 1 {sep_x:.1} {y:.1} Tm ( \\267 ) Tj ET",
+            slate.0, slate.1, slate.2,
+        );
+        let _ = writeln!(
+            cur,
+            "BT {:.3} {:.3} {:.3} rg /F2 6.8 Tf 1 0 0 1 {badge_x:.1} {:.1} Tm ({badge_text}) Tj ET",
             crimson.0,
             crimson.1,
             crimson.2,
             y + 0.5
         );
     }
-    let mut right_meta = Vec::new();
-    if let Some(yr) = canonical.year {
-        right_meta.push(yr.to_string());
-    }
-    if let Some(doi) = &canonical.doi {
-        right_meta.push(format!("DOI: {doi}"));
-    }
-    if !right_meta.is_empty() {
-        let rm = sanitize_pdf_winansi(&right_meta.join("  |  "));
-        let rm_w = estimate_pdf_text_width(&rm, 7.6, false, false);
-        let rx = (PAGE_W - MARGIN_X - rm_w).max(badge_x + 80.0);
+    if let Some(rm) = rm {
+        let rx = (PAGE_W - MARGIN_X - rm_w).max(badge_x + badge_w + 8.0);
         let _ = writeln!(
             cur,
             "BT {:.3} {:.3} {:.3} rg /F1 7.6 Tf 1 0 0 1 {rx:.1} {y:.1} Tm ({}) Tj ET",
@@ -2871,8 +2900,13 @@ pub async fn render_journal_pdf_to_path(
     out_path: &Path,
     browser: Option<&BrowserManager>,
 ) -> Result<RenderedJournalPdf> {
-    let rendered = render_journal_pdf_bytes(canonical, browser).await?;
+    let mut rendered = render_journal_pdf_bytes(canonical, browser).await?;
     write_atomic(out_path, &rendered.bytes)?;
+    if let Some(name) = out_path.file_name().and_then(|n| n.to_str()) {
+        if !name.is_empty() {
+            rendered.filename = name.to_string();
+        }
+    }
     Ok(rendered)
 }
 
@@ -4007,15 +4041,21 @@ fn extract_jats_sec(
                 );
             }
             "sec" => {
-                subsections.push(extract_jats_sec(
+                if is_jats_ref_list_sec(child) {
+                    continue;
+                }
+                let sub = extract_jats_sec(
                     child,
                     (level + 1).min(6),
                     sec_seq,
                     para_seq,
                     tables,
                     figures,
-                ));
-                content_order.push(SectionItem::Subsection(subsections.len() - 1));
+                );
+                if !sub.paragraphs.is_empty() || !sub.subsections.is_empty() {
+                    subsections.push(sub);
+                    content_order.push(SectionItem::Subsection(subsections.len() - 1));
+                }
             }
             "table-wrap" => {
                 if let Some(tbl) = extract_jats_table_wrap(child, tables.len() + 1) {
@@ -4252,15 +4292,72 @@ fn collect_jats_floats(
     }
 }
 
-fn extract_jats_references(article: &XmlElement) -> Vec<CanonicalReference> {
-    let Some(back) = find_child_ci(article, "back") else {
-        return Vec::new();
-    };
-    let mut refs = Vec::new();
-    for rl in back
-        .element_children()
-        .filter(|c| c.local_name().eq_ignore_ascii_case("ref-list"))
+fn is_jats_ref_list_sec(sec: &XmlElement) -> bool {
+    if sec
+        .attr("sec-type")
+        .is_some_and(|t| t.eq_ignore_ascii_case("ref-list"))
     {
+        return true;
+    }
+    // Wrapper <sec> containing a <ref-list> and no body paragraphs
+    let has_ref_list = find_descendant_ci(sec, &["ref-list"]).is_some();
+    let has_body_p = sec
+        .element_children()
+        .any(|c| c.local_name().eq_ignore_ascii_case("p"));
+    has_ref_list && !has_body_p
+}
+
+fn collect_jats_ref_lists<'a>(el: &'a XmlElement, out: &mut Vec<&'a XmlElement>) {
+    if el.local_name().eq_ignore_ascii_case("ref-list") {
+        out.push(el);
+    }
+    for child in el.element_children() {
+        collect_jats_ref_lists(child, out);
+    }
+}
+
+fn find_jats_ref_identifier(el: &XmlElement, id_type: &str) -> Option<String> {
+    for child in el.element_children() {
+        let lname = child.local_name();
+        if lname.eq_ignore_ascii_case("pub-id")
+            && child
+                .attr("pub-id-type")
+                .is_some_and(|t| t.eq_ignore_ascii_case(id_type))
+        {
+            let val = collapse_ws(&child.inner_text());
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+        if lname.eq_ignore_ascii_case("ext-link")
+            && child
+                .attr("ext-link-type")
+                .is_some_and(|t| t.eq_ignore_ascii_case(id_type))
+        {
+            let val = child
+                .attr("href")
+                .map(collapse_ws)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| collapse_ws(&child.inner_text()));
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+        if let Some(nested) = find_jats_ref_identifier(child, id_type) {
+            return Some(nested);
+        }
+    }
+    None
+}
+
+fn extract_jats_references(article: &XmlElement) -> Vec<CanonicalReference> {
+    // Support both NCBI PMC (<pmc-articleset>/<article>/<back>/<ref-list>)
+    // and EuropePMC (<article>/<body>/<sec sec-type="ref-list">/.../<ref-list>).
+    let mut ref_lists = Vec::new();
+    collect_jats_ref_lists(article, &mut ref_lists);
+    let mut refs = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    for rl in ref_lists {
         for r in rl
             .element_children()
             .filter(|c| c.local_name().eq_ignore_ascii_case("ref"))
@@ -4269,36 +4366,27 @@ fn extract_jats_references(article: &XmlElement) -> Vec<CanonicalReference> {
                 .attr("id")
                 .map(String::from)
                 .unwrap_or_else(|| format!("ref_{}", refs.len() + 1));
+            if !seen_ids.insert(id.clone()) {
+                continue;
+            }
             let citation_number = find_child_ci(r, "label")
                 .map(|l| collapse_ws(&l.inner_text()))
                 .filter(|s| !s.is_empty());
             let citation_el = find_child_ci(r, "mixed-citation")
                 .or_else(|| find_child_ci(r, "element-citation"))
+                .or_else(|| find_child_ci(r, "citation"))
                 .unwrap_or(r);
             let text = collapse_ws(&citation_el.inner_text());
             if text.is_empty() {
                 continue;
             }
-            let doi = citation_el
-                .element_children()
-                .find(|c| {
-                    c.local_name().eq_ignore_ascii_case("pub-id")
-                        && c.attr("pub-id-type")
-                            .is_some_and(|t| t.eq_ignore_ascii_case("doi"))
-                })
-                .map(|c| collapse_ws(&c.inner_text()))
+            let doi = find_jats_ref_identifier(citation_el, "doi")
                 .or_else(|| extract_doi_from_text(&text));
-            let pmid = citation_el
-                .element_children()
-                .find(|c| {
-                    c.local_name().eq_ignore_ascii_case("pub-id")
-                        && c.attr("pub-id-type")
-                            .is_some_and(|t| t.eq_ignore_ascii_case("pmid"))
-                })
-                .map(|c| collapse_ws(&c.inner_text()));
-            let year = find_child_ci(citation_el, "year")
+            let pmid = find_jats_ref_identifier(citation_el, "pmid");
+            let year = find_descendant_ci(citation_el, &["year"])
                 .map(|y| collapse_ws(&y.inner_text()))
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.is_empty())
+                .or_else(|| extract_year_from_str(&text).map(|y| y.to_string()));
 
             refs.push(CanonicalReference {
                 id,
@@ -5350,13 +5438,14 @@ fn estimate_pdf_char_width(ch: char, size: f32, is_bold: bool, is_mono: bool) ->
         return size * 0.60;
     }
     let factor = match ch {
-        'i' | 'l' | 'I' | 'j' | '.' | ',' | ':' | ';' | '!' | '\'' | '|' | '`' => 0.28,
+        'i' | 'l' | 'I' | 'j' | '.' | ',' | ':' | ';' | '!' | '\'' | '|' | '`' | '\u{00B7}' => 0.28,
         'f' | 'r' | 't' | '(' | ')' | '[' | ']' | '-' | '/' | ' ' => 0.34,
-        'm' | 'w' | 'M' | 'W' | '@' | '%' | '&' => 0.80,
-        'A'..='Z' | '0'..='9' => 0.60,
+        'm' | 'w' | 'M' | 'W' | '@' | '%' | '&' => 0.84,
+        'A'..='Z' => 0.68,
+        '0'..='9' => 0.60,
         _ => 0.50,
     };
-    let bold_scale = if is_bold { 1.07 } else { 1.0 };
+    let bold_scale = if is_bold { 1.08 } else { 1.0 };
     size * factor * bold_scale
 }
 

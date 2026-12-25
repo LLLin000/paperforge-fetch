@@ -22,6 +22,7 @@ pub struct Config {
     pub elsevier_base: String,
     pub wiley_base: String,
     pub springer_base: String,
+    pub doi_handle_base: String,
     pub max_cost_usd: f64,
     pub automated_deadline: Duration,
     pub route_timeout: Duration,
@@ -104,6 +105,7 @@ impl Default for Config {
             elsevier_base: "https://api.elsevier.com/content/article/doi".to_string(),
             wiley_base: "https://api.wiley.com/onlinelibrary/tdm/v1/articles".to_string(),
             springer_base: "https://api.springernature.com".to_string(),
+            doi_handle_base: "https://doi.org/api/handles".to_string(),
             max_cost_usd: 1.0,
             automated_deadline: Duration::from_secs(30),
             route_timeout: Duration::from_secs(15),
@@ -182,6 +184,9 @@ impl Config {
         }
         if let Some(v) = env_nonempty("PAPERFORGE_FETCH_SPRINGER_BASE") {
             cfg.springer_base = v.trim_end_matches('/').to_string();
+        }
+        if let Some(v) = env_nonempty("PAPERFORGE_FETCH_DOI_HANDLE_BASE") {
+            cfg.doi_handle_base = v.trim_end_matches('/').to_string();
         }
         if let Some(v) = env_nonempty("PAPERFORGE_FETCH_OPENALEX_API_BASE") {
             cfg.openalex_api_base = v.trim_end_matches('/').to_string();

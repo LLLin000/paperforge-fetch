@@ -992,6 +992,11 @@ fn classify_actionable_guidance(r: &PaperResult) -> (String, String, String) {
             "Downloaded file failed strict PDF/XML/title verification; inspect attempts or fetch via another route.".into(),
             "Candidate returned corrupted bytes or mismatched article; fallback route needed.".into(),
         ),
+        OutcomeStatus::NotFound => (
+            "not_found".into(),
+            "DOI or identifier does not exist in the registry; verify the citation metadata.".into(),
+            "Terminal NOT_FOUND: do not retry this identifier; verify DOI spelling or search by title.".into(),
+        ),
         OutcomeStatus::NoOaVersion => (
             "no_oa_version".into(),
             "No open-access copy found; enable campus/WebVPN/CARSI or use interlibrary loan.".into(),
