@@ -1371,7 +1371,11 @@ mod tests {
             ..Default::default()
         };
         let v_pmid = verify_jats_xml_bytes(xml.as_bytes(), &by_pmid);
-        assert!(v_pmid.ok, "Bare PMID must verify against pub-id-type=pmid: {}", v_pmid.reason);
+        assert!(
+            v_pmid.ok,
+            "Bare PMID must verify against pub-id-type=pmid: {}",
+            v_pmid.reason
+        );
 
         let wrong_pmid = PaperRef {
             pmid: Some("99999999".into()),
@@ -1385,6 +1389,10 @@ mod tests {
             ..Default::default()
         };
         let v_pmc = verify_jats_xml_bytes(xml.as_bytes(), &by_pmcid);
-        assert!(v_pmc.ok, "Bare PMCID must verify against pub-id-type=pmc: {}", v_pmc.reason);
+        assert!(
+            v_pmc.ok,
+            "Bare PMCID must verify against pub-id-type=pmc: {}",
+            v_pmc.reason
+        );
     }
 }
