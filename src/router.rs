@@ -4600,7 +4600,7 @@ impl Fetcher {
         });
 
         if !verification.ok
-            && candidate.format == Format::Pdf
+            && matches!(candidate.format, Format::Pdf | Format::JatsXml)
             && verification.reason == "expected identifier required"
         {
             if let Some(title) = self.lookup_title_for_verification(paper).await {
@@ -4608,12 +4608,15 @@ impl Fetcher {
                 retry_paper.title = Some(title);
                 let retry_path = temp_path.clone();
                 let retry_source = candidate.url.clone();
-                let retry = tokio::task::spawn_blocking(move || {
-                    verify::verify_pdf_with_source_url(
+                let retry_fmt = candidate.format;
+                let retry = tokio::task::spawn_blocking(move || match retry_fmt {
+                    Format::Pdf => verify::verify_pdf_with_source_url(
                         &retry_path,
                         &retry_paper,
                         Some(&retry_source),
-                    )
+                    ),
+                    Format::JatsXml => verify::verify_jats_xml(&retry_path, &retry_paper),
+                    Format::Html => verify::verify_html(&retry_path, &retry_paper),
                 })
                 .await
                 .unwrap_or_else(|error| Verification {

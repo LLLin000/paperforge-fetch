@@ -223,6 +223,44 @@ pub fn verify_jats_xml_bytes(bytes: &[u8], expected: &PaperRef) -> Verification 
                 has_text: true,
             };
         }
+    } else if let Some(pmid) = &expected.pmid {
+        let want_pmid = pmid.trim();
+        let matched = xml
+            .pmid
+            .as_deref()
+            .is_some_and(|found| found.trim().eq_ignore_ascii_case(want_pmid))
+            || title_match == Some(true);
+        if !matched {
+            return Verification {
+                ok: false,
+                reason: "expected PMID not found in article metadata".into(),
+                pages: 0,
+                title_match,
+                has_text: true,
+            };
+        }
+    } else if let Some(pmcid) = &expected.pmcid {
+        let norm_pmc = |s: &str| {
+            s.trim()
+                .trim_start_matches("PMC")
+                .trim_start_matches("pmc")
+                .to_ascii_lowercase()
+        };
+        let want_pmc = norm_pmc(pmcid);
+        let matched = xml
+            .pmcid
+            .as_deref()
+            .is_some_and(|found| !want_pmc.is_empty() && norm_pmc(found) == want_pmc)
+            || title_match == Some(true);
+        if !matched {
+            return Verification {
+                ok: false,
+                reason: "expected PMCID not found in article metadata".into(),
+                pages: 0,
+                title_match,
+                has_text: true,
+            };
+        }
     } else if expected.title.is_none()
         && !identifier_present(&xml.doi.clone().unwrap_or_default(), expected)
     {
@@ -257,6 +295,8 @@ struct ParsedArticleXml {
     body_text: String,
     title: String,
     doi: Option<String>,
+    pmid: Option<String>,
+    pmcid: Option<String>,
 }
 
 fn parse_article_xml(bytes: &[u8]) -> Result<ParsedArticleXml, String> {
@@ -265,8 +305,12 @@ fn parse_article_xml(bytes: &[u8]) -> Result<ParsedArticleXml, String> {
     let (mut i, mut stack) = (0, Vec::<String>::new());
     let (mut root, mut body_depth, mut doi_depth, mut root_closed, mut body_text, mut title) =
         (None, None, None, false, String::new(), String::new());
+    let mut pmid_depth: Option<usize> = None;
+    let mut pmcid_depth: Option<usize> = None;
     let mut saw_article = false;
     let mut doi: Option<String> = None;
+    let mut pmid: Option<String> = None;
+    let mut pmcid: Option<String> = None;
     while i < source.len() {
         if !source[i..].starts_with('<') {
             let end = source[i..].find('<').map_or(source.len(), |n| i + n);
@@ -289,6 +333,16 @@ fn parse_article_xml(bytes: &[u8]) -> Result<ParsedArticleXml, String> {
                 }
                 if doi_depth == Some(stack.len()) {
                     if let Some(value) = doi.as_mut() {
+                        value.push_str(&decoded);
+                    }
+                }
+                if pmid_depth == Some(stack.len()) {
+                    if let Some(value) = pmid.as_mut() {
+                        value.push_str(&decoded);
+                    }
+                }
+                if pmcid_depth == Some(stack.len()) {
+                    if let Some(value) = pmcid.as_mut() {
                         value.push_str(&decoded);
                     }
                 }
@@ -322,6 +376,16 @@ fn parse_article_xml(bytes: &[u8]) -> Result<ParsedArticleXml, String> {
             }
             if doi_depth == Some(stack.len()) {
                 if let Some(value) = doi.as_mut() {
+                    value.push_str(&source[i..end]);
+                }
+            }
+            if pmid_depth == Some(stack.len()) {
+                if let Some(value) = pmid.as_mut() {
+                    value.push_str(&source[i..end]);
+                }
+            }
+            if pmcid_depth == Some(stack.len()) {
+                if let Some(value) = pmcid.as_mut() {
                     value.push_str(&source[i..end]);
                 }
             }
@@ -376,6 +440,12 @@ fn parse_article_xml(bytes: &[u8]) -> Result<ParsedArticleXml, String> {
             if doi_depth == Some(stack.len() + 1) {
                 doi_depth = None;
             }
+            if pmid_depth == Some(stack.len() + 1) {
+                pmid_depth = None;
+            }
+            if pmcid_depth == Some(stack.len() + 1) {
+                pmcid_depth = None;
+            }
             if body_depth == Some(stack.len() + 1) {
                 body_depth = None;
             }
@@ -416,13 +486,21 @@ fn parse_article_xml(bytes: &[u8]) -> Result<ParsedArticleXml, String> {
             if local == "title" && matches!(root.as_deref(), Some("TEI" | "tei")) {
                 title.clear();
             }
-            if local == "article-id"
-                && parent == Some("article-meta")
-                && xml_attribute(&tag[split..], "pub-id-type")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("doi"))
-            {
-                doi = Some(String::new());
-                doi_depth = Some(stack.len() + 1);
+            if local == "article-id" && parent == Some("article-meta") {
+                if let Some(id_type) = xml_attribute(&tag[split..], "pub-id-type") {
+                    if id_type.eq_ignore_ascii_case("doi") {
+                        doi = Some(String::new());
+                        doi_depth = Some(stack.len() + 1);
+                    } else if id_type.eq_ignore_ascii_case("pmid") {
+                        pmid = Some(String::new());
+                        pmid_depth = Some(stack.len() + 1);
+                    } else if id_type.eq_ignore_ascii_case("pmc")
+                        || id_type.eq_ignore_ascii_case("pmcid")
+                    {
+                        pmcid = Some(String::new());
+                        pmcid_depth = Some(stack.len() + 1);
+                    }
+                }
             }
             if !self_closing {
                 stack.push(local);
@@ -445,6 +523,8 @@ fn parse_article_xml(bytes: &[u8]) -> Result<ParsedArticleXml, String> {
         body_text,
         title,
         doi: doi.map(|s| s.trim().to_string()),
+        pmid: pmid.map(|s| s.trim().to_string()),
+        pmcid: pmcid.map(|s| s.trim().to_string()),
     })
 }
 
@@ -893,6 +973,12 @@ fn identifier_present(text: &str, expected: &PaperRef) -> bool {
             return true;
         }
     }
+    if let Some(pmid) = &expected.pmid {
+        let p = pmid.trim();
+        if p.len() >= 5 && lower.contains(&p.to_ascii_lowercase()) {
+            return true;
+        }
+    }
     false
 }
 
@@ -1259,5 +1345,46 @@ mod tests {
         );
         let v_err = verify_jats_xml_bytes(err_wrapper.as_bytes(), &paper);
         assert!(!v_err.ok, "<response> without <article> must be rejected");
+    }
+
+    #[test]
+    fn bare_pmid_and_pmcid_jats_xml_verify_without_doi_or_title() {
+        let body_text = "Randomized clinical evaluation of pulsed electromagnetic stimulation for cartilage regeneration in human knee osteoarthritis patients across follow-up intervals. ".repeat(3);
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<pmc-articleset>
+  <article>
+    <front>
+      <article-meta>
+        <article-id pub-id-type="pmid">36250484</article-id>
+        <article-id pub-id-type="pmc">9924976</article-id>
+        <article-id pub-id-type="doi">10.1000/cartilage.2023.01</article-id>
+        <title-group><article-title>Cartilage Regeneration Study</article-title></title-group>
+      </article-meta>
+    </front>
+    <body><sec><title>Introduction</title><p>{body_text}</p></sec></body>
+  </article>
+</pmc-articleset>"#
+        );
+        let by_pmid = PaperRef {
+            pmid: Some("36250484".into()),
+            ..Default::default()
+        };
+        let v_pmid = verify_jats_xml_bytes(xml.as_bytes(), &by_pmid);
+        assert!(v_pmid.ok, "Bare PMID must verify against pub-id-type=pmid: {}", v_pmid.reason);
+
+        let wrong_pmid = PaperRef {
+            pmid: Some("99999999".into()),
+            ..Default::default()
+        };
+        let v_wrong = verify_jats_xml_bytes(xml.as_bytes(), &wrong_pmid);
+        assert!(!v_wrong.ok, "Mismatched PMID must be rejected");
+
+        let by_pmcid = PaperRef {
+            pmcid: Some("PMC9924976".into()),
+            ..Default::default()
+        };
+        let v_pmc = verify_jats_xml_bytes(xml.as_bytes(), &by_pmcid);
+        assert!(v_pmc.ok, "Bare PMCID must verify against pub-id-type=pmc: {}", v_pmc.reason);
     }
 }
