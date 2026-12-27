@@ -305,6 +305,7 @@ fn parse_article_xml(bytes: &[u8]) -> Result<ParsedArticleXml, String> {
     let (mut i, mut stack) = (0, Vec::<String>::new());
     let (mut root, mut body_depth, mut doi_depth, mut root_closed, mut body_text, mut title) =
         (None, None, None, false, String::new(), String::new());
+    let mut title_depth: Option<usize> = None;
     let mut pmid_depth: Option<usize> = None;
     let mut pmcid_depth: Option<usize> = None;
     let mut saw_article = false;
@@ -325,10 +326,7 @@ fn parse_article_xml(bytes: &[u8]) -> Result<ParsedArticleXml, String> {
                     body_text.push_str(&decoded);
                     body_text.push(' ');
                 }
-                if stack.last().is_some_and(|n| {
-                    n == "article-title"
-                        || (matches!(root.as_deref(), Some("TEI" | "tei")) && n == "title")
-                }) {
+                if title_depth.is_some() {
                     title.push_str(&decoded);
                 }
                 if doi_depth == Some(stack.len()) {
@@ -368,10 +366,7 @@ fn parse_article_xml(bytes: &[u8]) -> Result<ParsedArticleXml, String> {
                 body_text.push_str(&source[i..end]);
                 body_text.push(' ');
             }
-            if stack.last().is_some_and(|n| {
-                n == "article-title"
-                    || (matches!(root.as_deref(), Some("TEI" | "tei")) && n == "title")
-            }) {
+            if title_depth.is_some() {
                 title.push_str(&source[i..end]);
             }
             if doi_depth == Some(stack.len()) {
@@ -437,6 +432,9 @@ fn parse_article_xml(bytes: &[u8]) -> Result<ParsedArticleXml, String> {
             {
                 return Err("mismatched XML closing tag".into());
             }
+            if title_depth == Some(stack.len() + 1) {
+                title_depth = None;
+            }
             if doi_depth == Some(stack.len() + 1) {
                 doi_depth = None;
             }
@@ -480,11 +478,32 @@ fn parse_article_xml(bytes: &[u8]) -> Result<ParsedArticleXml, String> {
             if local == "body" && body_depth.is_none() {
                 body_depth = Some(stack.len() + 1);
             }
-            if local == "article-title" {
-                title.clear();
-            }
-            if local == "title" && matches!(root.as_deref(), Some("TEI" | "tei")) {
-                title.clear();
+            if title_depth.is_none() && title.trim().is_empty() && !self_closing {
+                let in_excluded_ancestor = stack.iter().any(|s| {
+                    matches!(
+                        s.as_str(),
+                        "back"
+                            | "ref-list"
+                            | "ref"
+                            | "mixed-citation"
+                            | "element-citation"
+                            | "listBibl"
+                            | "biblStruct"
+                            | "bibl"
+                    )
+                });
+                let is_jats_front_title = local == "article-title"
+                    && !in_excluded_ancestor
+                    && stack
+                        .iter()
+                        .any(|s| matches!(s.as_str(), "front" | "article-meta" | "title-group"));
+                let is_tei_title = local == "title"
+                    && matches!(root.as_deref(), Some("TEI" | "tei"))
+                    && !in_excluded_ancestor;
+                if is_jats_front_title || is_tei_title {
+                    title.clear();
+                    title_depth = Some(stack.len() + 1);
+                }
             }
             if local == "article-id" && parent == Some("article-meta") {
                 if let Some(id_type) = xml_attribute(&tag[split..], "pub-id-type") {
@@ -521,7 +540,7 @@ fn parse_article_xml(bytes: &[u8]) -> Result<ParsedArticleXml, String> {
         root,
         saw_article,
         body_text,
-        title,
+        title: title.trim().to_string(),
         doi: doi.map(|s| s.trim().to_string()),
         pmid: pmid.map(|s| s.trim().to_string()),
         pmcid: pmcid.map(|s| s.trim().to_string()),
@@ -1394,5 +1413,51 @@ mod tests {
             "Bare PMCID must verify against pub-id-type=pmc: {}",
             v_pmc.reason
         );
+    }
+
+    #[test]
+    fn jats_front_article_title_preserves_inline_tags_and_ignores_ref_list() {
+        let body = "Mechanotransduction through Piezo1 channels regulates cellular signaling pathways across diverse physiological tissues and experimental conditions. ".repeat(3);
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<article>
+  <front>
+    <article-meta>
+      <article-id pub-id-type="doi">10.1000/piezo1.2024</article-id>
+      <title-group>
+        <article-title>Study of <i>Piezo1</i> signaling</article-title>
+      </title-group>
+    </article-meta>
+  </front>
+  <body>
+    <sec><title>Introduction</title><p>{body}</p></sec>
+  </body>
+  <back>
+    <ref-list>
+      <ref id="B1">
+        <mixed-citation>
+          <article-title>Completely Different Reference Paper</article-title>
+        </mixed-citation>
+      </ref>
+    </ref-list>
+  </back>
+</article>"#
+        );
+
+        let parsed = parse_article_xml(xml.as_bytes()).expect("parse JATS XML");
+        assert_eq!(parsed.title, "Study of Piezo1 signaling");
+
+        let expected = PaperRef {
+            doi: Some("10.1000/piezo1.2024".into()),
+            title: Some("Study of Piezo1 signaling".into()),
+            ..Default::default()
+        };
+        let v = verify_jats_xml_bytes(xml.as_bytes(), &expected);
+        assert!(
+            v.ok,
+            "JATS XML with inline <i> tag and <ref-list><article-title> must pass: {}",
+            v.reason
+        );
+        assert_eq!(v.title_match, Some(true));
     }
 }

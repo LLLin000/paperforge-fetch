@@ -36,7 +36,8 @@ fn build_candidates(json: &serde_json::Value, base: &str) -> Vec<Candidate> {
     // flags disagree, so gate only on "pmcid present AND not both hasPDF and
     // isOpenAccess explicitly false".
     let entry = json
-        .pointer("/list/entry/0")
+        .pointer("/resultList/result/0")
+        .or_else(|| json.pointer("/list/entry/0"))
         .cloned()
         .unwrap_or(serde_json::Value::Null);
     let pmcid = entry

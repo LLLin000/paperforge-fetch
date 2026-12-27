@@ -153,6 +153,8 @@ pub struct SearchHit {
     pub oa_pdf_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landing_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_type: Option<String>,
     #[serde(default)]
     pub availability: AvailabilityHint,
     #[serde(default)]
@@ -822,6 +824,7 @@ async fn search_pubmed(
                 is_oa: pmcid.is_some(),
                 oa_pdf_url: None,
                 landing_url: Some(format!("https://pubmed.ncbi.nlm.nih.gov/{pmid}/")),
+                work_type: Some("journal-article".to_string()),
                 availability,
                 sources: vec![SearchSource::PubMed],
                 score: (idlist.len().saturating_sub(idx)) as f64 / idlist.len().max(1) as f64,
@@ -1012,6 +1015,7 @@ fn parse_arxiv_atom(xml: &str) -> (Option<u64>, Vec<SearchHit>) {
             is_oa: true,
             oa_pdf_url: pdf_url,
             landing_url: (!id_url.is_empty()).then_some(id_url),
+            work_type: Some("preprint".to_string()),
             availability: AvailabilityHint::Preprint,
             sources: vec![SearchSource::Arxiv],
             score: 1.0 / (1.0 + idx as f64 * 0.05),
@@ -1185,10 +1189,15 @@ pub fn deduplicate_and_fuse_hits(hits: Vec<SearchHit>) -> Vec<SearchHit> {
             .or_else(|| {
                 if norm_title.len() >= 12 {
                     title_idx.get(&norm_title).copied().filter(|&idx| {
-                        match (fused[idx].year, hit.year) {
+                        let year_ok = match (fused[idx].year, hit.year) {
                             (Some(y1), Some(y2)) => y1.abs_diff(y2) <= 1,
                             _ => true,
-                        }
+                        };
+                        let doi_ok = match (&fused[idx].doi, &hit.doi) {
+                            (Some(d1), Some(d2)) => d1.eq_ignore_ascii_case(d2),
+                            _ => true,
+                        };
+                        year_ok && doi_ok
                     })
                 } else {
                     None
@@ -1293,6 +1302,9 @@ fn merge_hit(target: &mut SearchHit, incoming: SearchHit) {
     }
     if target.landing_url.is_none() {
         target.landing_url = incoming.landing_url;
+    }
+    if target.work_type.is_none() {
+        target.work_type = incoming.work_type;
     }
     target.availability = target.availability.merge(incoming.availability);
     for src in incoming.sources {
@@ -1684,10 +1696,11 @@ pub async fn resolve_parsed_item_with_endpoints(
         return Ok(None);
     }
 
-    // Query OpenAlex and Crossref bibliographic search in parallel
-    let (oa_hits, cr_hits) = tokio::join!(
+    // Query OpenAlex, Crossref, and arXiv title search in parallel
+    let (oa_hits, cr_hits, arxiv_hits) = tokio::join!(
         search_openalex_title(&query_title, ctx, ep),
         search_crossref_bib(&item.raw, &query_title, ctx, ep),
+        search_arxiv_title(&query_title, ctx, ep),
     );
 
     let mut candidates = Vec::new();
@@ -1697,18 +1710,151 @@ pub async fn resolve_parsed_item_with_endpoints(
     if let Ok(h) = cr_hits {
         candidates.extend(h);
     }
+    if let Ok(h) = arxiv_hits {
+        candidates.extend(h);
+    }
     let fused = deduplicate_and_fuse_hits(candidates);
 
     let expected_first_author_surname = item.authors.first().and_then(|a| extract_surname(a));
+    let best = select_best_title_hit(
+        &query_title,
+        item.year,
+        expected_first_author_surname.as_deref(),
+        fused,
+    );
 
-    let mut best: Option<(f64, SearchHit)> = None;
+    Ok(best.map(|(sim, hit)| {
+        let mut resolved = hit_to_resolved(hit);
+        resolved.title_similarity = Some(sim.min(1.0));
+        enrich_synthetic_candidates(&mut resolved, ctx);
+        resolved
+    }))
+}
+
+fn has_derivative_title_prefix(title_lower: &str, query_lower: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "review of ",
+        "addendum:",
+        "addendum to ",
+        "correction:",
+        "correction to ",
+        "erratum:",
+        "erratum to ",
+        "corrigendum:",
+        "corrigendum to ",
+        "retraction:",
+        "retraction note:",
+        "faculty opinions recommendation of ",
+    ];
+    PREFIXES
+        .iter()
+        .any(|p| title_lower.starts_with(p) && !query_lower.starts_with(p))
+}
+
+fn is_strongly_derivative_hit(hit: &SearchHit, query_lower: &str) -> bool {
+    let title_lower = hit.title.trim().to_ascii_lowercase();
+    if has_derivative_title_prefix(&title_lower, query_lower) {
+        return true;
+    }
+    match hit.work_type.as_deref().map(str::trim) {
+        Some(
+            "peer-review" | "erratum" | "correction" | "retraction" | "corrigendum" | "addendum"
+            | "dataset",
+        ) => true,
+        Some(other) => {
+            let lower = other.to_ascii_lowercase();
+            lower.contains("peer-review")
+                || lower.contains("erratum")
+                || lower.contains("correction")
+                || lower.contains("retraction")
+                || lower.contains("addendum")
+        }
+        None => false,
+    }
+}
+
+fn work_type_tie_adjustment(hit: &SearchHit, query_lower: &str) -> f64 {
+    let title_lower = hit.title.trim().to_ascii_lowercase();
+    if has_derivative_title_prefix(&title_lower, query_lower) {
+        return -0.08;
+    }
+    let wants_book = query_lower.contains("chapter") || query_lower.contains("book");
+    match hit.work_type.as_deref().map(str::trim) {
+        Some(
+            "peer-review" | "erratum" | "correction" | "retraction" | "corrigendum" | "addendum",
+        ) => -0.08,
+        Some("book-chapter" | "book-section" | "component" | "reference-entry") => {
+            if wants_book {
+                0.0
+            } else {
+                -0.04
+            }
+        }
+        Some("letter" | "editorial" | "dataset" | "paratext" | "other") => -0.04,
+        Some("review") => -0.03,
+        Some("journal-article" | "article" | "proceedings-article" | "research-article") => 0.025,
+        Some("preprint") => 0.02,
+        Some("posted-content") => {
+            if hit.is_oa || hit.oa_pdf_url.is_some() {
+                0.015
+            } else {
+                0.0
+            }
+        }
+        Some(other) => {
+            let lower = other.to_ascii_lowercase();
+            if lower.contains("peer-review")
+                || lower.contains("erratum")
+                || lower.contains("correction")
+                || lower.contains("retraction")
+                || lower.contains("addendum")
+            {
+                -0.08
+            } else if lower.contains("book-chapter") || lower.contains("component") {
+                if wants_book {
+                    0.0
+                } else {
+                    -0.04
+                }
+            } else if lower.contains("research-article") || lower.contains("journal article") {
+                0.025
+            } else if lower.contains("preprint") {
+                0.02
+            } else {
+                0.0
+            }
+        }
+        None => 0.0,
+    }
+}
+
+/// Select the best matching candidate for a title/citation query with deterministic
+/// tie-breaking across close-similarity candidates (within `0.035`).
+fn select_best_title_hit(
+    query_title: &str,
+    expected_year: Option<u16>,
+    expected_first_author_surname: Option<&str>,
+    fused: Vec<SearchHit>,
+) -> Option<(f64, SearchHit)> {
+    const CLOSE_SIM_BAND: f64 = 0.035;
+    let query_lower = query_title.trim().to_ascii_lowercase();
+
+    struct ScoredHit {
+        sim: f64,
+        base_score: f64,
+        tie_score: f64,
+        derivative: bool,
+        hit: SearchHit,
+    }
+
+    let mut passing: Vec<ScoredHit> = Vec::new();
     for hit in fused {
-        let sim = title_similarity(&query_title, &hit.title);
-        let year_match = match (item.year, hit.year) {
+        let sim = title_similarity(query_title, &hit.title);
+        let year_match = match (expected_year, hit.year) {
             (Some(y1), Some(y2)) => y1.abs_diff(y2) <= 1,
             _ => false,
         };
-        let author_match = expected_first_author_surname.as_ref().is_some_and(|exp| {
+        let author_match = expected_first_author_surname.is_some_and(|exp| {
             hit.authors
                 .iter()
                 .any(|a| extract_surname(a).is_some_and(|s| s.eq_ignore_ascii_case(exp)))
@@ -1718,20 +1864,85 @@ pub async fn resolve_parsed_item_with_endpoints(
         if !passes {
             continue;
         }
-        let composite =
+        let base_score =
             sim + if year_match { 0.05 } else { 0.0 } + if author_match { 0.05 } else { 0.0 };
-        if best.as_ref().is_none_or(|(b, _)| composite > *b) {
-            best = Some((composite, hit));
-        }
+        let type_adj = work_type_tie_adjustment(&hit, &query_lower);
+        let cite_bonus =
+            (((hit.citation_count.unwrap_or(0) as f64) + 1.0).log10() * 0.012).min(0.06);
+        let oa_bonus = if hit.oa_pdf_url.is_some() {
+            0.012
+        } else if hit.is_oa {
+            0.008
+        } else {
+            0.0
+        };
+        let tie_score = base_score + type_adj + cite_bonus + oa_bonus;
+        let derivative = is_strongly_derivative_hit(&hit, &query_lower);
+        passing.push(ScoredHit {
+            sim,
+            base_score,
+            tie_score,
+            derivative,
+            hit,
+        });
     }
 
-    Ok(best.map(|(score, hit)| {
-        let sim = title_similarity(&query_title, &hit.title);
-        let mut resolved = hit_to_resolved(hit);
-        resolved.title_similarity = Some(sim.min(1.0).max(score - 0.10));
-        enrich_synthetic_candidates(&mut resolved, ctx);
-        resolved
-    }))
+    if passing.is_empty() {
+        return None;
+    }
+
+    // Anchor the close-similarity band on non-derivative candidates when available
+    // so a derivative peer-review/erratum with identical text can never crowd out
+    // the primary research article.
+    let ceiling = passing
+        .iter()
+        .filter(|s| !s.derivative)
+        .map(|s| s.base_score)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let ceiling = if ceiling.is_finite() {
+        ceiling
+    } else {
+        passing
+            .iter()
+            .map(|s| s.base_score)
+            .fold(f64::NEG_INFINITY, f64::max)
+    };
+
+    passing
+        .into_iter()
+        .filter(|s| s.base_score >= ceiling - CLOSE_SIM_BAND)
+        .max_by(|a, b| {
+            a.tie_score
+                .partial_cmp(&b.tie_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    a.sim
+                        .partial_cmp(&b.sim)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| {
+                    a.hit
+                        .citation_count
+                        .unwrap_or(0)
+                        .cmp(&b.hit.citation_count.unwrap_or(0))
+                })
+                .then_with(|| {
+                    let key_a = a
+                        .hit
+                        .doi
+                        .as_deref()
+                        .or(a.hit.arxiv_id.as_deref())
+                        .unwrap_or("");
+                    let key_b = b
+                        .hit
+                        .doi
+                        .as_deref()
+                        .or(b.hit.arxiv_id.as_deref())
+                        .unwrap_or("");
+                    key_b.cmp(key_a)
+                })
+        })
+        .map(|best| (best.sim, best.hit))
 }
 
 async fn search_openalex_title(
@@ -1743,7 +1954,10 @@ async fn search_openalex_title(
     {
         let mut qp = url.query_pairs_mut();
         qp.append_pair("search", title);
-        qp.append_pair("per-page", "5");
+        qp.append_pair("per-page", "10");
+        if let Some(email) = ctx.config.unpaywall_email.as_deref() {
+            qp.append_pair("mailto", email);
+        }
     }
     let url_str = url.to_string();
     let host = crate::http::host_from_url(&url_str).unwrap_or_else(|| "api.openalex.org".into());
@@ -1772,16 +1986,19 @@ async fn search_crossref_bib(
     ctx: &ProviderContext,
     ep: &SearchEndpoints,
 ) -> Result<Vec<SearchHit>> {
-    let bib = if raw.len() > title.len() && raw.len() <= 500 {
-        raw
-    } else {
-        title
-    };
+    let is_full_citation = raw.trim().len() > title.trim().len() + 4 && raw.len() <= 500;
     let mut url = url::Url::parse(&format!("{}/works", ep.crossref_base))?;
     {
         let mut qp = url.query_pairs_mut();
-        qp.append_pair("query.bibliographic", bib);
-        qp.append_pair("rows", "5");
+        if is_full_citation {
+            qp.append_pair("query.bibliographic", raw.trim());
+        } else {
+            qp.append_pair("query.title", title.trim());
+        }
+        qp.append_pair("rows", "10");
+        if let Some(email) = ctx.config.unpaywall_email.as_deref() {
+            qp.append_pair("mailto", email);
+        }
     }
     let url_str = url.to_string();
     let host = crate::http::host_from_url(&url_str).unwrap_or_else(|| "api.crossref.org".into());
@@ -1802,6 +2019,35 @@ async fn search_crossref_bib(
         .and_then(|v| v.as_array())
         .map(|arr| arr.iter().filter_map(crossref_work_to_hit).collect())
         .unwrap_or_default())
+}
+
+async fn search_arxiv_title(
+    title: &str,
+    ctx: &ProviderContext,
+    ep: &SearchEndpoints,
+) -> Result<Vec<SearchHit>> {
+    let cleaned = title.replace('"', " ").trim().to_string();
+    if cleaned.len() < 4 || ep.arxiv_base.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut url = url::Url::parse(&ep.arxiv_base)?;
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("search_query", &format!("ti:\"{cleaned}\""));
+        qp.append_pair("start", "0");
+        qp.append_pair("max_results", "5");
+        qp.append_pair("sortBy", "relevance");
+    }
+    let url_str = url.to_string();
+    let host = crate::http::host_from_url(&url_str).unwrap_or_else(|| "export.arxiv.org".into());
+    let _permit = ctx.limiter.acquire(&host).await?;
+    let resp = ctx.client.get(&url_str).send().await?;
+    if !resp.status().is_success() {
+        return Ok(Vec::new());
+    }
+    let xml = resp.text().await?;
+    let (_, hits) = parse_arxiv_atom(&xml);
+    Ok(hits)
 }
 
 // ============================================================================
@@ -2103,11 +2349,32 @@ fn openalex_work_to_hit(work: &serde_json::Value) -> Option<SearchHit> {
         _ => None,
     };
 
+    let arxiv_id = doi
+        .as_deref()
+        .and_then(|d| {
+            d.to_ascii_lowercase()
+                .strip_prefix("10.48550/arxiv.")
+                .map(String::from)
+        })
+        .or_else(|| {
+            oa_pdf_url
+                .as_deref()
+                .or(landing_url.as_deref())
+                .and_then(extract_arxiv_id_from_url)
+        });
+
+    let work_type = work
+        .get("type_crossref")
+        .or_else(|| work.get("type"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
     Some(SearchHit {
         doi,
         pmid,
         pmcid,
-        arxiv_id: None,
+        arxiv_id,
         title,
         authors,
         year,
@@ -2121,10 +2388,26 @@ fn openalex_work_to_hit(work: &serde_json::Value) -> Option<SearchHit> {
         is_oa,
         oa_pdf_url,
         landing_url,
+        work_type,
         availability,
         sources: vec![SearchSource::OpenAlex],
         score: 1.0,
     })
+}
+
+fn extract_arxiv_id_from_url(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let idx = lower
+        .find("arxiv.org/abs/")
+        .or_else(|| lower.find("arxiv.org/pdf/"))?;
+    let after = &raw[idx + "arxiv.org/abs/".len()..];
+    let stem = after
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(".pdf")
+        .trim_end_matches('/');
+    (!stem.is_empty()).then(|| stem.to_string())
 }
 
 fn openalex_work_to_resolved(
@@ -2286,6 +2569,12 @@ fn crossref_work_to_hit(item: &serde_json::Value) -> Option<SearchHit> {
         .and_then(|v| v.as_str())
         .map(strip_xml_tags);
 
+    let work_type = item
+        .get("type")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
     Some(SearchHit {
         doi,
         pmid: None,
@@ -2307,6 +2596,7 @@ fn crossref_work_to_hit(item: &serde_json::Value) -> Option<SearchHit> {
         is_oa,
         oa_pdf_url,
         landing_url: item.get("URL").and_then(|v| v.as_str()).map(String::from),
+        work_type,
         availability,
         sources: vec![SearchSource::Crossref],
         score: 0.9,
@@ -2400,6 +2690,12 @@ fn europepmc_result_to_hit(item: &serde_json::Value, source: SearchSource) -> Op
         AvailabilityHint::Unknown
     };
 
+    let work_type = item
+        .get("pubType")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
     Some(SearchHit {
         doi,
         pmid,
@@ -2427,6 +2723,7 @@ fn europepmc_result_to_hit(item: &serde_json::Value, source: SearchSource) -> Op
         is_oa: is_oa || oa_pdf_url.is_some(),
         oa_pdf_url,
         landing_url: None,
+        work_type,
         availability,
         sources: vec![source],
         score: 0.95,
@@ -2757,5 +3054,105 @@ mod tests {
         assert_eq!(hits[0].arxiv_id.as_deref(), Some("2401.12345v1"));
         assert_eq!(hits[0].year, Some(2024));
         assert_eq!(hits[0].availability, AvailabilityHint::Preprint);
+    }
+
+    #[test]
+    fn title_tie_breaking_prefers_high_citation_journal_article_over_peer_review_and_book_chapter()
+    {
+        let query = "A pneumonia outbreak associated with a new coronavirus of probable bat origin";
+        let peer_review = SearchHit {
+            doi: Some("10.14293/s2199-1006.1.sor-uncat.review".into()),
+            title: query.to_string(),
+            year: Some(2020),
+            citation_count: Some(0),
+            work_type: Some("peer-review".into()),
+            sources: vec![SearchSource::Crossref],
+            ..Default::default()
+        };
+        let book_chapter = SearchHit {
+            doi: Some("10.1007/978-3-031-00000-0_1".into()),
+            title: query.to_string(),
+            year: Some(2020),
+            citation_count: Some(0),
+            work_type: Some("book-chapter".into()),
+            sources: vec![SearchSource::Crossref],
+            ..Default::default()
+        };
+        let nature_article = SearchHit {
+            doi: Some("10.1038/s41586-020-2012-7".into()),
+            title: query.to_string(),
+            year: Some(2020),
+            citation_count: Some(17_689),
+            is_oa: true,
+            oa_pdf_url: Some("https://www.nature.com/articles/s41586-020-2012-7.pdf".into()),
+            work_type: Some("journal-article".into()),
+            sources: vec![SearchSource::Crossref],
+            ..Default::default()
+        };
+
+        // Ensure deduplicate_and_fuse_hits does NOT collapse distinct DOIs with identical titles.
+        let fused = deduplicate_and_fuse_hits(vec![
+            peer_review.clone(),
+            book_chapter.clone(),
+            nature_article.clone(),
+        ]);
+        assert_eq!(fused.len(), 3);
+
+        let (_, winner) = select_best_title_hit(query, None, None, fused).expect("winner");
+        assert_eq!(winner.doi.as_deref(), Some("10.1038/s41586-020-2012-7"));
+
+        // Reversed order produces the exact same deterministic winner.
+        let (_, winner_rev) = select_best_title_hit(
+            query,
+            None,
+            None,
+            vec![book_chapter, peer_review, nature_article],
+        )
+        .expect("winner");
+        assert_eq!(winner_rev.doi.as_deref(), Some("10.1038/s41586-020-2012-7"));
+    }
+
+    #[test]
+    fn title_tie_breaking_prefers_oa_arxiv_preprint_over_book_chapter_and_closed_repost() {
+        let query = "Attention Is All You Need";
+        let book_chapter = SearchHit {
+            doi: Some("10.1201/9781003561460-19".into()),
+            title: query.to_string(),
+            year: Some(2025),
+            citation_count: Some(10),
+            work_type: Some("book-chapter".into()),
+            sources: vec![SearchSource::Crossref],
+            ..Default::default()
+        };
+        let closed_repost = SearchHit {
+            doi: Some("10.65215/ctdc8e75".into()),
+            title: query.to_string(),
+            year: Some(2025),
+            citation_count: Some(65),
+            is_oa: false,
+            work_type: Some("posted-content".into()),
+            sources: vec![SearchSource::Crossref],
+            ..Default::default()
+        };
+        let arxiv_vaswani = SearchHit {
+            arxiv_id: Some("1706.03762v7".into()),
+            title: query.to_string(),
+            year: Some(2017),
+            citation_count: None,
+            is_oa: true,
+            oa_pdf_url: Some("https://arxiv.org/pdf/1706.03762v7.pdf".into()),
+            work_type: Some("preprint".into()),
+            sources: vec![SearchSource::Arxiv],
+            ..Default::default()
+        };
+
+        let (_, winner) = select_best_title_hit(
+            query,
+            None,
+            None,
+            vec![book_chapter, closed_repost, arxiv_vaswani],
+        )
+        .expect("winner");
+        assert_eq!(winner.arxiv_id.as_deref(), Some("1706.03762v7"));
     }
 }

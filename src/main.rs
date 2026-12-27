@@ -2461,7 +2461,20 @@ async fn read_inputs_universal(
             }
             direct_papers.push(paper);
         } else if let Ok(p) = PaperRef::parse_input(trimmed) {
-            direct_papers.push(p);
+            if p.doi.is_none()
+                && p.pmid.is_none()
+                && p.pmcid.is_none()
+                && p.arxiv_id.is_none()
+                && p.title.is_some()
+            {
+                let mut parsed = input_parser::parse_text(p.title.as_deref().unwrap_or(trimmed));
+                for it in &mut parsed.items {
+                    it.raw = trimmed.to_string();
+                }
+                raw_items.extend(parsed.items);
+            } else {
+                direct_papers.push(p);
+            }
         } else {
             let parsed = input_parser::parse_text(trimmed);
             raw_items.extend(parsed.items);
@@ -2639,7 +2652,9 @@ fn print_results(results: Vec<PaperResult>, jsonl: bool) -> Result<()> {
             }
             if let Some(guide) = &result.manual_download {
                 println!("  [HOW TO GET] {} — {}", guide.reason_kind, guide.summary);
-                println!("  open: {}", guide.open_url);
+                if !guide.open_url.is_empty() {
+                    println!("  open: {}", guide.open_url);
+                }
                 for alt in &guide.alternate_urls {
                     println!("  try:  {alt}");
                 }
@@ -2677,15 +2692,24 @@ async fn attach_results_to_zotero(
 
     // 3-tier batch handshake:
     // 1. Keep exact Tier 1 order (`collections` -> `probe` -> `authorize`) so
-    //    Zotero 10+ shows the authorize dialog at most once per batch.
+    //    Zotero 10+ shows the authorize dialog at most once per batch; if the
+    //    named collection does not yet exist, auto-create it immediately after
+    //    `authorize()` once `Zotero-Server-ID` and `Zotero-API-Key` are present.
     // 2. Fall back to Tier 2 built-in Zotero Connector (`/connector/*`) on
     //    404/405/403 or missing `Zotero-Server-ID` (Zotero 6/7/8).
     // 3. Fall back to Tier 3 local staging when Zotero desktop is not running.
+    let mut needs_collection_create = false;
     let mut mode = match requested_collection.as_deref() {
-        Some(col) => match client.resolve_collection_key(col).await {
-            Ok(key) => BatchMode::Api {
+        Some(col) => match client.find_collection_key(col).await {
+            Ok(Some(key)) => BatchMode::Api {
                 collection_key: Some(key),
             },
+            Ok(None) => {
+                needs_collection_create = true;
+                BatchMode::Api {
+                    collection_key: None,
+                }
+            }
             Err(err)
                 if paperforge_fetch::zotero::is_api_fallback_error(&err)
                     || paperforge_fetch::zotero::is_connect_or_timeout_error(&err) =>
@@ -2743,6 +2767,38 @@ async fn attach_results_to_zotero(
                     reason: format!("Zotero desktop is not running ({ping_err})"),
                 },
             };
+        } else if needs_collection_create {
+            if let Some(col) = requested_collection.as_deref() {
+                match client.create_collection(col).await {
+                    Ok(new_key) => {
+                        tracing::info!(collection = col, key = %new_key, "zotero: auto-created missing collection");
+                        mode = BatchMode::Api {
+                            collection_key: Some(new_key),
+                        };
+                    }
+                    Err(err)
+                        if paperforge_fetch::zotero::is_api_fallback_error(&err)
+                            || paperforge_fetch::zotero::is_connect_or_timeout_error(&err) =>
+                    {
+                        mode = match client.connector_ping().await {
+                            Ok(true) => BatchMode::Connector,
+                            Ok(false) => BatchMode::Offline {
+                                reason: "Zotero Connector ping returned non-2xx".into(),
+                            },
+                            Err(ping_err) => BatchMode::Offline {
+                                reason: format!("Zotero desktop is not running ({ping_err})"),
+                            },
+                        };
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            collection = col,
+                            "zotero: could not auto-create missing collection; saving to library root"
+                        );
+                    }
+                }
+            }
         }
     }
 

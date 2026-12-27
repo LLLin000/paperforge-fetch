@@ -644,7 +644,8 @@ pub struct ManualDownloadGuide {
     pub reason_kind: String,
     /// Short human-readable explanation of why automatic download stopped.
     pub summary: String,
-    /// Primary page the user should open in a browser.
+    /// Primary page the user should open in a browser (omitted when no concrete URL exists).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub open_url: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alternate_urls: Vec<String>,

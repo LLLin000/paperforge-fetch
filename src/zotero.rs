@@ -218,14 +218,29 @@ impl ZoteroClient {
         Ok(parse_collections_json(&raw))
     }
 
-    /// Resolve a user-supplied collection key or display name (e.g. `"宫颈癌"` or
-    /// `"ABCD1234"`) to its canonical Zotero collection key.
-    ///
-    /// Matches exact key (case-insensitive) first, then exact name, then
-    /// case-insensitive name. When `key_or_name` matches Zotero's 8-char
-    /// uppercase alphanumeric key shape and cannot be verified via GET (e.g. a
-    /// minimal mock server or newly created key), falls back to the trimmed key.
-    pub async fn resolve_collection_key(&self, key_or_name: &str) -> Result<String> {
+    /// Create a new top-level collection (`POST <base>/users/0/collections`)
+    /// with `[{"name": name}]` and return the created collection key.
+    pub async fn create_collection(&self, name: &str) -> Result<String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(FetchError::InvalidInput(
+                "zotero collection name must not be empty".into(),
+            ));
+        }
+        let body = serde_json::json!([{ "name": trimmed }]).to_string();
+        let resp = self
+            .write("POST", "users/0/collections", &body, "application/json")
+            .await?;
+        if !resp.status().is_success() {
+            return Err(zotero_http_error(resp).await);
+        }
+        let out: serde_json::Value = resp.json().await.map_err(FetchError::Http)?;
+        parse_created_key(&out, "create_collection")
+    }
+
+    /// Read-only lookup of a collection key or display name in `GET /users/0/collections`.
+    /// Returns `Ok(Some(key))` on match (or key-like fallback), `Ok(None)` when absent.
+    pub async fn find_collection_key(&self, key_or_name: &str) -> Result<Option<String>> {
         let trimmed = key_or_name.trim();
         if trimmed.is_empty() {
             return Err(FetchError::InvalidInput(
@@ -242,7 +257,7 @@ impl ZoteroClient {
                         collection = trimmed,
                         "zotero: could not list collections; using key-like identifier directly"
                     );
-                    return Ok(trimmed.to_string());
+                    return Ok(Some(trimmed.to_string()));
                 }
                 return Err(err);
             }
@@ -251,24 +266,58 @@ impl ZoteroClient {
             .iter()
             .find(|c| c.key.eq_ignore_ascii_case(trimmed))
         {
-            return Ok(c.key.clone());
+            return Ok(Some(c.key.clone()));
         }
         if let Some(c) = collections.iter().find(|c| c.name.trim() == trimmed) {
-            return Ok(c.key.clone());
+            return Ok(Some(c.key.clone()));
         }
         let lower = trimmed.to_ascii_lowercase();
         if let Some(c) = collections
             .iter()
             .find(|c| c.name.trim().to_ascii_lowercase() == lower)
         {
-            return Ok(c.key.clone());
+            return Ok(Some(c.key.clone()));
         }
         if key_like {
-            return Ok(trimmed.to_string());
+            return Ok(Some(trimmed.to_string()));
         }
-        Err(FetchError::Zotero(format!(
-            "collection not found: {trimmed}"
-        )))
+        Ok(None)
+    }
+
+    /// Resolve a user-supplied collection key or display name (e.g. `"pf-inbox"`,
+    /// `"宫颈癌"`, or `"ABCD1234"`) to its canonical Zotero collection key.
+    ///
+    /// Matches exact key (case-insensitive) first, then exact name, then
+    /// case-insensitive name. If a named collection does not yet exist in
+    /// `GET /users/0/collections`, automatically creates it via
+    /// `POST /users/0/collections` (`[{"name": collection_name}]`) and returns
+    /// the newly created key.
+    pub async fn resolve_collection_key(&self, key_or_name: &str) -> Result<String> {
+        let trimmed = key_or_name.trim();
+        if let Some(key) = self.find_collection_key(trimmed).await? {
+            return Ok(key);
+        }
+        match self.create_collection(trimmed).await {
+            Ok(new_key) => {
+                tracing::info!(
+                    collection = trimmed,
+                    key = %new_key,
+                    "zotero: auto-created missing collection"
+                );
+                Ok(new_key)
+            }
+            Err(err) if is_api_fallback_error(&err) => Err(err),
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    collection = trimmed,
+                    "zotero: collection not found and auto-create failed"
+                );
+                Err(FetchError::Zotero(format!(
+                    "collection not found: {trimmed} (auto-create failed: {err})"
+                )))
+            }
+        }
     }
 
     /// Create a `journalArticle` item enriched strictly from confident structured
@@ -554,10 +603,10 @@ impl ZoteroClient {
                     } else {
                         tracing::warn!(
                             collection = col_query,
-                            "zotero connector: requested collection not found in targets; saving to active collection"
+                            "zotero connector: requested collection not found in targets; falling back to currently selected collection"
                         );
                         collection_note = Some(format!(
-                            "attached via Zotero Connector (collection '{col_query}' not matched; saved to active collection)"
+                            "attached via Zotero Connector: target collection '{col_query}' was not found in Zotero's connector tree; fell back to currently selected Zotero collection"
                         ));
                     }
                 }
@@ -565,8 +614,11 @@ impl ZoteroClient {
                     tracing::warn!(
                         %err,
                         collection = col_query,
-                        "zotero connector: getSelectedCollection failed; saving to active collection"
+                        "zotero connector: getSelectedCollection failed; falling back to currently selected collection"
                     );
+                    collection_note = Some(format!(
+                        "attached via Zotero Connector: could not query collections for '{col_query}' ({err}); fell back to currently selected Zotero collection"
+                    ));
                 }
             }
         }
@@ -643,6 +695,7 @@ impl ZoteroClient {
                 return Err(err);
             }
         }
+        let mut col_warning: Option<String> = None;
         let resolved_col = match requested_col.as_deref() {
             Some(col) => match self.resolve_collection_key(col).await {
                 Ok(key) => Some(key),
@@ -651,7 +704,17 @@ impl ZoteroClient {
                         .attach_via_connector(paper, artifact_path, canonical, collection)
                         .await;
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        collection = col,
+                        "zotero REST: could not resolve or auto-create collection; saving to library root"
+                    );
+                    col_warning = Some(format!(
+                        "collection '{col}' could not be resolved or auto-created ({err}); saved to Zotero library root"
+                    ));
+                    None
+                }
             },
             None => None,
         };
@@ -668,7 +731,7 @@ impl ZoteroClient {
                 zotero_status: "attached_api".to_string(),
                 zotero_key: Some(key),
                 zotero_collection: resolved_col,
-                message: None,
+                message: col_warning,
             }),
             Err(err) if is_api_fallback_error(&err) => {
                 tracing::info!(
@@ -2303,5 +2366,131 @@ mod tests {
             .as_deref()
             .is_some_and(|m| m.contains("kept locally")));
         assert_eq!(std::fs::read(pdf_file.path()).unwrap(), pdf_bytes);
+    }
+
+    #[tokio::test]
+    async fn resolve_collection_auto_creates_missing_collection_via_post() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let reply = |body: &str, extra: &str| {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            // 1. GET /api/ -> probe server ID
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (head, _) = read_request_raw(&mut s).await;
+            assert!(head.starts_with("GET /api/ HTTP/1.1"), "{head}");
+            s.write_all(reply("", "Zotero-Server-ID: srv10\r\n").as_bytes())
+                .await
+                .unwrap();
+            drop(s);
+
+            // 2. GET /api/users/0/collections -> missing "pf-inbox"
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (head, _) = read_request_raw(&mut s).await;
+            assert!(
+                head.starts_with("GET /api/users/0/collections HTTP/1.1"),
+                "{head}"
+            );
+            let existing = r#"[{"key":"OTHER001","data":{"name":"Existing"}}]"#;
+            s.write_all(reply(existing, "").as_bytes()).await.unwrap();
+            drop(s);
+
+            // 3. POST /api/users/0/collections -> auto-create [{"name":"pf-inbox"}]
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (head, body) = read_request_raw(&mut s).await;
+            assert!(
+                head.starts_with("POST /api/users/0/collections HTTP/1.1"),
+                "{head}"
+            );
+            let head_lower = head.to_ascii_lowercase();
+            assert!(head_lower.contains("zotero-server-id: srv10"), "{head}");
+            assert!(head_lower.contains("zotero-api-key: key10"), "{head}");
+            let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(payload, serde_json::json!([{ "name": "pf-inbox" }]));
+            s.write_all(
+                reply(
+                    r#"{"success":{"0":"PFINBOX1"},"unchanged":{},"failed":{}}"#,
+                    "",
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            drop(s);
+        });
+
+        let client = ZoteroClient::new(&format!("http://{addr}")).unwrap();
+        client.probe().await.unwrap();
+        client.set_api_key(Some("key10".into()));
+        let key = client.resolve_collection_key("pf-inbox").await.unwrap();
+        assert_eq!(key, "PFINBOX1");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connector_missing_collection_reports_fallback_to_selected_collection() {
+        let pdf_file = tempfile::Builder::new().suffix(".pdf").tempfile().unwrap();
+        std::fs::write(pdf_file.path(), b"%PDF-1.4 connector fallback test").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            // 1. POST /connector/ping
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_request_raw(&mut s).await;
+            s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            drop(s);
+            // 2. POST /connector/saveItems
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_request_raw(&mut s).await;
+            s.write_all(b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            drop(s);
+            // 3. POST /connector/getSelectedCollection -> does NOT contain "pf-inbox"
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_request_raw(&mut s).await;
+            let body = r#"{"targets":[{"id":"L1","name":"My Library","level":0}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+            drop(s);
+            // 4. POST /connector/saveAttachment
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_request_raw(&mut s).await;
+            s.write_all(b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            drop(s);
+        });
+
+        let client = ZoteroClient::new(&format!("http://{addr}")).unwrap();
+        let paper = PaperRef {
+            doi: Some("10.1000/conn-fallback".into()),
+            title: Some("Connector Fallback Test".into()),
+            ..Default::default()
+        };
+        let outcome = client
+            .attach_via_connector(&paper, pdf_file.path(), None, Some("pf-inbox"))
+            .await
+            .unwrap();
+        assert_eq!(outcome.zotero_status, "attached_connector");
+        assert!(outcome.zotero_collection.is_none());
+        let msg = outcome.message.as_deref().unwrap_or("");
+        assert!(
+            msg.contains("pf-inbox") && msg.contains("currently selected Zotero collection"),
+            "expected honest fallback message, got: {msg}"
+        );
+        server.await.unwrap();
     }
 }

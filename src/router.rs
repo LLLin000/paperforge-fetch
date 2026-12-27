@@ -1901,12 +1901,41 @@ impl Fetcher {
             }
         }
 
-        // Lane 2: NCBI PMC JATS XML fallback (OA/auto mode only, when not already checked).
+        // Lane 2: NCBI PMC + Europe PMC JATS XML fallback (OA/auto mode only, when Lane 1 did not succeed).
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if !explicit_institution && !remaining.is_zero() && !fast_has_ncbi_pmc {
+        if !explicit_institution
+            && !remaining.is_zero()
+            && (paper.doi.is_some() || paper.pmid.is_some() || paper.pmcid.is_some())
+        {
             let timeout = self.config.route_timeout.min(remaining);
+            let mut lane2_outputs = Vec::new();
+            if !fast_has_ncbi_pmc {
+                let (ncbi_out, epmc_out) = tokio::join!(
+                    run_provider(
+                        ProviderId::NcbiPmc,
+                        providers::ncbi_pmc::resolve(&paper, &ctx),
+                        timeout,
+                    ),
+                    run_provider(
+                        ProviderId::EuropePmc,
+                        providers::europepmc::resolve(&paper, &ctx),
+                        timeout,
+                    ),
+                );
+                lane2_outputs.push(ncbi_out);
+                lane2_outputs.push(epmc_out);
+            } else if paper.doi.is_some() {
+                lane2_outputs.push(
+                    run_provider(
+                        ProviderId::EuropePmc,
+                        providers::europepmc::resolve(&paper, &ctx),
+                        timeout,
+                    )
+                    .await,
+                );
+            }
             let (mut epmc_candidates, epmc_attempts, epmc_errors) =
-                resolve_ncbi_pmc(&paper, &ctx, timeout).await;
+                collect_provider_outputs(lane2_outputs);
             for attempt in &epmc_attempts {
                 result.attempts.push(attempt.clone());
                 self.record_attempt(job_id, &paper, attempt);
@@ -2419,19 +2448,26 @@ impl Fetcher {
     fn ensure_manual_action_for_failure(&self, paper: &PaperRef, result: &mut PaperResult) {
         if result.status.is_success()
             || result.status.is_not_entitled()
+            || matches!(
+                result.status,
+                OutcomeStatus::RateLimited | OutcomeStatus::NotFound | OutcomeStatus::Unsupported
+            )
             || result.manual_action.is_some()
         {
             return;
         }
         let msg = result.message.as_deref().unwrap_or("").to_ascii_lowercase();
-        if msg.contains("host_blocked") {
+        if msg.contains("host_blocked")
+            || msg.contains("cooldown")
+            || is_rate_limit_cooldown_reason(&msg)
+        {
             return;
         }
         let publisher = classify_publisher(paper.doi.as_deref(), None);
         if !failure_is_solvable_manual(result.status, publisher) {
             return;
         }
-        let open_url = paper
+        let Some(open_url) = paper
             .doi
             .as_deref()
             .map(|d| format!("https://doi.org/{d}"))
@@ -2442,13 +2478,17 @@ impl Fetcher {
                     .filter(|v| v.starts_with("http://") || v.starts_with("https://"))
                     .map(str::to_string)
             })
-            .unwrap_or_else(|| {
+            .or_else(|| {
                 paper
                     .pmcid
                     .as_deref()
                     .map(|p| format!("https://pmc.ncbi.nlm.nih.gov/articles/{p}/"))
-                    .unwrap_or_else(|| "https://scholar.google.com/".to_string())
-            });
+            })
+        else {
+            // Never fabricate a bogus manual_action (such as scholar.google.com)
+            // when there is no concrete paper/publisher URL to unlock.
+            return;
+        };
         let kind = if msg.contains("proof-of-work")
             || msg.contains("challenge")
             || msg.contains("captcha")
@@ -3378,6 +3418,29 @@ impl Fetcher {
 
         let permit = match self.limiter.acquire_with_interval(&host, interval).await {
             Ok(p) => p,
+            Err(FetchError::HostBlocked { secs, reason, .. })
+                if is_rate_limit_cooldown_reason(&reason) =>
+            {
+                let attempt = Attempt {
+                    provider: candidate.provider,
+                    url: redacted,
+                    status: AttemptStatus::RateLimited,
+                    http_status: None,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    bytes: 0,
+                    reason: format!("host rate-limited cooldown {}s: {}", secs, reason),
+                };
+                return (
+                    attempt,
+                    DownloadOutcome::simple_failure(
+                        AttemptStatus::RateLimited,
+                        OutcomeStatus::RateLimited,
+                        None,
+                        format!("host {host} rate-limited cooldown for {secs}s ({reason})"),
+                        Some("retry_later".to_string()),
+                    ),
+                );
+            }
             Err(FetchError::HostBlocked { secs, reason, .. }) => {
                 let attempt = Attempt {
                     provider: candidate.provider,
@@ -4360,6 +4423,23 @@ impl Fetcher {
         let mut guard = TempGuard::new(temp_path.clone());
         let mut file = match tokio::fs::File::create(&temp_path).await {
             Ok(f) => f,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A concurrent losing race arm's TempGuard::drop may have removed the
+                // empty `.tmp` directory between `create_dir_all` and `File::create`.
+                let _ = tokio::fs::create_dir_all(&temp_dir).await;
+                match tokio::fs::File::create(&temp_path).await {
+                    Ok(f) => f,
+                    Err(retry_err) => {
+                        return DownloadOutcome::simple_failure(
+                            AttemptStatus::NetworkError,
+                            OutcomeStatus::NetworkError,
+                            Some(200),
+                            format!("cannot create temp file: {retry_err}"),
+                            None,
+                        );
+                    }
+                }
+            }
             Err(error) => {
                 return DownloadOutcome::simple_failure(
                     AttemptStatus::NetworkError,
@@ -5573,7 +5653,16 @@ fn populate_failure_diagnostics(result: &mut PaperResult) {
     if result.status.is_success() {
         return;
     }
-    result.manual_download = Some(build_manual_download_guide(result));
+    let msg_lower = result.message.as_deref().unwrap_or("").to_ascii_lowercase();
+    let is_unsupported_input = result.status == OutcomeStatus::Unsupported
+        && !(msg_lower.contains("not entitled")
+            || msg_lower.contains("not subscribed")
+            || msg_lower.contains("does not have access"));
+    result.manual_download = if is_unsupported_input {
+        None
+    } else {
+        Some(build_manual_download_guide(result))
+    };
     result.source_failures = result
         .attempts
         .iter()
@@ -5597,7 +5686,11 @@ fn populate_failure_diagnostics(result: &mut PaperResult) {
                 .to_string()
         }
         OutcomeStatus::NotFound => {
-            "Confirmed NOT_FOUND: DOI does not exist in the doi.org handle registry; do not retry."
+            "Confirmed NOT_FOUND: identifier was not found in Crossref, OpenAlex, PubMed, or the DOI handle registry; ask the user to verify the DOI/PMID and do not retry."
+                .to_string()
+        }
+        OutcomeStatus::Unsupported => {
+            "Unrecognized or unsupported paper identifier; supply a valid DOI, PMID, PMCID, arXiv ID, or exact paper title."
                 .to_string()
         }
         OutcomeStatus::NeedsLogin | OutcomeStatus::ManualRequired | OutcomeStatus::Challenge => {
@@ -5612,13 +5705,7 @@ fn populate_failure_diagnostics(result: &mut PaperResult) {
                 .to_string()
         }
         OutcomeStatus::BlockedByHost => {
-            if result
-                .message
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .contains("cooldown")
-            {
+            if msg_lower.contains("cooldown") {
                 "Host/API is cooling down after rate limiting; this is NOT a human verification task. Wait and retry later."
                     .to_string()
             } else {
@@ -5680,7 +5767,11 @@ fn classify_verification_failure(
 
 fn build_manual_download_guide(result: &PaperResult) -> ManualDownloadGuide {
     let publisher = classify_publisher(result.doi.as_deref(), None);
-    let open_url = if let Some(doi) = result.doi.as_deref() {
+    let is_not_found = result.status == OutcomeStatus::NotFound;
+    let open_url = if is_not_found {
+        // Never direct the user to open a non-existent DOI URL as if it were downloadable.
+        String::new()
+    } else if let Some(doi) = result.doi.as_deref() {
         format!("https://doi.org/{doi}")
     } else if let Some(input) = result
         .input
@@ -5692,27 +5783,31 @@ fn build_manual_download_guide(result: &PaperResult) -> ManualDownloadGuide {
         format!("https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/")
     } else if let Some(pmid) = result.pmid.as_deref() {
         format!("https://pubmed.ncbi.nlm.nih.gov/{pmid}/")
+    } else if let Some(arxiv) = result.arxiv_id.as_deref() {
+        format!("https://arxiv.org/abs/{arxiv}")
     } else {
-        "https://doi.org/".to_string()
+        String::new()
     };
     let mut alternate_urls = Vec::new();
-    if let Some(doi) = result.doi.as_deref() {
-        for (url, _, _) in publisher_fast_urls(publisher, doi, None) {
-            if !alternate_urls.contains(&url) && url != open_url {
-                alternate_urls.push(url);
+    if !is_not_found {
+        if let Some(doi) = result.doi.as_deref() {
+            for (url, _, _) in publisher_fast_urls(publisher, doi, None) {
+                if !alternate_urls.contains(&url) && url != open_url {
+                    alternate_urls.push(url);
+                }
             }
         }
-    }
-    if let Some(pmcid) = result.pmcid.as_deref() {
-        let pmc_url = format!("https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/");
-        if !alternate_urls.contains(&pmc_url) && pmc_url != open_url {
-            alternate_urls.push(pmc_url);
+        if let Some(pmcid) = result.pmcid.as_deref() {
+            let pmc_url = format!("https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/");
+            if !alternate_urls.contains(&pmc_url) && pmc_url != open_url {
+                alternate_urls.push(pmc_url);
+            }
         }
-    }
-    if let Some(pmid) = result.pmid.as_deref() {
-        let pubmed_url = format!("https://pubmed.ncbi.nlm.nih.gov/{pmid}/");
-        if !alternate_urls.contains(&pubmed_url) && pubmed_url != open_url {
-            alternate_urls.push(pubmed_url);
+        if let Some(pmid) = result.pmid.as_deref() {
+            let pubmed_url = format!("https://pubmed.ncbi.nlm.nih.gov/{pmid}/");
+            if !alternate_urls.contains(&pubmed_url) && pubmed_url != open_url {
+                alternate_urls.push(pubmed_url);
+            }
         }
     }
     let msg = result.message.clone().unwrap_or_default();
@@ -5721,10 +5816,13 @@ fn build_manual_download_guide(result: &PaperResult) -> ManualDownloadGuide {
         && (msg_lower.contains("host ")
             || msg_lower.contains("rate")
             || msg_lower.contains("api ")
-            || result
-                .attempts
-                .iter()
-                .any(|a| a.provider != ProviderId::Browser && a.status == AttemptStatus::Blocked));
+            || result.attempts.iter().any(|a| {
+                a.provider != ProviderId::Browser
+                    && matches!(
+                        a.status,
+                        AttemptStatus::Blocked | AttemptStatus::RateLimited
+                    )
+            }));
     // Anchor `reason_kind` strictly on `result.status` first so status and
     // `manual_download.reason_kind` can NEVER disagree (for example,
     // `VERIFY_REJECTED` must always map to `"verification_rejected"`, never
@@ -5774,6 +5872,7 @@ fn build_manual_download_guide(result: &PaperResult) -> ManualDownloadGuide {
         {
             "not_subscribed"
         }
+        OutcomeStatus::Unsupported => "unsupported_input",
         _ => "manual_acquisition_required",
     };
     let requires_institution_login = matches!(
@@ -5790,7 +5889,11 @@ fn build_manual_download_guide(result: &PaperResult) -> ManualDownloadGuide {
                 .to_string()
         }
         "not_found" => {
-            "The supplied DOI does not exist in the DOI handle registry; verify the identifier before retrying."
+            "The supplied identifier was not found in Crossref, OpenAlex, PubMed, or the DOI handle registry; verify the DOI/PMID before retrying."
+                .to_string()
+        }
+        "unsupported_input" => {
+            "The supplied input could not be recognized as a paper identifier or matched to an academic work."
                 .to_string()
         }
         "login_required" => {
@@ -5832,37 +5935,61 @@ fn build_manual_download_guide(result: &PaperResult) -> ManualDownloadGuide {
                     .to_string(),
             );
         }
+        "not_found" => {
+            steps.push(
+                "Verify the DOI, PMID, PMCID, or arXiv ID for typos or formatting errors (it was not found in Crossref, OpenAlex, PubMed, or the DOI handle registry)."
+                    .to_string(),
+            );
+            steps.push(
+                "If you only have the article title or citation, search by exact title instead of the invalid identifier."
+                    .to_string(),
+            );
+        }
+        "unsupported_input" => {
+            steps.push(
+                "Provide a valid DOI, PMID, PMCID, arXiv ID, publisher URL, or exact article title."
+                    .to_string(),
+            );
+        }
         "not_subscribed" => {
-            steps.push(format!(
-                "Open {open_url} in a browser to confirm the article page and available access options."
-            ));
+            if !open_url.is_empty() {
+                steps.push(format!(
+                    "Open {open_url} in a browser to confirm the article page and available access options."
+                ));
+            }
             steps.push(
                 "If your school/institution is not subscribed, use library document delivery/interlibrary loan or contact the authors; signing in again will not unlock it."
                     .to_string(),
             );
         }
         "login_required" | "manual_required" => {
-            steps.push(format!(
-                "Open {open_url}, sign in through your institution/library proxy, then click the PDF download link."
-            ));
+            if !open_url.is_empty() {
+                steps.push(format!(
+                    "Open {open_url}, sign in through your institution/library proxy, then click the PDF download link."
+                ));
+            }
             steps.push(
                 "Or use the one-click unlock command below; the dedicated browser session will be reused for future articles."
                     .to_string(),
             );
         }
         "anti_bot_challenge" => {
-            steps.push(format!(
-                "Open {open_url} in a real browser and complete the institutional login or challenge once."
-            ));
+            if !open_url.is_empty() {
+                steps.push(format!(
+                    "Open {open_url} in a real browser and complete the institutional login or challenge once."
+                ));
+            }
             steps.push(
                 "After download starts, let PaperForge persist the session cookie so the HTTP fast path can reuse it."
                     .to_string(),
             );
         }
         "host_blocked" => {
-            steps.push(format!(
-                "Open {open_url} in your normal browser (not the automated profile) to confirm whether the site shows Access Denied / blocked / error 1020."
-            ));
+            if !open_url.is_empty() {
+                steps.push(format!(
+                    "Open {open_url} in your normal browser (not the automated profile) to confirm whether the site shows Access Denied / blocked / error 1020."
+                ));
+            }
             steps.push(
                 "Wait 10-30 minutes or switch network (campus network / WebVPN / personal hotspot) and retry; this block cannot be solved by completing a captcha."
                     .to_string(),
@@ -5873,14 +6000,28 @@ fn build_manual_download_guide(result: &PaperResult) -> ManualDownloadGuide {
             );
         }
         "network_or_rate_limit" => {
-            steps.push(format!(
-                "Retry later or open {open_url} directly in a browser while the network/host recovers."
-            ));
+            if open_url.is_empty() {
+                steps.push(
+                    "Wait briefly for upstream rate limiting or network recovery, then retry."
+                        .to_string(),
+                );
+            } else {
+                steps.push(format!(
+                    "Retry later or open {open_url} directly in a browser while the network/host recovers."
+                ));
+            }
         }
         _ => {
-            steps.push(format!(
-                "Open {open_url} in a browser and use the publisher PDF link or your institutional access."
-            ));
+            if open_url.is_empty() {
+                steps.push(
+                    "Verify the paper identifier or search by DOI/PMID/arXiv ID to retrieve the PDF manually."
+                        .to_string(),
+                );
+            } else {
+                steps.push(format!(
+                    "Open {open_url} in a browser and use the publisher PDF link or your institutional access."
+                ));
+            }
         }
     }
     if let Some(alt) = alternate_urls.first() {
@@ -6101,6 +6242,16 @@ fn pop_pending_filtered(pending: &mut Vec<Candidate>, skip_webvpn: bool) -> Opti
     best.map(|idx| pending.swap_remove(idx))
 }
 
+fn is_rate_limit_cooldown_reason(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("rate-limit")
+        || lower.contains("too many requests")
+        || lower.contains("http 503")
+}
+
 async fn run_provider<F>(provider: ProviderId, future: F, timeout: Duration) -> ProviderOutcome
 where
     F: Future<Output = Result<Vec<Candidate>>>,
@@ -6109,10 +6260,15 @@ where
     match tokio::time::timeout(timeout, future).await {
         Ok(Ok(candidates)) => (candidates, None),
         Ok(Err(error)) => {
-            let (status, reason) = match &error {
-                FetchError::HostBlocked { .. } => (AttemptStatus::Blocked, error.to_string()),
-                FetchError::RateLimited(_) => (AttemptStatus::RateLimited, error.to_string()),
-                _ => (AttemptStatus::NetworkError, error.to_string()),
+            let (status, http_status, reason) = match &error {
+                FetchError::HostBlocked { reason, .. } if is_rate_limit_cooldown_reason(reason) => {
+                    (AttemptStatus::RateLimited, Some(429), error.to_string())
+                }
+                FetchError::HostBlocked { .. } => (AttemptStatus::Blocked, None, error.to_string()),
+                FetchError::RateLimited(_) => {
+                    (AttemptStatus::RateLimited, Some(429), error.to_string())
+                }
+                _ => (AttemptStatus::NetworkError, None, error.to_string()),
             };
             (
                 Vec::new(),
@@ -6120,7 +6276,7 @@ where
                     provider,
                     url: String::new(),
                     status,
-                    http_status: None,
+                    http_status,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     bytes: 0,
                     reason,
@@ -6267,20 +6423,6 @@ async fn resolve_fast(
     collect_provider_outputs(vec![oa_result, upw_result, tdm_result])
 }
 
-async fn resolve_ncbi_pmc(
-    paper: &PaperRef,
-    ctx: &ProviderContext,
-    timeout: Duration,
-) -> (Vec<Candidate>, Vec<Attempt>, Vec<String>) {
-    let result = run_provider(
-        ProviderId::NcbiPmc,
-        providers::ncbi_pmc::resolve(paper, ctx),
-        timeout,
-    )
-    .await;
-    collect_provider_outputs(vec![result])
-}
-
 fn canonical_url_key(raw: &str) -> String {
     raw.trim()
         .trim_end_matches('/')
@@ -6338,6 +6480,16 @@ fn choose_terminal_status(
     if terminal.contains(&OutcomeStatus::NotFound) {
         return OutcomeStatus::NotFound;
     }
+    let has_real_block_attempt = attempts.iter().any(|a| {
+        a.status == AttemptStatus::Blocked
+            && a.http_status != Some(429)
+            && !is_rate_limit_cooldown_reason(&a.reason)
+    });
+    let has_rate_limit_attempt = attempts.iter().any(|a| {
+        a.status == AttemptStatus::RateLimited
+            || a.http_status == Some(429)
+            || (a.status == AttemptStatus::Blocked && is_rate_limit_cooldown_reason(&a.reason))
+    });
     if !terminal.is_empty() {
         for wanted in [
             OutcomeStatus::BlockedByHost,
@@ -6352,17 +6504,21 @@ fn choose_terminal_status(
             OutcomeStatus::NoOaVersion,
         ] {
             if terminal.contains(&wanted) {
+                if wanted == OutcomeStatus::BlockedByHost
+                    && !attempts.is_empty()
+                    && has_rate_limit_attempt
+                    && !has_real_block_attempt
+                {
+                    return OutcomeStatus::RateLimited;
+                }
                 return wanted;
             }
         }
     }
-    if attempts.iter().any(|a| a.status == AttemptStatus::Blocked) {
+    if has_real_block_attempt {
         return OutcomeStatus::BlockedByHost;
     }
-    if attempts
-        .iter()
-        .any(|a| a.status == AttemptStatus::RateLimited)
-    {
+    if has_rate_limit_attempt {
         return OutcomeStatus::RateLimited;
     }
     if attempts
@@ -7077,5 +7233,142 @@ mod tests {
         assert!(matches!(out, DownloadOutcome::Failure { .. }));
         assert!(!fetcher.springer_oa_only());
         assert_eq!(paths.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn http_429_rate_limit_emits_rate_limited_and_never_fabricates_scholar_manual_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.data_dir = dir.path().join("data");
+        cfg.output_dir = dir.path().join("out");
+        cfg.browser_enabled = false;
+        cfg.institution_enabled = false;
+        let fetcher = Fetcher::new(cfg).unwrap();
+
+        let paper = PaperRef {
+            title: Some("Rate Limited Title Only Paper".into()),
+            input: Some("Rate Limited Title Only Paper".into()),
+            ..Default::default()
+        };
+        let attempts = vec![
+            Attempt {
+                provider: ProviderId::OpenAlex,
+                url: String::new(),
+                status: AttemptStatus::RateLimited,
+                http_status: Some(429),
+                elapsed_ms: 15,
+                bytes: 0,
+                reason: "rate limited by api.openalex.org".into(),
+            },
+            Attempt {
+                provider: ProviderId::OpenAlex,
+                url: String::new(),
+                status: AttemptStatus::Blocked,
+                http_status: None,
+                elapsed_ms: 2,
+                bytes: 0,
+                reason: "host api.openalex.org blocked for 58s: HTTP 429".into(),
+            },
+        ];
+
+        // Even if a stale BlockedByHost sneaks into `terminal`, attempts only saw HTTP 429.
+        let status =
+            choose_terminal_status(&[OutcomeStatus::BlockedByHost], &attempts, &paper, false);
+        assert_eq!(status, OutcomeStatus::RateLimited);
+
+        let mut result = PaperResult {
+            input: paper.input.clone(),
+            status,
+            attempts,
+            message: Some("openalex: rate limited (HTTP 429)".into()),
+            ..Default::default()
+        };
+        fetcher.ensure_manual_action_for_failure(&paper, &mut result);
+        assert!(
+            result.manual_action.is_none(),
+            "HTTP 429 must never emit a manual_action: {:?}",
+            result.manual_action
+        );
+
+        // Even if status were BlockedByHost with no concrete URL, never fabricate scholar.google.com.
+        let mut no_url_blocked = PaperResult {
+            input: Some("Unresolved Title".into()),
+            status: OutcomeStatus::BlockedByHost,
+            message: Some("access denied".into()),
+            ..Default::default()
+        };
+        fetcher.ensure_manual_action_for_failure(&paper, &mut no_url_blocked);
+        assert!(
+            no_url_blocked.manual_action.is_none(),
+            "must never emit bogus scholar.google.com manual_action: {:?}",
+            no_url_blocked.manual_action
+        );
+    }
+
+    #[test]
+    fn unsupported_garbage_input_omits_manual_download_and_never_emits_bare_doi_url() {
+        let mut result = PaperResult {
+            input: Some("not-a-paper-at-all-xyz123!!!".into()),
+            status: OutcomeStatus::Unsupported,
+            message: Some("no lawful open-access candidate found".into()),
+            ..Default::default()
+        };
+        populate_failure_diagnostics(&mut result);
+        assert!(
+            result.manual_download.is_none(),
+            "Unsupported garbage input must omit manual_download: {:?}",
+            result.manual_download
+        );
+        let serialized = serde_json::to_string(&result).unwrap();
+        assert!(
+            !serialized.contains("https://doi.org/"),
+            "serialized Unsupported result must never contain bare https://doi.org/: {serialized}"
+        );
+    }
+
+    #[test]
+    fn not_found_doi_does_not_suggest_opening_nonexistent_url() {
+        let mut result = PaperResult {
+            doi: Some("10.9999/does-not-exist-12345".into()),
+            input: Some("10.9999/does-not-exist-12345".into()),
+            status: OutcomeStatus::NotFound,
+            message: Some(
+                "DOI 10.9999/does-not-exist-12345 not found in doi.org handle registry".into(),
+            ),
+            ..Default::default()
+        };
+        populate_failure_diagnostics(&mut result);
+        let guide = result.manual_download.expect("not_found guide");
+        assert_eq!(guide.reason_kind, "not_found");
+        assert!(
+            guide.open_url.is_empty(),
+            "NotFound must not provide a downloadable open_url: {}",
+            guide.open_url
+        );
+        assert!(guide.alternate_urls.is_empty());
+        assert!(guide.one_click_command.is_none());
+        assert!(
+            guide.summary.contains("Crossref")
+                && guide.summary.contains("OpenAlex")
+                && guide.summary.contains("PubMed"),
+            "NotFound summary should mention Crossref/OpenAlex/PubMed: {}",
+            guide.summary
+        );
+        assert!(
+            guide
+                .steps
+                .iter()
+                .any(|s| s.contains("Verify") && s.contains("DOI")),
+            "NotFound steps should ask user to verify DOI/PMID: {:?}",
+            guide.steps
+        );
+        assert!(
+            !guide
+                .steps
+                .iter()
+                .any(|s| s.contains("Open ") && s.contains("doi.org")),
+            "NotFound steps must never tell user to open nonexistent DOI URL: {:?}",
+            guide.steps
+        );
     }
 }
