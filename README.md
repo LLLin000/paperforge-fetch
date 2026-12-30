@@ -1,17 +1,22 @@
 # PaperForge-fetch
 
-Standalone, entitlement-aware, fail-fast Rust full-text acquisition engine for **PaperForge** (built in a single native binary with zero Python/Node runtime required). Official external integration layer: [PaperForge-sdk](https://github.com/LLLin000/PaperForge-sdk) (Rust, protocol `0.1.0`); see [docs/SDK.md](docs/SDK.md) for the CLI/JSON contract and mandatory change rules. Combines 7-source federated search, universal `.xlsx`/`.bib`/`.ris`/CJK DOI ingestion, 100+ bilingual university WebVPN/CARSI/EZproxy presets, parallel OA/TDM/institutional routing, strict artifact verification, lossless JATS XML/HTML → searchable journal-typeset PDF synthesis, Zotero 10+ writeback, an embedded HTTP/SSE Floating HUD, and a native MCP server (`stdio` and loopback Streamable HTTP) — while strictly respecting copyright, institutional access boundaries, and honest telemetry.
+Standalone, entitlement-aware, fail-fast Rust full-text acquisition engine for **PaperForge** (built in a single native binary with zero Python/Node runtime required). Official external integration layer: [PaperForge-sdk](https://github.com/LLLin000/PaperForge-sdk) (`v0.3.1`, Rust, protocol `0.1.0`); see [docs/SDK.md](docs/SDK.md) for the CLI/JSON contract and mandatory change rules. Combines **7 default federated search sources + optional Semantic Scholar** (OpenAlex, Crossref, PubMed, Europe PMC, arXiv, bioRxiv/medRxiv, CORE, plus optional Semantic Scholar), universal `.xlsx`/`.bib`/`.ris`/CJK DOI ingestion, 197 bilingual university WebVPN/CARSI/EZproxy presets, parallel OA/TDM/institutional routing, strict artifact verification, lossless JATS XML/HTML → searchable journal-typeset PDF synthesis, universal Zotero 6/7/8/10 Connector writeback, an embedded HTTP/SSE Floating HUD, and a native MCP server (`stdio` and loopback Streamable HTTP) — while strictly respecting copyright, institutional access boundaries, and honest telemetry.
 
-## Current release status (v0.1.1)
+## Current release status (v0.1.7)
 
-- **Repository**: `paperforge-fetch v0.1.1`, Rust 2021; official external boundary is
-  [PaperForge-sdk](https://github.com/LLLin000/PaperForge-sdk) (`v0.1.3` / protocol `0.1.0`,
+- **Repository**: `paperforge-fetch v0.1.7`, Rust 2021; official external boundary is
+  [PaperForge-sdk](https://github.com/LLLin000/PaperForge-sdk) (`v0.3.1` / protocol `0.1.0`,
   [docs/SDK.md](docs/SDK.md)).
+- **Release binaries (4-target matrix)**:
+  - `paperforge-fetch-windows-x64.zip` (`x86_64-pc-windows-msvc`, includes native `paperforge-widget.exe`)
+  - `paperforge-fetch-macos-arm64.tar.gz` (`aarch64-apple-darwin`)
+  - `paperforge-fetch-macos-x64.tar.gz` (`x86_64-apple-darwin`)
+  - `paperforge-fetch-linux-x64.tar.gz` (`x86_64-unknown-linux-gnu`)
 - **Core capabilities**:
-  - Federated 7-source search (`search`) and universal input parsing (`.xlsx`, `.bib`, `.ris`, `.csv`, `.tsv`, `.jsonl`, DOIs including CJK/full-width forms, PMIDs, PMCIDs, arXiv IDs).
-  - **197 built-in university gateway presets** (`schools [QUERY] [--json]`) covering WRD WebVPN, CARSI, Shibboleth, and EZproxy with bilingual Chinese/English/abbreviation search and optional `<data_dir>/schools.json` overrides.
-  - True incremental line-by-line `--jsonl` streaming on `fetch` and `batch`, plus `--cancel-stdin` (graceful shutdown & browser/widget cleanup with exit code `130`) and `--no-config` (`PAPERFORGE_FETCH_NO_CONFIG=1`) for isolated CI/SDK runs.
-  - Strict PDF/JATS identity and body verification; consistent status/remediation classification; PMC PoW solve/retry; checkpointed batch `JobManager`; shared cookie jar + persistent browser session vault.
+  - Federated search (`search`) across **7 default sources + optional Semantic Scholar** (OpenAlex, Crossref, PubMed, Europe PMC, arXiv, bioRxiv/medRxiv, CORE, plus opt-in `semanticscholar`) and universal input parsing (`.xlsx`, `.bib`, `.ris`, `.csv`, `.tsv`, `.jsonl`, DOIs including CJK/full-width forms, PMIDs, PMCIDs, arXiv IDs).
+  - **197 built-in university gateway presets** (`schools [QUERY] [--json]`) covering WRD WebVPN, CARSI, Shibboleth, and EZproxy with bilingual Chinese/English/abbreviation search, optional `<data_dir>/schools.json` overrides, and one-shot `webvpn-login` / `publisher-login` interactive browser auth helpers.
+  - True incremental line-by-line `--jsonl` streaming on `fetch` and `batch`, structured stderr `--progress` NDJSON events for PaperForge HUD integration, `--zotero-collection` targeting (auto-creating missing collections in `v0.1.7`) with universal Zotero 6/7/8/10 Connector writeback, plus `--cancel-stdin` (graceful shutdown & browser/widget cleanup with exit code `130`) and `--no-config` (`PAPERFORGE_FETCH_NO_CONFIG=1`) for isolated CI/SDK runs.
+  - Strict PDF/JATS identity and body verification (including bare PMID/PMCID JATS `<article-id>` verification, JATS front-title parsing, citation/work-type tie-breaking, and Springer Nature dual-endpoint OA fallback); honest 429/not-found classification; PMC PoW solve/retry; checkpointed batch `JobManager`; shared cookie jar + persistent browser session vault.
   - Single-instance manual-unlock prompt rendered by a native NSH glass widget on Windows (`paperforge-widget.exe`, bilingual Chinese/English via `PAPERFORGE_WIDGET_LANG=zh|en` or OS locale) with automatic HTML prompt fallback when the widget binary is absent.
   - PaperForge bundle export (`export-paperforge`, reusing serialized `PaperResult` `.jsonl` directly without re-fetching) and standalone JATS/HTML→PDF rendering (`render-pdf`).
   - Native zero-dependency MCP server supporting both `stdio` (`mcp`) and loopback Streamable HTTP (`mcp --http [127.0.0.1:18739]`).
@@ -117,6 +122,7 @@ python benchmarks/run_benchmarks.py --exe target/release/paperforge-fetch.exe --
 
 ## Documents
 
+- [CHANGELOG.md](CHANGELOG.md) — release history (`v0.1.1`–`v0.1.7`)
 - [docs/PUBLISHER-ACCESS-REPORT.md](docs/PUBLISHER-ACCESS-REPORT.md) — publisher policies, 16-task live matrix, v1→v2 honest mock-50 & live benchmarks, journal PDF preview checks, and test counts
 - [docs/INSTITUTIONAL-ACCESS.md](docs/INSTITUTIONAL-ACCESS.md) — multi-school WRD/CARSI/EZproxy/custom gateways, Session Vault, grouped 1-shot unlock, browser lifecycle, and Floating HUD / Daemon APIs
 - [docs/SDK.md](docs/SDK.md) — SDK 0.1.0 external contract (PaperForge-sdk): commands, JSON/JSONL fields, status mapping, artifacts, and mandatory change rules

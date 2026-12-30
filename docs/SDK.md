@@ -3,7 +3,8 @@
 PaperForge-fetch is an independent Rust tool, but its **official external integration layer is `PaperForge-sdk`**:
 
 - Repository: https://github.com/LLLin000/PaperForge-sdk
-- SDK / protocol version: `PaperForge-sdk v0.1.3` / protocol `0.1.0`
+- SDK / protocol version: `PaperForge-sdk v0.3.1` / protocol `0.1.0`
+- Tool version: `paperforge-fetch v0.1.7`
 - Protocol docs: `PaperForge-sdk/docs/protocol.md`
 - JSON Schema: `PaperForge-sdk/protocol/paperforge-protocol-0.1.0.schema.json`
 
@@ -47,7 +48,7 @@ binary and parses its machine-readable JSON/JSONL outputs.
   The SDK probes `--help` lazily and maps exit code `130` to `SdkError::Cancelled` /
   `STATUS_CANCELLED`.
 
-## Current SDK 0.1.0 contract (`PaperForge-sdk v0.1.3`)
+## Current SDK 0.1.0 contract (`PaperForge-sdk v0.3.1`)
 
 Tool name: `fetch`. Operations:
 
@@ -74,9 +75,15 @@ paperforge-fetch [--no-config] search <query> --json [--year-from N] [--year-to 
 paperforge-fetch [--no-config] fetch <identifiers...> [--input file] [--output-dir dir]
   [--dry-run] [--browser] [--interactive] [--manual-timeout-secs N]
   [--ensure-pdf] [--filename-template ...] [--report-dir ...] [--zotero-attach]
-  [--collection ...] [--institution] [--use-daemon] [--daemon-addr ...]
-  [--cancel-stdin] --jsonl
+  [--zotero-collection <name-or-key>] [--institution] [--use-daemon] [--daemon-addr ...]
+  [--progress] [--cancel-stdin] --jsonl
 ```
+
+- `--zotero-collection` (alias `--collection`): targets a Zotero collection during
+  `--zotero-attach` writeback via the universal Zotero 6/7/8/10 Connector API (and
+  auto-creates the collection when missing as of `v0.1.7`).
+- `--progress`: emits structured machine-readable NDJSON progress events on **stderr**
+  for host HUD progress bars (keeping stdout strictly reserved for `PaperResult` JSONL).
 
 - stdout: one `PaperResult` JSON object per line, **streamed and flushed incrementally**
   as each paper finishes (or check objects with `--dry-run`).
@@ -104,8 +111,9 @@ paperforge-fetch [--no-config] fetch <identifiers...> [--input file] [--output-d
 ```text
 paperforge-fetch [--no-config] batch [<file> | --input-file <file>] [--resume <job_id>]
   [--job-id id] [--name label] [--output-dir dir] [--report-dir dir]
-  [--browser] [--interactive] [--institution] [--ensure-pdf]
-  [--use-daemon] [--daemon-addr ...] [--cancel-stdin] --jsonl
+  [--browser] [--interactive] [--institution] [--ensure-pdf] [--zotero-attach]
+  [--zotero-collection <name-or-key>] [--use-daemon] [--daemon-addr ...]
+  [--progress] [--cancel-stdin] --jsonl
 ```
 
 - stdout: streams one `PaperResult` JSON object per line as each batch item completes
@@ -210,6 +218,19 @@ paperforge-fetch [--no-config] doctor --json
   creation failures are reported in `data_dir_error` / `ledger_error`.
 - Non-zero exit on failing checks; the SDK still parses the report and returns
   `failed` with `config_error` and report details.
+
+### Interactive Browser Auth Helpers (`webvpn-login`, `publisher-login`)
+
+Available when built with `--features browser` (included in all 4 official release targets):
+
+```text
+paperforge-fetch [--no-config] webvpn-login [--timeout-secs 300] [--browser-executable path] [--profile-dir dir] [--headless]
+paperforge-fetch [--no-config] publisher-login <URL> [--publisher name] [--timeout-secs 300] [--browser-executable path] [--profile-dir dir] [--json]
+```
+
+- `webvpn-login`: opens a real Chrome window for one-time university WebVPN sign-in, saves the gateway ticket cookie into the protected session vault (DPAPI-encrypted on Windows), and notifies any running daemon to reload auth.
+- `publisher-login` (alias `browser-login`): opens a real Chrome window for a publisher portal login and persists session cookies into the vault; with `--json` emits a zero-secret status object on stdout.
+- Neither command ever prints cookies, passwords, or raw session tokens to stdout/stderr.
 
 ## Change checklist
 

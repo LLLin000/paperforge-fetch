@@ -1,3 +1,5 @@
+> **Archived Historical Handoff (pre-v0.1.1)** — Retained for design history only. For current v0.1.7 capabilities and SDK 0.1.0 contracts, see [README.md](../../README.md) and [docs/SDK.md](../SDK.md).
+
 # Paperforge-fetch Handoff
 
 > 目的：把用户截至当前的全部要求、当前实现状态、已知问题、验收标准和下一步工作完整交接给新的实现 agent。
@@ -7,7 +9,7 @@
 
 ### 1.1 产品定位
 
-- 项目放在 **`D:/L/AI/Paperforge-fetch`**，是独立的 Rust 文献全文获取引擎；单独做好后再接入 PaperForge，不把 PaperForge 主流程改乱。
+- 项目放在 **`<repo-root>`**，是独立的 Rust 文献全文获取引擎；单独做好后再接入 PaperForge，不把 PaperForge 主流程改乱。
 - Zotero 继续作为文献条目和附件的权威来源；PaperForge 负责发现、获取、验证、解析、索引。不要在 PaperForge 里建立第二套文献存储。
 - 覆盖医学/科研文献，尤其是开放获取、机构订阅、校园网/WebVPN 场景。
 
@@ -65,7 +67,7 @@
 
 ### 1.7 当前实现已知的架构要点
 
-仓库结构（根目录 `D:/L/AI/Paperforge-fetch`）：
+仓库结构（根目录 `<repo-root>`）：
 
 - `src/main.rs`：CLI（`fetch`, `check`, `doctor`, `pending`, `daemon`, `webvpn-login`, `webvpn-probe`, `state` 等）。
 - `src/config.rs`：环境变量配置（输出/data 目录、OpenAlex/Unpaywall/TDM key、并发、超时、浏览器、机构/WebVPN 配置等）。
@@ -210,3 +212,4 @@
 - 真正无订阅时清晰说明无法由下载器解决，不误导用户反复尝试。
 - Daemon 全状态可见、事件驱动、没有无意义轮询/重复浏览器启动；浏览器关得干净。
 - 有可复现的性能数据和逐任务/逐出版商报告，指标诚实区分冷启动、缓存、网络、人工介入。
+

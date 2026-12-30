@@ -29,3 +29,5 @@
 /benchmarks/retry-*.jsonl
 /benchmarks/manifest-*.jsonl
 /.tmp-browser-probe*/
+/.cargo-tmp/
+/.manual-demo/
